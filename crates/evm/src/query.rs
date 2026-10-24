@@ -321,28 +321,23 @@ impl<C: sov_modules_api::Context> Evm<C> {
         working_set: &mut WorkingSet<C::Storage>,
         ledger_db: &crate::LedgerDB,
     ) -> RpcResult<Option<Vec<AnyTransactionReceipt>>> {
-        let block = match block_number_or_hash {
+        let block_num = match block_number_or_hash {
             BlockId::Hash(block_hash) => {
-                let block_number = match self
-                    .block_hashes
-                    .get(&block_hash.block_hash, &mut working_set.accessory_state())
-                {
-                    Some(block_number) => block_number,
-                    None => return Ok(None), // if hash is unknown, return None
+                let Some(block_number) =
+                    self.get_block_number_by_block_hash(block_hash.block_hash, working_set)
+                else {
+                    return Ok(None); // if hash is unknown, return None
                 };
-
-                // if hash is known, but we don't have the block, fail
-                self.blocks
-                    .get(block_number as usize, &mut working_set.accessory_state())
-                    .expect("Block must be set")
+                BlockNumberOrTag::Number(block_number)
             }
-            BlockId::Number(block_number) => {
-                match self.get_sealed_block_by_number(Some(block_number), working_set, ledger_db)? {
-                    Some(block) => block,
-                    None => return Ok(None), // if block doesn't exist return null
-                }
-            }
+            BlockId::Number(block_number) => block_number,
         };
+
+        let block =
+            match self.get_sealed_block_by_number(Some(block_num), working_set, ledger_db)? {
+                Some(block) => block,
+                None => return Ok(None), // if block doesn't exist return null
+            };
 
         let receipts = &block
             .transactions
@@ -458,16 +453,15 @@ impl<C: sov_modules_api::Context> Evm<C> {
         index: U64,
         working_set: &mut WorkingSet<C::Storage>,
     ) -> RpcResult<Option<Transaction>> {
-        let mut accessory_state = working_set.accessory_state();
-
-        let block_number = match self.block_hashes.get(&block_hash, &mut accessory_state) {
-            Some(block_number) => block_number,
-            None => return Ok(None),
+        let Some(block_number) = self.get_block_number_by_block_hash(block_hash, working_set)
+        else {
+            return Ok(None);
         };
-
+        self.check_if_l2_block_pruned(block_number, working_set)
+            .map_err(EthApiError::from)?;
         let block = self
             .blocks
-            .get(block_number as usize, &mut accessory_state)
+            .get(block_number as usize, &mut working_set.accessory_state())
             .expect("Block must be set");
 
         match check_tx_range(&block.transactions, index) {
@@ -479,12 +473,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let tx = self
             .transactions
-            .get(tx_number as usize, &mut accessory_state)
+            .get(tx_number as usize, &mut working_set.accessory_state())
             .expect("Transaction must be set");
 
         let block = self
             .blocks
-            .get(tx.block_number as usize, &mut accessory_state)
+            .get(tx.block_number as usize, &mut working_set.accessory_state())
             .expect("Block number for known transaction must be set");
 
         let tx_info = TransactionInfo {
@@ -510,16 +504,16 @@ impl<C: sov_modules_api::Context> Evm<C> {
         index: U64,
         working_set: &mut WorkingSet<C::Storage>,
     ) -> RpcResult<Option<Bytes>> {
-        let mut accessory_state = working_set.accessory_state();
-
-        let block_number = match self.block_hashes.get(&block_hash, &mut accessory_state) {
-            Some(block_number) => block_number,
-            None => return Ok(None),
+        let Some(block_number) = self.get_block_number_by_block_hash(block_hash, working_set)
+        else {
+            return Ok(None);
         };
 
+        self.check_if_l2_block_pruned(block_number, working_set)
+            .map_err(EthApiError::from)?;
         let block = self
             .blocks
-            .get(block_number as usize, &mut accessory_state)
+            .get(block_number as usize, &mut working_set.accessory_state())
             .expect("Block must be set");
 
         match check_tx_range(&block.transactions, index) {
@@ -531,7 +525,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let tx = self
             .transactions
-            .get(tx_number as usize, &mut accessory_state)
+            .get(tx_number as usize, &mut working_set.accessory_state())
             .expect("Transaction must be set");
 
         Ok(Some(tx.signed_transaction.encoded_2718().into()))
@@ -1691,18 +1685,14 @@ impl<C: sov_modules_api::Context> Evm<C> {
     ) -> Result<Vec<Log>, EthFilterError> {
         match filter.block_option {
             FilterBlockOption::AtBlockHash(block_hash) => {
-                let block_number = match self
-                    .block_hashes
-                    .get(&block_hash, &mut working_set.accessory_state())
-                {
-                    Some(block_number) => block_number,
-                    None => {
-                        return Err(EthFilterError::EthAPIError(
-                            ProviderError::BlockHashNotFound(block_hash).into(),
-                        ))
-                    }
+                let Some(block_number) =
+                    self.get_block_number_by_block_hash(block_hash, working_set)
+                else {
+                    return Err(EthFilterError::EthAPIError(
+                        ProviderError::BlockHashNotFound(block_hash).into(),
+                    ));
                 };
-
+                self.check_if_l2_block_pruned(block_number, working_set)?;
                 // if we know the hash, but can't find the block, fail
                 let block = self
                     .blocks
@@ -2062,17 +2052,14 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     BlockNumberOrTag::Latest | BlockNumberOrTag::Pending => {
                         return Ok(());
                     }
-                    _ => {
-                        let num = self.block_number_for_id(&block_num, working_set, ledger_db)?;
-                        self.check_if_l2_block_pruned(num, working_set)?;
-                        num
-                    }
+                    _ => self.block_number_for_id(&block_num, working_set, ledger_db)?,
                 }
             }
             Some(BlockId::Hash(block_hash)) => self
                 .get_block_number_by_block_hash(block_hash.block_hash, working_set)
                 .ok_or_else(|| EthApiError::UnknownBlockOrTxIndex)?,
         };
+        self.check_if_l2_block_pruned(block_num, working_set)?;
         set_state_to_end_of_evm_block::<C>(block_num, working_set);
         Ok(())
     }
