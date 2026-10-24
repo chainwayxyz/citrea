@@ -619,27 +619,26 @@ impl<C: sov_modules_api::Context> Evm<C> {
     ) -> RpcResult<Option<AnyTransactionReceipt>> {
         let mut accessory_state = working_set.accessory_state();
 
-        let tx_number = self.transaction_hashes.get(&hash, &mut accessory_state);
+        let Some(number) = self.transaction_hashes.get(&hash, &mut accessory_state) else {
+            return Ok(None);
+        };
 
-        let receipt = tx_number.map(|number| {
-            let tx = self
-                .transactions
-                .get(number as usize, &mut accessory_state)
-                .expect("Transaction with known hash must be set");
-            let block = self
-                .blocks
-                .get(tx.block_number as usize, &mut accessory_state)
-                .expect("Block number for known transaction must be set");
+        // Hash lookups are not pruned, but transactions are
+        let Some(tx) = self.transactions.get(number as usize, &mut accessory_state) else {
+            return Ok(None);
+        };
 
-            let receipt = self
-                .receipts
-                .get(number as usize, &mut accessory_state)
-                .expect("Receipt for known transaction must be set");
+        let block = self
+            .blocks
+            .get(tx.block_number as usize, &mut accessory_state)
+            .expect("Block number for known transaction must be set");
 
-            build_rpc_receipt(&block, tx, number, receipt)
-        });
+        let receipt = self
+            .receipts
+            .get(number as usize, &mut accessory_state)
+            .expect("Receipt for known transaction must be set");
 
-        Ok(receipt)
+        Ok(Some(build_rpc_receipt(&block, tx, number, receipt)))
     }
 
     /// Handler for: `eth_call`
@@ -1455,39 +1454,39 @@ impl<C: sov_modules_api::Context> Evm<C> {
     ) -> RpcResult<Option<Transaction>> {
         let mut accessory_state = working_set.accessory_state();
 
-        let tx_number = self.transaction_hashes.get(&hash, &mut accessory_state);
+        let Some(number) = self.transaction_hashes.get(&hash, &mut accessory_state) else {
+            return Ok(None);
+        };
 
-        let transaction = tx_number.map(|number| {
-            let tx = self
-                .transactions
-                .get(number as usize, &mut accessory_state)
-                .unwrap_or_else(|| panic!("Transaction with known hash {} and number {} must be set in all {} transaction",
-                hash,
-                number,
-                self.transactions.len(&mut accessory_state)));
+        // Hash lookups are not pruned, but transactions are
+        let Some(tx) = self.transactions.get(number as usize, &mut accessory_state) else {
+            return Ok(None);
+        };
 
-            let block = self
-                .blocks
-                .get(tx.block_number as usize, &mut accessory_state)
-                .unwrap_or_else(|| panic!("Block with number {} for known transaction {} must be set",
+        let block = self
+            .blocks
+            .get(tx.block_number as usize, &mut accessory_state)
+            .unwrap_or_else(|| {
+                panic!(
+                    "Block with number {} for known transaction {} must be set",
                     tx.block_number,
-                    tx.signed_transaction.hash()));
+                    tx.signed_transaction.hash()
+                )
+            });
 
-                    let tx_info = TransactionInfo {
-                        hash: Some(*tx.signed_transaction.hash()),
-                        block_hash: Some(block.header.hash()),
-                        block_number: Some(block.header.number),
-                        base_fee: block.header.base_fee_per_gas,
-                        index: Some(number - block.transactions.start),
-                    };
+        let tx_info = TransactionInfo {
+            hash: Some(*tx.signed_transaction.hash()),
+            block_hash: Some(block.header.hash()),
+            block_number: Some(block.header.number),
+            base_fee: block.header.base_fee_per_gas,
+            index: Some(number - block.transactions.start),
+        };
 
+        let transaction = EthTxBuilder::default()
+            .fill(tx.into(), tx_info)
+            .expect("EthTxBuilder fill can't fail");
 
-            EthTxBuilder::default()
-                .fill(tx.into(), tx_info)
-                .expect("EthTxBuilder fill can't fail")
-        });
-
-        Ok(transaction)
+        Ok(Some(transaction))
     }
 
     /// Traces the entire block txs and returns the traces

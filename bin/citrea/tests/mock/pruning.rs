@@ -231,12 +231,10 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     .await;
     assert!(get_block_by_hash_result.is_err());
 
-    let check_transaction_by_hash_result = AssertUnwindSafe(
-        full_node_test_client.eth_get_transaction_by_hash(*transactions.get(&1).unwrap(), None),
-    )
-    .catch_unwind()
-    .await;
-    assert!(check_transaction_by_hash_result.is_err());
+    let check_transaction_by_hash_result = full_node_test_client
+        .eth_get_transaction_by_hash(*transactions.get(&1).unwrap(), None)
+        .await;
+    assert!(check_transaction_by_hash_result.is_none());
 
     // ####################################
     // ROUND 2: FAIL
@@ -264,12 +262,10 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     .await;
     assert!(get_block_by_hash_result.is_err());
 
-    let check_transaction_by_hash_result = AssertUnwindSafe(
-        full_node_test_client.eth_get_transaction_by_hash(*transactions.get(&20).unwrap(), None),
-    )
-    .catch_unwind()
-    .await;
-    assert!(check_transaction_by_hash_result.is_err());
+    let check_transaction_by_hash_result = full_node_test_client
+        .eth_get_transaction_by_hash(*transactions.get(&20).unwrap(), None)
+        .await;
+    assert!(check_transaction_by_hash_result.is_none());
 
     // ####################################
     // ROUND 3: Pass
@@ -355,12 +351,10 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     .await;
     assert!(get_block_by_hash_result.is_err());
 
-    let check_transaction_by_hash_result = AssertUnwindSafe(
-        full_node_test_client.eth_get_transaction_by_hash(*transactions.get(&40).unwrap(), None),
-    )
-    .catch_unwind()
-    .await;
-    assert!(check_transaction_by_hash_result.is_err());
+    let check_transaction_by_hash_result = full_node_test_client
+        .eth_get_transaction_by_hash(*transactions.get(&40).unwrap(), None)
+        .await;
+    assert!(check_transaction_by_hash_result.is_none());
 
     // ####################################
     // ROUND 2: FAIL
@@ -388,12 +382,10 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     .await;
     assert!(get_block_by_hash_result.is_err());
 
-    let check_transaction_by_hash_result = AssertUnwindSafe(
-        full_node_test_client.eth_get_transaction_by_hash(*transactions.get(&60).unwrap(), None),
-    )
-    .catch_unwind()
-    .await;
-    assert!(check_transaction_by_hash_result.is_err());
+    let check_transaction_by_hash_result = full_node_test_client
+        .eth_get_transaction_by_hash(*transactions.get(&60).unwrap(), None)
+        .await;
+    assert!(check_transaction_by_hash_result.is_none());
 
     // ####################################
     // ROUND 3: Pass
