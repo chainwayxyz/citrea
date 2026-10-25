@@ -1995,6 +1995,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     .expect("Failed to get highest L2 height for status Committed");
                 let block_number = block_number.map(|b| b.height).unwrap_or_default(); // use 0 if no block is committed
 
+                self.check_if_l2_block_pruned(block_number, working_set)?;
                 Ok(self
                     .blocks
                     .get(block_number as usize, &mut working_set.accessory_state()))
@@ -2005,6 +2006,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     .expect("Failed to get highest L2 height for status Proven");
                 let block_number = block_number.map(|b| b.height).unwrap_or_default(); // use 0 if no block is proven
 
+                self.check_if_l2_block_pruned(block_number, working_set)?;
                 Ok(self
                     .blocks
                     .get(block_number as usize, &mut working_set.accessory_state()))
