@@ -321,23 +321,15 @@ impl<C: sov_modules_api::Context> Evm<C> {
         working_set: &mut WorkingSet<C::Storage>,
         ledger_db: &crate::LedgerDB,
     ) -> RpcResult<Option<Vec<AnyTransactionReceipt>>> {
-        let block_num = match block_number_or_hash {
+        let block = match block_number_or_hash {
             BlockId::Hash(block_hash) => {
-                let Some(block_number) =
-                    self.get_block_number_by_block_hash(block_hash.block_hash, working_set)
-                else {
-                    return Ok(None); // if hash is unknown, return None
-                };
-                BlockNumberOrTag::Number(block_number)
+                self.get_sealed_block_by_hash(block_hash.into(), working_set).map_err(EthApiError::from)?
             }
-            BlockId::Number(block_number) => block_number,
+            BlockId::Number(block_number) => self.get_sealed_block_by_number(Some(block_number), working_set, ledger_db)?,
         };
-
-        let block =
-            match self.get_sealed_block_by_number(Some(block_num), working_set, ledger_db)? {
-                Some(block) => block,
-                None => return Ok(None), // if block doesn't exist return null
-            };
+        let Some(block) = block else {
+            return Ok(None);
+        };
 
         let receipts = &block
             .transactions
@@ -453,16 +445,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
         index: U64,
         working_set: &mut WorkingSet<C::Storage>,
     ) -> RpcResult<Option<Transaction>> {
-        let Some(block_number) = self.get_block_number_by_block_hash(block_hash, working_set)
+        let Some(block) = self
+            .get_sealed_block_by_hash(block_hash, working_set)
+            .map_err(EthApiError::from)?
         else {
             return Ok(None);
         };
-        self.check_if_l2_block_pruned(block_number, working_set)
-            .map_err(EthApiError::from)?;
-        let block = self
-            .blocks
-            .get(block_number as usize, &mut working_set.accessory_state())
-            .expect("Block must be set");
 
         match check_tx_range(&block.transactions, index) {
             Some(_) => (),
@@ -504,17 +492,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
         index: U64,
         working_set: &mut WorkingSet<C::Storage>,
     ) -> RpcResult<Option<Bytes>> {
-        let Some(block_number) = self.get_block_number_by_block_hash(block_hash, working_set)
+        let Some(block) = self
+            .get_sealed_block_by_hash(block_hash, working_set)
+            .map_err(EthApiError::from)?
         else {
             return Ok(None);
         };
-
-        self.check_if_l2_block_pruned(block_number, working_set)
-            .map_err(EthApiError::from)?;
-        let block = self
-            .blocks
-            .get(block_number as usize, &mut working_set.accessory_state())
-            .expect("Block must be set");
 
         match check_tx_range(&block.transactions, index) {
             Some(_) => (),
@@ -1684,19 +1667,11 @@ impl<C: sov_modules_api::Context> Evm<C> {
     ) -> Result<Vec<Log>, EthFilterError> {
         match filter.block_option {
             FilterBlockOption::AtBlockHash(block_hash) => {
-                let Some(block_number) =
-                    self.get_block_number_by_block_hash(block_hash, working_set)
-                else {
+                let Some(block) = self.get_sealed_block_by_hash(block_hash, working_set)? else {
                     return Err(EthFilterError::EthAPIError(
                         ProviderError::BlockHashNotFound(block_hash).into(),
                     ));
                 };
-                self.check_if_l2_block_pruned(block_number, working_set)?;
-                // if we know the hash, but can't find the block, fail
-                let block = self
-                    .blocks
-                    .get(block_number as usize, &mut working_set.accessory_state())
-                    .expect("Block must be set");
 
                 // all of the logs we have in the block
                 let mut all_logs: Vec<Log> = Vec::new();
@@ -2033,6 +2008,26 @@ impl<C: sov_modules_api::Context> Evm<C> {
             .block_hashes
             .get(&block_hash, &mut working_set.accessory_state());
         block_number
+    }
+
+    /// Helper function to get sealed block by hash
+    /// If returns None, block hash is unknown
+    /// Block hashes are not pruned, so returns `ProviderError::StateAtBlockPruned` if the block body is pruned
+    fn get_sealed_block_by_hash(
+        &self,
+        block_hash: B256,
+        working_set: &mut WorkingSet<C::Storage>,
+    ) -> Result<Option<SealedBlock>, ProviderError> {
+        let Some(block_number) = self.get_block_number_by_block_hash(block_hash, working_set)
+        else {
+            return Ok(None);
+        };
+        self.check_if_l2_block_pruned(block_number, working_set)?;
+        let block = self
+            .blocks
+            .get(block_number as usize, &mut working_set.accessory_state())
+            .expect("Block must be set");
+        Ok(Some(block))
     }
 
     /// Rewind working_set to the given block_id
