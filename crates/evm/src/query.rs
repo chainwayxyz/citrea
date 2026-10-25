@@ -2058,7 +2058,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 .get_block_number_by_block_hash(block_hash.block_hash, working_set)
                 .ok_or_else(|| EthApiError::UnknownBlockOrTxIndex)?,
         };
-        self.check_if_l2_block_pruned(block_num, working_set)?;
+        // Genesis state is kept by the state pruner
+        if block_num != 0 {
+            self.check_if_l2_block_pruned(block_num, working_set)?;
+        }
         set_state_to_end_of_evm_block::<C>(block_num, working_set);
         Ok(())
     }
@@ -2073,10 +2076,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             .get_last_pruned_l2_height()
             .expect("Failed to get last pruned l2 height")
         {
-            if block_number == 0 {
-                // Genesis block is never pruned
-                return Ok(());
-            } else if block_number <= last_pruned_l2_height {
+            if block_number <= last_pruned_l2_height {
                 return Err(ProviderError::StateAtBlockPruned(block_number));
             }
         }
