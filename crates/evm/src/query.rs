@@ -1740,6 +1740,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         if to_block_number - from_block_number >= max_blocks_per_filter {
             return Err(EthFilterError::QueryExceedsMaxBlocks(max_blocks_per_filter));
         }
+        self.check_if_l2_block_pruned(from_block_number, working_set)?;
         // all of the logs we have in the block
         let mut all_logs: Vec<Log> = Vec::new();
 
