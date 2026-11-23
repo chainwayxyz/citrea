@@ -26,15 +26,11 @@ use alloy_serde::{OtherFields, WithOtherFields};
 use citrea_primitives::basefee::calculate_next_block_base_fee;
 use citrea_primitives::forks::fork_from_block_number;
 use jsonrpsee::core::RpcResult;
-use reth_primitives::{Recovered, SealedHeader, TransactionSigned};
+use reth_ethereum_primitives::TransactionSigned;
+use reth_primitives_traits::{Recovered, SealedHeader};
 use reth_provider::ProviderError;
 use reth_rpc::eth::filter::EthFilterError;
-use reth_rpc::eth::EthTxBuilder;
-use reth_rpc_eth_api::TransactionCompat;
-use reth_rpc_eth_types::error::{
-    ensure_success, EthApiError, EthResult, RevertError, RpcInvalidTransactionError,
-};
-use reth_rpc_eth_types::logs_utils::log_matches_filter;
+use reth_rpc_eth_types::error::{EthApiError, EthResult, RevertError, RpcInvalidTransactionError};
 use revm::context::result::{EVMError, ExecutionResult, HaltReason, InvalidTransaction};
 use revm::context::{BlockEnv, Cfg, CfgEnv, TransactTo};
 use revm::context_interface::block::BlobExcessGasAndPrice;
@@ -183,12 +179,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
             let pending_env = get_pending_block_env(self, working_set);
 
-            let citrea_spec_id = fork_from_block_number(pending_env.number).spec_id;
+            let citrea_spec_id = fork_from_block_number(pending_env.number.to::<u64>()).spec_id;
             let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
 
             let pending_consensus_header = AlloyConsensusHeader {
-                number: pending_env.number,
-                timestamp: pending_env.timestamp,
+                number: pending_env.number.to::<u64>(),
+                timestamp: pending_env.timestamp.to::<u64>(),
                 base_fee_per_gas: Some(pending_env.basefee),
                 gas_limit: latest_block.header.gas_limit,
                 parent_hash: latest_block.header.hash(),
@@ -207,6 +203,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 parent_beacon_block_root: None,
                 blob_gas_used: None,
                 excess_blob_gas: None,
+                block_access_list_hash: None,
+                slot_number: None,
                 requests_hash: if let SpecId::PRAGUE = evm_spec_id {
                     Some(EMPTY_REQUESTS_HASH)
                 } else {
@@ -275,13 +273,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
                         let tx_info = TransactionInfo {
                             hash: Some(*tx.signed_transaction.hash()),
                             block_hash: Some(sealed_block.header.hash()),
+                            block_timestamp: Some(sealed_block.header.timestamp),
                             block_number: Some(tx.block_number),
                             base_fee: sealed_block.header.base_fee_per_gas,
                             index: Some(idx as u64),
                         };
-                        EthTxBuilder::default()
-                            .fill(tx.clone().into(), tx_info)
-                            .expect("EthTxBuilder fill can't fail")
+                        to_rpc_transaction(tx.clone().into(), tx_info)
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -447,7 +444,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             Default::default()
         };
 
-        Ok(code.original_bytes())
+        Ok(Bytes::copy_from_slice(code.original_byte_slice()))
     }
 
     /// Handler for: `eth_getTransactionByBlockHashAndIndex`
@@ -490,14 +487,13 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let tx_info = TransactionInfo {
             hash: Some(*tx.signed_transaction.hash()),
             block_hash: Some(block.header.hash()),
+            block_timestamp: Some(block.header.timestamp),
             block_number: Some(tx.block_number),
             base_fee: block.header.base_fee_per_gas,
             index: Some(tx_number - block.transactions.start),
         };
 
-        let transaction = EthTxBuilder::default()
-            .fill(tx.clone().into(), tx_info)
-            .expect("EthTxBuilder fill can't fail");
+        let transaction = to_rpc_transaction(tx.clone().into(), tx_info);
 
         Ok(Some(transaction))
     }
@@ -573,14 +569,13 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let tx_info = TransactionInfo {
             hash: Some(*tx.signed_transaction.hash()),
             block_hash: Some(block.header.hash()),
+            block_timestamp: Some(block.header.timestamp),
             block_number: Some(tx.block_number),
             base_fee: block.header.base_fee_per_gas,
             index: Some(tx_number - block.transactions.start),
         };
 
-        let transaction = EthTxBuilder::default()
-            .fill(tx.into(), tx_info)
-            .expect("EthTxBuilder fill can't fail");
+        let transaction = to_rpc_transaction(tx.into(), tx_info);
 
         Ok(Some(transaction))
     }
@@ -734,7 +729,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             }
         };
 
-        let block_num: u64 = block_env.number;
+        let block_num: u64 = block_env.number.to::<u64>();
 
         // Set evm state to block if needed
         match block_number {
@@ -793,7 +788,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             }
         };
 
-        Ok(ensure_success::<_, EthApiError>(result)?)
+        Ok(ensure_call_success(result)?)
     }
 
     /// Handler for: `eth_blockNumber`
@@ -858,7 +853,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 (block.l1_fee_rate, sealed_block_to_block_env(&block.header))
             }
         };
-        let block_num: u64 = block_env.number;
+        let block_num: u64 = block_env.number.to::<u64>();
 
         match block_number {
             None | Some(BlockNumberOrTag::Pending | BlockNumberOrTag::Latest) => {}
@@ -989,7 +984,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             }
         };
         // Set evm state to block if needed
-        let block_num = block_env.number;
+        let block_num = block_env.number.to::<u64>();
         match block_number {
             None | Some(BlockNumberOrTag::Pending | BlockNumberOrTag::Latest) => {}
             _ => set_state_to_end_of_evm_block::<C>(block_num, working_set),
@@ -1319,8 +1314,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     let l1_fee = U256::from(l1_fee_rate) * (U256::from(l1_diff_size));
                     (result.result, l1_fee, l1_diff_size)
                 }
-                ExecutionResult::Halt { reason, gas_used } => {
-                    return Err(RpcInvalidTransactionError::halt(reason, gas_used).into())
+                ExecutionResult::Halt { reason, gas, .. } => {
+                    return Err(RpcInvalidTransactionError::halt(reason, gas.tx_gas_used()).into())
                 }
                 ExecutionResult::Revert { output, .. } => {
                     // if price or limit was included in the request then we can execute the request
@@ -1351,7 +1346,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         // transaction succeeds with. We find this by doing a binary search over the
         // possible range NOTE: this is the gas the transaction used, which is less than the
         // transaction requires to succeed
-        let gas_used = result.gas_used();
+        let gas_used = result.tx_gas_used();
         let mut highest_gas_limit: u64 = highest_gas_limit;
 
         // https://github.com/paradigmxyz/reth/pull/7133/files
@@ -1359,7 +1354,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let mut lowest_gas_limit = gas_used.saturating_sub(1);
 
         let gas_refund = match result {
-            ExecutionResult::Success { gas_refunded, .. } => gas_refunded,
+            ExecutionResult::Success { gas, .. } => gas.final_refunded(),
             _ => 0,
         };
         // As stated in Geth, there is a good change that the transaction will pass if we set the
@@ -1514,15 +1509,14 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     let tx_info = TransactionInfo {
                         hash: Some(*tx.signed_transaction.hash()),
                         block_hash: Some(block.header.hash()),
+                        block_timestamp: Some(block.header.timestamp),
                         block_number: Some(block.header.number),
                         base_fee: block.header.base_fee_per_gas,
                         index: Some(number - block.transactions.start),
                     };
 
 
-            EthTxBuilder::default()
-                .fill(tx.into(), tx_info)
-                .expect("EthTxBuilder fill can't fail")
+            to_rpc_transaction(tx.into(), tx_info)
         });
 
         Ok(transaction)
@@ -1699,7 +1693,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             }
         };
 
-        let block_num = block_env.number;
+        let block_num = block_env.number.to::<u64>();
 
         // Set evm state to block if needed
         match block_number {
@@ -1733,6 +1727,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             tracing_options,
             state_overrides,
             block_overrides,
+            ..
         } = opts.unwrap_or_default();
 
         // Apply state overrides before create_txn_env so that balance overrides
@@ -1877,9 +1872,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
         // all of the logs we have in the block
         let mut all_logs: Vec<Log> = Vec::new();
 
-        let address_filter: BloomFilter = filter.address.to_bloom_filter();
-        let topics_filter: Vec<BloomFilter> =
-            filter.topics.iter().map(|t| t.to_bloom_filter()).collect();
+        let address_filter: BloomFilter = filter.address.bloom_filter().into_owned();
+        let topics_filter: Vec<BloomFilter> = filter
+            .topics
+            .iter()
+            .map(|t| t.bloom_filter().into_owned())
+            .collect();
 
         // Loop over the range of blocks and check logs if the filter matches the block bloom.
         for idx in from_block_number..=to_block_number {
@@ -1948,7 +1946,11 @@ impl<C: sov_modules_api::Context> Evm<C> {
             for log in receipt.receipt.logs() {
                 let num_hash = BlockNumHash::new(block.header.number, block.header.hash());
 
-                if log_matches_filter(num_hash, log, &filter) {
+                if filter.filter_block_hash(num_hash.hash)
+                    && filter.filter_block_range(num_hash.number)
+                    && filter.filter_address(&log.address)
+                    && filter.filter_topics(log.topics())
+                {
                     all_logs.push(Log {
                         inner: log.clone(),
                         block_hash: Some(block.header.hash()),
@@ -2280,10 +2282,10 @@ pub(crate) fn build_rpc_receipt(
         blob_gas_price: None,
         blob_gas_used: None,
     };
-    AnyTransactionReceipt {
+    AnyTransactionReceipt(WithOtherFields {
         inner: res_receipt,
         other,
-    }
+    })
 }
 
 // range is not inclusive, if we have the block but the transaction
@@ -2294,6 +2296,24 @@ fn check_tx_range(transactions_range: &Range<u64>, index: Uint<64, 1>) -> Option
         None
     } else {
         Some(())
+    }
+}
+
+#[inline]
+fn to_rpc_transaction(tx: Recovered<TransactionSigned>, tx_info: TransactionInfo) -> Transaction {
+    Transaction::from_transaction(tx.map(Into::into), tx_info)
+}
+
+#[inline]
+fn ensure_call_success(result: ExecutionResult) -> EthResult<Bytes> {
+    match result {
+        ExecutionResult::Success { output, .. } => Ok(output.into_data()),
+        ExecutionResult::Revert { output, .. } => {
+            Err(RpcInvalidTransactionError::Revert(RevertError::new(output)).into())
+        }
+        ExecutionResult::Halt { reason, gas, .. } => {
+            Err(RpcInvalidTransactionError::halt(reason, gas.tx_gas_used()).into())
+        }
     }
 }
 
@@ -2414,7 +2434,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             .l1_fee_rate;
 
         let block_env = get_pending_block_env(self, working_set);
-        let citrea_spec_id = fork_fn(block_env.number).spec_id;
+        let citrea_spec_id = fork_fn(block_env.number.to::<u64>()).spec_id;
         let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
 
         let cfg = self
@@ -2453,7 +2473,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let l1_fee = U256::from(l1_fee_rate).saturating_mul(U256::from(l1_diff_size));
 
         Ok(EstimatedTxExpenses {
-            gas_used: U64::from(result_and_state.result.gas_used()),
+            gas_used: U64::from(result_and_state.result.tx_gas_used()),
             block_gas_limit,
             base_fee,
             l1_fee,
@@ -2531,9 +2551,9 @@ fn get_pending_block_env<C: sov_modules_api::Context>(
     // set the lowest block id because we'll need to calculate the active spec id again
     // where this function is called
     let mut block_env = sealed_block_to_block_env(&latest_block.header);
-    block_env.number += 1;
+    block_env.number += U256::from(1u64);
 
-    let citrea_spec_id = fork_from_block_number(block_env.number).spec_id;
+    let citrea_spec_id = fork_from_block_number(block_env.number.to::<u64>()).spec_id;
 
     block_env.basefee = calculate_next_block_base_fee(
         latest_block.header.gas_used,
@@ -2543,13 +2563,11 @@ fn get_pending_block_env<C: sov_modules_api::Context>(
         citrea_spec_id,
     );
     // assume timestamp will increment the same between last block and the one before that
-    block_env.timestamp += time_diff;
+    block_env.timestamp += U256::from(time_diff);
 
     let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
-    block_env.blob_excess_gas_and_price = Some(BlobExcessGasAndPrice::new(
-        0,
-        evm_spec_id.is_enabled_in(SpecId::PRAGUE),
-    ));
+    block_env.blob_excess_gas_and_price =
+        Some(BlobExcessGasAndPrice::new_with_spec(0, evm_spec_id));
 
     block_env
 }

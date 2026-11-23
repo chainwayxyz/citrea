@@ -452,7 +452,7 @@ fn test_debug_trace_call_mux_memory_limit_logs() {
             GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::MuxTracer),
         );
         tracing_options.tracer_config = MuxConfig(HashMap::from_iter([(
-            GethDebugBuiltInTracerType::CallTracer,
+            GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer),
             Some(call_config.into()),
         )]))
         .into();
@@ -1051,7 +1051,7 @@ fn test_debug_trace_transaction_mux_memory_limit_logs() {
             GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::MuxTracer),
         );
         opts.tracer_config = MuxConfig(HashMap::from_iter([(
-            GethDebugBuiltInTracerType::CallTracer,
+            GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer),
             Some(call_config.into()),
         )]))
         .into();

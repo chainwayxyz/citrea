@@ -8,10 +8,9 @@ use alloy_primitives::{address, keccak256, Address, Bytes, TxKind, B256, U64};
 use alloy_rpc_types::{TransactionInput, TransactionRequest};
 use citrea_primitives::min_base_fee_per_gas;
 use rand::thread_rng;
-use revm::bytecode::eip7702::Eip7702Bytecode;
 use revm::primitives::{KECCAK_EMPTY, U256};
-use revm::state::Bytecode;
 use revm::Database;
+use revm_bytecode_v3::Bytecode;
 use secp256k1::SecretKey;
 use sov_modules_api::default_context::DefaultContext;
 use sov_modules_api::hooks::HookL2BlockInfo;
@@ -126,8 +125,8 @@ fn call_multiple_test() {
             .collect::<Vec<_>>(),
         [
             CitreaReceiptWithBloom {
-                receipt: reth_primitives::Receipt {
-                    tx_type: reth_primitives::TxType::Eip1559,
+                receipt: reth_ethereum_primitives::Receipt {
+                    tx_type: reth_ethereum_primitives::TxType::Eip1559,
                     success: true,
                     cumulative_gas_used: 132943,
                     logs: vec![]
@@ -138,8 +137,8 @@ fn call_multiple_test() {
                 l1_diff_size: 38
             },
             CitreaReceiptWithBloom {
-                receipt: reth_primitives::Receipt {
-                    tx_type: reth_primitives::TxType::Eip1559,
+                receipt: reth_ethereum_primitives::Receipt {
+                    tx_type: reth_ethereum_primitives::TxType::Eip1559,
                     success: true,
                     cumulative_gas_used: 176673,
                     logs: vec![]
@@ -150,8 +149,8 @@ fn call_multiple_test() {
                 l1_diff_size: 30
             },
             CitreaReceiptWithBloom {
-                receipt: reth_primitives::Receipt {
-                    tx_type: reth_primitives::TxType::Eip1559,
+                receipt: reth_ethereum_primitives::Receipt {
+                    tx_type: reth_ethereum_primitives::TxType::Eip1559,
                     success: true,
                     cumulative_gas_used: 203303,
                     logs: vec![]
@@ -162,8 +161,8 @@ fn call_multiple_test() {
                 l1_diff_size: 30
             },
             CitreaReceiptWithBloom {
-                receipt: reth_primitives::Receipt {
-                    tx_type: reth_primitives::TxType::Eip1559,
+                receipt: reth_ethereum_primitives::Receipt {
+                    tx_type: reth_ethereum_primitives::TxType::Eip1559,
                     success: true,
                     cumulative_gas_used: 229933,
                     logs: vec![]
@@ -241,8 +240,8 @@ fn call_test() {
             .collect::<Vec<_>>(),
         [
             CitreaReceiptWithBloom {
-                receipt: reth_primitives::Receipt {
-                    tx_type: reth_primitives::TxType::Eip1559,
+                receipt: reth_ethereum_primitives::Receipt {
+                    tx_type: reth_ethereum_primitives::TxType::Eip1559,
                     success: true,
                     cumulative_gas_used: 132943,
                     logs: vec![]
@@ -253,8 +252,8 @@ fn call_test() {
                 l1_diff_size: 38
             },
             CitreaReceiptWithBloom {
-                receipt: reth_primitives::Receipt {
-                    tx_type: reth_primitives::TxType::Eip1559,
+                receipt: reth_ethereum_primitives::Receipt {
+                    tx_type: reth_ethereum_primitives::TxType::Eip1559,
                     success: true,
                     cumulative_gas_used: 176673,
                     logs: vec![]
@@ -937,8 +936,8 @@ fn test_l1_fee_success() {
                 .iter(&mut working_set.accessory_state())
                 .collect::<Vec<_>>(),
             [CitreaReceiptWithBloom {
-                receipt: reth_primitives::Receipt {
-                    tx_type: reth_primitives::TxType::Eip1559,
+                receipt: reth_ethereum_primitives::Receipt {
+                    tx_type: reth_ethereum_primitives::TxType::Eip1559,
                     success: true,
                     cumulative_gas_used: 114235,
                     logs: vec![]
@@ -1111,8 +1110,8 @@ fn test_l1_fee_halt() {
             .collect::<Vec<_>>(),
         [
             CitreaReceiptWithBloom {
-                receipt: reth_primitives::Receipt {
-                    tx_type: reth_primitives::TxType::Eip1559,
+                receipt: reth_ethereum_primitives::Receipt {
+                    tx_type: reth_ethereum_primitives::TxType::Eip1559,
                     success: true,
                     cumulative_gas_used: 106947,
                     logs: vec![]
@@ -1123,8 +1122,8 @@ fn test_l1_fee_halt() {
                 l1_diff_size: 36 + L1_FEE_OVERHEAD as u64
             },
             CitreaReceiptWithBloom {
-                receipt: reth_primitives::Receipt {
-                    tx_type: reth_primitives::TxType::Eip1559,
+                receipt: reth_ethereum_primitives::Receipt {
+                    tx_type: reth_ethereum_primitives::TxType::Eip1559,
                     success: false,
                     cumulative_gas_used: 1106947,
                     logs: vec![]
@@ -1562,16 +1561,7 @@ fn test_eip7702_tx() {
             &signer1_account_info_post_tx.code_hash.unwrap(),
             &mut working_set.offchain_state()
         ),
-        Some(Bytecode::Eip7702(Eip7702Bytecode {
-            delegated_address: log_contract_address,
-            version: 0,
-            raw: [
-                Bytes::from_hex("0xef0100").unwrap(),
-                Bytes::from(log_contract_address.to_vec())
-            ]
-            .concat()
-            .into()
-        }))
+        Some(Bytecode::new_eip7702(log_contract_address.0 .0.into()))
     );
 
     // now let's see if we can call signer1 like it's log contract again
@@ -1685,16 +1675,7 @@ fn test_eip7702_tx() {
             &signer1_account_info_post_tx.code_hash.unwrap(),
             &mut working_set.offchain_state()
         ),
-        Some(Bytecode::Eip7702(Eip7702Bytecode {
-            delegated_address: set_arg_contract_address,
-            version: 0,
-            raw: [
-                Bytes::from_hex("0xef0100").unwrap(),
-                Bytes::from(set_arg_contract_address.to_vec())
-            ]
-            .concat()
-            .into()
-        }))
+        Some(Bytecode::new_eip7702(set_arg_contract_address.0 .0.into()))
     );
     // and assert storage change
     assert_eq!(
@@ -1770,16 +1751,7 @@ fn test_eip7702_tx() {
             &signer1_account_info_post_tx.code_hash.unwrap(),
             &mut working_set.offchain_state()
         ),
-        Some(Bytecode::Eip7702(Eip7702Bytecode {
-            delegated_address: set_arg_contract_address,
-            version: 0,
-            raw: [
-                Bytes::from_hex("0xef0100").unwrap(),
-                Bytes::from(set_arg_contract_address.to_vec())
-            ]
-            .concat()
-            .into()
-        }))
+        Some(Bytecode::new_eip7702(set_arg_contract_address.0 .0.into()))
     );
 
     assert_eq!(signer1_account_info_post_tx.nonce, 4);
@@ -2828,16 +2800,7 @@ fn test_eip7702_selfdestruct_delegation() {
             &signer1_info_after.code_hash.unwrap(),
             &mut working_set.offchain_state()
         ),
-        Some(Bytecode::Eip7702(Eip7702Bytecode {
-            delegated_address: self_destructor_address,
-            version: 0,
-            raw: [
-                Bytes::from_hex("0xef0100").unwrap(),
-                Bytes::from(self_destructor_address.to_vec())
-            ]
-            .concat()
-            .into()
-        }))
+        Some(Bytecode::new_eip7702(self_destructor_address.0 .0.into()))
     );
 
     // Balance should have been transferred to beneficiary (selfdestruct sends balance)

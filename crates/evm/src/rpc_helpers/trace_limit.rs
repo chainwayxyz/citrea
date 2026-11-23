@@ -26,10 +26,9 @@ use revm::context::ContextTr;
 use revm::context_interface::context::ContextError;
 use revm::inspector::JournalExt;
 use revm::interpreter::interpreter::EthInterpreter;
-use revm::interpreter::interpreter_types::{Jumps, LoopControl, ReturnData};
+use revm::interpreter::interpreter_types::{Jumps, ReturnData};
 use revm::interpreter::{
-    CallInputs, CallOutcome, CreateInputs, CreateOutcome, EOFCreateInputs, InstructionResult,
-    Interpreter,
+    CallInputs, CallOutcome, CreateInputs, CreateOutcome, InstructionResult, Interpreter,
 };
 use revm::primitives::{Address, Log, U256};
 use revm::{Inspector, JournalEntry};
@@ -251,7 +250,7 @@ where
             cost += 2 * interp.stack.len() * STACK_ITEM_SIZE;
         }
         if self.budget.record_memory {
-            let memory = interp.memory.borrow().context_memory().len();
+            let memory = interp.memory.context_memory().len();
             if self.memory_dirty {
                 cost += memory;
             }
@@ -270,9 +269,7 @@ where
 
         if let Some(limit) = self.budget.usage.exceeded() {
             *context.error() = Err(ContextError::Custom(trace_memory_limit_exceeded(limit)));
-            interp
-                .control
-                .set_instruction_result(InstructionResult::FatalExternalError);
+            interp.halt(InstructionResult::FatalExternalError);
         }
     }
 
@@ -284,7 +281,7 @@ where
         // map being copied.
         if self.budget.record_storage && matches!(self.current_op, opcode::SLOAD | opcode::SSTORE) {
             if let Some(JournalEntry::StorageChanged { address, key, .. }) =
-                context.journal_ref().last_journal().last()
+                context.journal_ref().journal().last()
             {
                 let slots = self.storage_slots.entry(*address).or_default();
                 slots.insert(*key);
@@ -296,7 +293,7 @@ where
         self.inner.step_end(interp, context)
     }
 
-    fn log(&mut self, interp: &mut Interpreter, context: &mut CTX, log: Log) {
+    fn log_full(&mut self, interp: &mut Interpreter, context: &mut CTX, log: Log) {
         if self.budget.record_logs {
             // A call tracer with `withLog` keeps each log - its data and topics - in the frame for
             // the life of the trace, so a log flood would otherwise exceed the budget uncharged.
@@ -307,7 +304,7 @@ where
                     + log.data.topics().len() * STACK_ITEM_SIZE,
             );
         }
-        self.inner.log(interp, context, log)
+        self.inner.log_full(interp, context, log)
     }
 
     fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
@@ -327,7 +324,7 @@ where
     }
 
     fn create(&mut self, context: &mut CTX, inputs: &mut CreateInputs) -> Option<CreateOutcome> {
-        self.charge_frame(inputs.init_code.len());
+        self.charge_frame(inputs.init_code().len());
         self.inner.create(context, inputs)
     }
 
@@ -344,29 +341,6 @@ where
         // the parent's next step reuses the snapshot taken before the create
         self.memory_dirty = false;
         self.inner.create_end(context, inputs, outcome)
-    }
-
-    fn eofcreate(
-        &mut self,
-        context: &mut CTX,
-        inputs: &mut EOFCreateInputs,
-    ) -> Option<CreateOutcome> {
-        self.charge_frame(0);
-        self.inner.eofcreate(context, inputs)
-    }
-
-    fn eofcreate_end(
-        &mut self,
-        context: &mut CTX,
-        inputs: &EOFCreateInputs,
-        outcome: &mut CreateOutcome,
-    ) {
-        if self.budget.record_frames {
-            self.charge(outcome.result.output.len());
-        }
-        // `EOFCREATE` is in `OpCode::modifies_memory`
-        self.memory_dirty = true;
-        self.inner.eofcreate_end(context, inputs, outcome)
     }
 
     fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {

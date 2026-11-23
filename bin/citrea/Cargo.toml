@@ -57,7 +57,7 @@ log-panics = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true, default-features = true }
 metrics-util = { workspace = true }
-reth-primitives = { workspace = true }
+reth-ethereum-primitives = { workspace = true }
 reth-tasks = { workspace = true }
 reth-transaction-pool = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

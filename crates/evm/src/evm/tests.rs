@@ -1,12 +1,13 @@
 use std::str::FromStr;
 
 use alloy_eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M;
-use alloy_primitives::map::HashMap;
 use alloy_primitives::{Address, TxKind, U256};
-use reth_primitives::{Recovered, TransactionSigned};
+use reth_ethereum_primitives::TransactionSigned;
+use reth_primitives_traits::Recovered;
 use revm::context::result::{ExecutionResult, Output};
 use revm::context::{BlockEnv, CfgEnv};
 use revm::primitives::hardfork::SpecId;
+use revm::primitives::AddressMap;
 use revm::state::{Account, EvmStorageSlot};
 use revm::DatabaseCommit;
 use sov_modules_api::{Spec, SpecId as CitreaSpecId, StateValueAccessor, WorkingSet};
@@ -48,9 +49,11 @@ fn db_commit_pre_sload_fix_persists_unchanged_storage_slots() {
 
     let mut account = Account::default();
     account.mark_touch();
-    account.storage.insert(key, EvmStorageSlot::new(U256::ZERO));
+    account
+        .storage
+        .insert(key, EvmStorageSlot::new(U256::ZERO, Default::default()));
 
-    let mut changes = HashMap::default();
+    let mut changes = AddressMap::default();
     changes.insert(address, account);
 
     {
@@ -79,15 +82,16 @@ fn db_commit_sload_fix_skips_unchanged_storage_slots() {
 
     let mut account = Account::default();
     account.mark_touch();
-    account
-        .storage
-        .insert(unchanged_key, EvmStorageSlot::new(U256::ZERO));
+    account.storage.insert(
+        unchanged_key,
+        EvmStorageSlot::new(U256::ZERO, Default::default()),
+    );
     account.storage.insert(
         changed_key,
-        EvmStorageSlot::new_changed(U256::ZERO, changed_value),
+        EvmStorageSlot::new_changed(U256::ZERO, changed_value, Default::default()),
     );
 
-    let mut changes = HashMap::default();
+    let mut changes = AddressMap::default();
     changes.insert(address, account);
 
     {
@@ -114,11 +118,11 @@ fn db_commit_pomelo_selfdestruct_does_not_allocate_an_empty_account() {
     let evm = Evm::<C>::default();
     let address = Address::from([0x46; 20]);
 
-    let mut account = Account::new_not_existing();
+    let mut account = Account::new_not_existing(Default::default());
     account.mark_touch();
     account.mark_selfdestruct();
 
-    let mut changes = HashMap::default();
+    let mut changes = AddressMap::default();
     changes.insert(address, account);
 
     {
@@ -144,11 +148,11 @@ fn db_commit_pre_pomelo_selfdestruct_preserves_legacy_empty_account() {
     let evm = Evm::<C>::default();
     let address = Address::from([0x47; 20]);
 
-    let mut account = Account::new_not_existing();
+    let mut account = Account::new_not_existing(Default::default());
     account.mark_touch();
     account.mark_selfdestruct();
 
-    let mut changes = HashMap::default();
+    let mut changes = AddressMap::default();
     changes.insert(address, account);
 
     {
@@ -311,22 +315,20 @@ mod bytecode_canonicalization {
     use std::str::FromStr;
     use std::sync::Arc;
 
-    use alloy_primitives::map::HashMap;
-    use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
-    use revm::bytecode::eip7702::Eip7702Bytecode;
-    use revm::bytecode::eof::Eof;
+    use alloy_primitives::{keccak256, Address, B256, U256};
     use revm::bytecode::opcode::{JUMPDEST, POP, PUSH1, STOP};
-    use revm::bytecode::JumpTable;
-    use revm::state::{Account, AccountInfo, Bytecode};
+    use revm::primitives::AddressMap;
+    use revm::state::{Account, AccountInfo, Bytecode as RuntimeBytecode};
     use revm::{Database, DatabaseCommit};
+    use revm_bytecode_v3::eip7702::Eip7702Bytecode;
+    use revm_bytecode_v3::{Bytecode, Eof, JumpTable};
     use sov_modules_api::default_context::ZkDefaultContext;
-    use sov_modules_api::{SpecId as CitreaSpecId, WorkingSet};
+    use sov_modules_api::{SpecId as CitreaSpecId, StateMapAccessor, WorkingSet};
     use sov_prover_storage_manager::new_orphan_storage;
     use sov_state::{Witness, ZkStorage};
 
     use super::C;
     use crate::evm::db::{DBError, EvmDb};
-    use crate::evm::db_init::InitEvmDb;
     use crate::smart_contracts::SimpleStorageContract;
     use crate::tests::utils::{commit, config_push_contracts};
     use crate::{Evm, EvmConfig};
@@ -338,17 +340,21 @@ mod bytecode_canonicalization {
     /// the entire job of jump analysis.
     const RUNTIME: [u8; 5] = [PUSH1, JUMPDEST, POP, JUMPDEST, STOP];
 
+    fn runtime_bytecode(code: &Bytecode) -> RuntimeBytecode {
+        RuntimeBytecode::new_raw(code.original_byte_slice().to_vec().into())
+    }
+
     /// Stores `stored` under `code_hash` the way genesis does, commits it, then reads it
     /// back on a fresh working set -- so the read misses the cache and reaches storage,
     /// which is the only place the verification runs.
-    fn read_back(code_hash: B256, stored: Bytecode) -> Result<Bytecode, DBError> {
+    fn read_back(code_hash: B256, stored: Bytecode) -> Result<RuntimeBytecode, DBError> {
         let tmpdir = tempfile::tempdir().unwrap();
         let storage = new_orphan_storage(tmpdir.path()).unwrap();
         let evm = Evm::<C>::default();
 
         let mut working_set = WorkingSet::new(storage.clone());
-        evm.get_db(&mut working_set, CitreaSpecId::latest())
-            .insert_code(code_hash, stored);
+        evm.offchain_code
+            .set(&code_hash, &stored, &mut working_set.offchain_state());
         commit(working_set, storage.clone());
 
         let mut working_set = WorkingSet::new(storage);
@@ -359,23 +365,26 @@ mod bytecode_canonicalization {
     #[test]
     fn code_by_hash_returns_honest_bytecode_unchanged() {
         for runtime in [
-            Bytes::from_static(&RUNTIME),
-            Bytes::from(SimpleStorageContract::default().byte_code()),
-            Bytecode::new_eip7702(Address::from([0x11; 20])).original_bytes(),
+            RUNTIME.to_vec().into(),
+            SimpleStorageContract::default().byte_code().to_vec().into(),
+            Bytecode::new_eip7702([0x11; 20].into()).original_bytes(),
         ] {
             // What genesis (`Bytecode::new_raw`) and REVM's own deploy-time
             // analysis both produce. Re-deriving must reproduce it bit for bit,
             // or this would change historical execution and need a fork gate.
             let honest = Bytecode::new_raw(runtime.clone());
 
-            assert_eq!(read_back(keccak256(&runtime), honest.clone()), Ok(honest));
+            assert_eq!(
+                read_back(keccak256(runtime.as_ref()), honest.clone()),
+                Ok(runtime_bytecode(&honest))
+            );
         }
     }
 
     #[test]
     fn code_by_hash_rejects_a_forged_jump_table() {
-        let runtime = Bytes::from_static(&RUNTIME);
-        let code_hash = keccak256(&runtime);
+        let runtime: revm_primitives_v3::Bytes = RUNTIME.to_vec().into();
+        let code_hash = keccak256(runtime.as_ref());
         let honest = Bytecode::new_raw(runtime.clone());
 
         let Bytecode::LegacyAnalyzed(analyzed) = &honest else {
@@ -391,7 +400,7 @@ mod bytecode_canonicalization {
 
         // A well-formed value whose bytes hash correctly, so it survives any
         // check made against the code hash alone.
-        assert_eq!(forged.hash_slow(), code_hash);
+        assert_eq!(forged.hash_slow().as_slice(), code_hash.as_slice());
 
         // The honest analysis disagrees, which is what the check catches: it never
         // becomes the jump table the interpreter runs against.
@@ -411,19 +420,20 @@ mod bytecode_canonicalization {
 
     #[test]
     fn code_by_hash_rejects_an_eip7702_wrapper_around_contract_code() {
-        let runtime = Bytes::from(SimpleStorageContract::default().byte_code());
-        let code_hash = keccak256(&runtime);
+        let runtime: revm_primitives_v3::Bytes =
+            SimpleStorageContract::default().byte_code().to_vec().into();
+        let code_hash = keccak256(runtime.as_ref());
 
         // `Eip7702Bytecode`'s fields are public and its `Deserialize` derive
         // bypasses `new_raw`, so nothing forces `raw` to be a 23-byte designator.
         // `original_byte_slice()` returns `raw` for this variant, so the value
         // hashes to the genuine contract while delegating every call away from it.
         let forged = Bytecode::Eip7702(Eip7702Bytecode {
-            delegated_address: Address::from([0xaa; 20]),
+            delegated_address: [0xaa; 20].into(),
             version: 0,
             raw: runtime.clone(),
         });
-        assert_eq!(forged.hash_slow(), code_hash);
+        assert_eq!(forged.hash_slow().as_slice(), code_hash.as_slice());
 
         assert_eq!(
             read_back(code_hash, forged),
@@ -434,20 +444,20 @@ mod bytecode_canonicalization {
 
     #[test]
     fn code_by_hash_rejects_a_forged_eip7702_delegation_target() {
-        let genuine = Address::from([0x11; 20]);
+        let genuine = [0x11; 20].into();
         let designator = Bytecode::new_eip7702(genuine);
         let raw = designator.original_bytes();
 
         // A genuine 23-byte designator whose cached `delegated_address` disagrees
         // with the bytes it is derived from.
         let forged = Bytecode::Eip7702(Eip7702Bytecode {
-            delegated_address: Address::from([0xaa; 20]),
+            delegated_address: [0xaa; 20].into(),
             version: 0,
             raw,
         });
 
-        let code_hash = designator.hash_slow();
-        assert_eq!(forged.hash_slow(), code_hash);
+        let code_hash = B256::from_slice(designator.hash_slow().as_slice());
+        assert_eq!(forged.hash_slow().as_slice(), code_hash.as_slice());
 
         assert_eq!(
             read_back(code_hash, forged),
@@ -458,7 +468,7 @@ mod bytecode_canonicalization {
 
     #[test]
     fn code_by_hash_rejects_code_that_is_not_the_preimage_of_its_key() {
-        let unrelated = Bytecode::new_raw(Bytes::from_static(&[STOP]));
+        let unrelated = Bytecode::new_raw(vec![STOP].into());
 
         assert_eq!(
             read_back(keccak256(RUNTIME), unrelated),
@@ -499,7 +509,7 @@ mod bytecode_canonicalization {
 
     #[test]
     fn code_by_hash_rejects_an_original_len_past_its_buffer() {
-        let runtime = Bytes::from_static(&RUNTIME);
+        let runtime: revm_primitives_v3::Bytes = RUNTIME.to_vec().into();
         let honest = Bytecode::new_raw(runtime.clone());
 
         // `original_byte_slice()` indexes straight into the buffer, so reading
@@ -507,7 +517,7 @@ mod bytecode_canonicalization {
         let forged = with_forged_original_len(&honest, 200);
 
         assert_eq!(
-            read_back(keccak256(&runtime), forged),
+            read_back(keccak256(runtime.as_ref()), forged),
             Err(DBError::MalformedCode)
         );
     }
@@ -516,8 +526,8 @@ mod bytecode_canonicalization {
     /// honest one it collides with: same bytes and therefore the same hash, with the two
     /// meaningful jump-table bits inverted.
     fn honest_and_forged() -> (B256, Bytecode, Bytecode) {
-        let runtime = Bytes::from_static(&RUNTIME);
-        let code_hash = keccak256(&runtime);
+        let runtime: revm_primitives_v3::Bytes = RUNTIME.to_vec().into();
+        let code_hash = keccak256(runtime.as_ref());
         let honest = Bytecode::new_raw(runtime.clone());
 
         let Bytecode::LegacyAnalyzed(analyzed) = &honest else {
@@ -526,27 +536,25 @@ mod bytecode_canonicalization {
         let padded = analyzed.bytecode().clone();
         let forged_table = JumpTable::from_slice(&[0b0000_0010, 0, 0, 0, 0], padded.len());
         let forged = Bytecode::new_analyzed(padded, runtime.len(), forged_table);
-        assert_eq!(forged.hash_slow(), code_hash);
+        assert_eq!(forged.hash_slow().as_slice(), code_hash.as_slice());
 
         (code_hash, honest, forged)
     }
 
     /// A deployment of `code` at `address`, shaped the way revm hands it to
     /// `DatabaseCommit::commit`.
-    fn deployment(address: Address, code_hash: B256, code: &Bytecode) -> HashMap<Address, Account> {
-        let mut account = Account {
-            info: AccountInfo {
-                balance: U256::ZERO,
-                nonce: 1,
-                code_hash,
-                code: Some(code.clone()),
-            },
-            ..Default::default()
-        };
+    fn deployment(address: Address, code_hash: B256, code: &Bytecode) -> AddressMap<Account> {
+        let mut account = Account::from(AccountInfo {
+            balance: U256::ZERO,
+            nonce: 1,
+            code_hash,
+            code: Some(runtime_bytecode(code)),
+            account_id: None,
+        });
         account.mark_created();
         account.mark_touch();
 
-        let mut changes = HashMap::default();
+        let mut changes = AddressMap::default();
         changes.insert(address, account);
         changes
     }
@@ -569,8 +577,8 @@ mod bytecode_canonicalization {
         let evm = Evm::<C>::default();
 
         let mut working_set = WorkingSet::new(storage.clone());
-        evm.get_db(&mut working_set, CitreaSpecId::latest())
-            .insert_code(code_hash, forged);
+        evm.offchain_code
+            .set(&code_hash, &forged, &mut working_set.offchain_state());
         commit(working_set, storage.clone());
 
         // Deploy, then read the code back on the same working set -- what a block that
@@ -579,7 +587,7 @@ mod bytecode_canonicalization {
         let mut db: EvmDb<'_, C> = evm.get_db(&mut working_set, CitreaSpecId::latest());
         db.commit(deployment(Address::from([0x42; 20]), code_hash, &honest));
 
-        assert_eq!(db.code_by_hash(code_hash), Ok(honest));
+        assert_eq!(db.code_by_hash(code_hash), Ok(runtime_bytecode(&honest)));
     }
 
     /// The write condition is "this account did not already have this code", compared
@@ -589,8 +597,9 @@ mod bytecode_canonicalization {
     /// an account whose code hash is unchanged writes nothing.
     #[test]
     fn db_commit_stores_code_per_account_not_per_code_hash() {
-        let runtime = Bytes::from(SimpleStorageContract::default().byte_code());
-        let code_hash = keccak256(&runtime);
+        let runtime: revm_primitives_v3::Bytes =
+            SimpleStorageContract::default().byte_code().to_vec().into();
+        let code_hash = keccak256(runtime.as_ref());
         let honest = Bytecode::new_raw(runtime);
 
         let tmpdir = tempfile::tempdir().unwrap();
@@ -613,18 +622,18 @@ mod bytecode_canonicalization {
         let mut db: EvmDb<'_, C> = evm.get_db(&mut working_set, CitreaSpecId::latest());
         db.commit(deployment(first, code_hash, &honest));
 
-        assert_eq!(db.code_by_hash(code_hash), Ok(honest));
+        assert_eq!(db.code_by_hash(code_hash), Ok(runtime_bytecode(&honest)));
     }
 
     /// Records `stored` in an offchain witness, then resolves it through `ZkStorage`.
-    fn read_back_zk(code_hash: B256, stored: Bytecode) -> Result<Bytecode, DBError> {
+    fn read_back_zk(code_hash: B256, stored: Bytecode) -> Result<RuntimeBytecode, DBError> {
         let tmpdir = tempfile::tempdir().unwrap();
         let storage = new_orphan_storage(tmpdir.path()).unwrap();
         let evm = Evm::<C>::default();
 
         let mut working_set = WorkingSet::new(storage.clone());
-        evm.get_db(&mut working_set, CitreaSpecId::latest())
-            .insert_code(code_hash, stored);
+        evm.offchain_code
+            .set(&code_hash, &stored, &mut working_set.offchain_state());
         commit(working_set, storage.clone());
 
         // The storage value is added to the witness before `code_by_hash` validates it.
@@ -644,12 +653,12 @@ mod bytecode_canonicalization {
 
     #[test]
     fn circuit_reads_honest_code_from_the_witness_hint() {
-        let runtime = Bytes::from_static(&RUNTIME);
+        let runtime: revm_primitives_v3::Bytes = RUNTIME.to_vec().into();
         let honest = Bytecode::new_raw(runtime.clone());
 
         assert_eq!(
-            read_back_zk(keccak256(&runtime), honest.clone()),
-            Ok(honest)
+            read_back_zk(keccak256(runtime.as_ref()), honest.clone()),
+            Ok(runtime_bytecode(&honest))
         );
     }
 
@@ -670,8 +679,8 @@ mod bytecode_canonicalization {
         let evm = Evm::<C>::default();
 
         let mut working_set = WorkingSet::new(storage.clone());
-        evm.get_db(&mut working_set, CitreaSpecId::latest())
-            .insert_code(code_hash, forged);
+        evm.offchain_code
+            .set(&code_hash, &forged, &mut working_set.offchain_state());
         commit(working_set, storage.clone());
 
         let mut working_set = WorkingSet::new(storage.clone());
@@ -681,7 +690,7 @@ mod bytecode_canonicalization {
 
         let mut working_set = WorkingSet::new(storage);
         let mut db: EvmDb<'_, C> = evm.get_db(&mut working_set, CitreaSpecId::latest());
-        assert_eq!(db.code_by_hash(code_hash), Ok(honest));
+        assert_eq!(db.code_by_hash(code_hash), Ok(runtime_bytecode(&honest)));
     }
 
     /// Applies the forged jump-table primitive to the Bridge implementation in genesis.
@@ -691,14 +700,16 @@ mod bytecode_canonicalization {
         config_push_contracts(&mut config, None);
 
         let bridge = Address::from_str("0x3200000000000000000000000000000000000002").unwrap();
-        let runtime = config
+        let runtime: revm_primitives_v3::Bytes = config
             .data
             .into_iter()
             .find(|account| account.address == bridge)
             .expect("the Bridge is a genesis account")
-            .code;
+            .code
+            .to_vec()
+            .into();
 
-        let code_hash = keccak256(&runtime);
+        let code_hash = keccak256(runtime.as_ref());
         let honest = Bytecode::new_raw(runtime);
 
         let Bytecode::LegacyAnalyzed(analyzed) = &honest else {
@@ -709,7 +720,7 @@ mod bytecode_canonicalization {
 
         let zeroed = JumpTable::from_slice(&vec![0u8; padded.len().div_ceil(8)], padded.len());
         let forged = Bytecode::new_analyzed(padded, honest.original_byte_slice().len(), zeroed);
-        assert_eq!(forged.hash_slow(), code_hash);
+        assert_eq!(forged.hash_slow().as_slice(), code_hash.as_slice());
         assert_ne!(
             honest_table,
             *forged.legacy_jump_table().unwrap(),
@@ -726,14 +737,15 @@ mod bytecode_canonicalization {
     /// Ordinary legacy bytes cannot be accepted with forged EOF metadata.
     #[test]
     fn code_by_hash_rejects_an_eof_wrapper_around_contract_code() {
-        let runtime = Bytes::from(SimpleStorageContract::default().byte_code());
-        let code_hash = keccak256(&runtime);
+        let runtime: revm_primitives_v3::Bytes =
+            SimpleStorageContract::default().byte_code().to_vec().into();
+        let code_hash = keccak256(runtime.as_ref());
 
         let forged = Bytecode::Eof(Arc::new(Eof {
             raw: runtime.clone(),
             ..Default::default()
         }));
-        assert_eq!(forged.hash_slow(), code_hash);
+        assert_eq!(forged.hash_slow().as_slice(), code_hash.as_slice());
 
         assert_eq!(
             read_back(code_hash, forged),

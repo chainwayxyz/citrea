@@ -6,6 +6,7 @@ use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use revm::context::DBErrorMarker;
 use revm::state::{AccountInfo as ReVmAccountInfo, Bytecode};
 use revm::Database;
+use revm_bytecode_v3::Bytecode as StoredBytecode;
 use sov_modules_api::{SpecId, StateMapAccessor, WorkingSet};
 
 #[cfg(feature = "native")]
@@ -43,32 +44,43 @@ impl std::fmt::Display for DBError {
 /// any of the value's derived fields.
 ///
 /// Returns `None` when the value is structurally malformed
-fn committed_bytes(code: &Bytecode) -> Option<Bytes> {
+fn committed_bytes(code: &StoredBytecode) -> Option<Bytes> {
     match code {
-        Bytecode::LegacyAnalyzed(analyzed) => {
+        StoredBytecode::LegacyAnalyzed(analyzed) => {
             let padded = analyzed.bytecode();
             let original_len = analyzed.original_len();
-            (original_len <= padded.len()).then(|| padded.slice(..original_len))
+            (original_len <= padded.len()).then(|| Bytes::copy_from_slice(&padded[..original_len]))
         }
-        Bytecode::Eof(eof) => Some(eof.raw().clone()),
-        Bytecode::Eip7702(eip7702) => Some(eip7702.raw().clone()),
+        StoredBytecode::Eof(_) => None,
+        StoredBytecode::Eip7702(eip7702) => Some(Bytes::copy_from_slice(eip7702.raw())),
     }
 }
 
 /// Checks that `code` is exactly what `code_hash` commits to, including every field revm
 /// derives from the code bytes.
-fn verify_code(code_hash: B256, code: &Bytecode) -> Result<(), DBError> {
+fn verify_code(code_hash: B256, code: &StoredBytecode) -> Result<(), DBError> {
     let committed = committed_bytes(code).ok_or(DBError::MalformedCode)?;
     if keccak256(&committed) != code_hash {
         return Err(DBError::CodeHashMismatch);
     }
 
-    let canonical = Bytecode::new_raw_checked(committed).map_err(|_| DBError::MalformedCode)?;
+    let canonical = StoredBytecode::new_raw_checked(committed.to_vec().into())
+        .map_err(|_| DBError::MalformedCode)?;
     if canonical != *code {
         return Err(DBError::MalformedCode);
     }
 
     Ok(())
+}
+
+/// Converts runtime bytecode to the format used by v3 offchain storage.
+pub(super) fn stored_bytecode(code: &Bytecode) -> StoredBytecode {
+    let raw = code.original_byte_slice().to_vec().into();
+    if code.is_eip7702() {
+        StoredBytecode::new_raw(raw)
+    } else {
+        StoredBytecode::new_legacy(raw)
+    }
 }
 
 pub(crate) struct EvmDb<'a, C: sov_modules_api::Context> {
@@ -117,6 +129,30 @@ impl<'a, C: sov_modules_api::Context> EvmDb<'a, C> {
     }
 }
 
+impl<C: sov_modules_api::Context> Evm<C> {
+    /// Loads contract bytecode by hash and converts it to revm's runtime format.
+    pub fn get_bytecode(
+        &self,
+        code_hash: &B256,
+        working_set: &mut WorkingSet<C::Storage>,
+    ) -> Result<Option<Bytecode>, DBError> {
+        self.offchain_code
+            .get_with_verification_on_no_cache(
+                code_hash,
+                |val| {
+                    val.as_ref()
+                        .map_or(Ok(()), |code| verify_code(*code_hash, code))
+                },
+                &mut working_set.offchain_state(),
+            )?
+            .map(|code| {
+                let raw = committed_bytes(&code).ok_or(DBError::MalformedCode)?;
+                Bytecode::new_raw_checked(raw).map_err(|_| DBError::MalformedCode)
+            })
+            .transpose()
+    }
+}
+
 impl<C: sov_modules_api::Context> Database for EvmDb<'_, C> {
     type Error = DBError;
 
@@ -127,15 +163,7 @@ impl<C: sov_modules_api::Context> Database for EvmDb<'_, C> {
 
     fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
         self.evm
-            .offchain_code
-            .get_with_verification_on_no_cache(
-                &code_hash,
-                |val| {
-                    val.as_ref()
-                        .map_or(Ok(()), |code| verify_code(code_hash, code))
-                },
-                &mut self.working_set.offchain_state(),
-            )?
+            .get_bytecode(&code_hash, self.working_set)?
             .ok_or(DBError::UnknownCodeHash)
     }
 
@@ -249,7 +277,7 @@ pub mod immutable {
 
     // FIXME: https://github.com/paradigmxyz/revm-inspectors/pull/278
     impl<C: sov_modules_api::Context> revm::DatabaseCommit for EvmDbRef<'_, '_, C> {
-        fn commit(&mut self, _changes: revm::primitives::HashMap<Address, revm::state::Account>) {
+        fn commit(&mut self, _changes: revm::primitives::AddressMap<revm::state::Account>) {
             // do nothing
         }
     }

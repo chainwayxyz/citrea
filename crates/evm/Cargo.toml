@@ -43,8 +43,8 @@ alloy-rpc-types-trace = { workspace = true, optional = true }
 alloy-serde = { workspace = true, optional = true }
 alloy-sol-types = { workspace = true }
 k256 = { workspace = true, features = ["schnorr"] }
-reth-primitives = { workspace = true, default-features = false }
-reth-primitives-traits = { workspace = true, default-features = false }
+reth-ethereum-primitives = { workspace = true, default-features = false }
+reth-primitives-traits = { workspace = true, default-features = false, features = ["serde"] }
 reth-provider = { workspace = true, optional = true }
 reth-rpc = { workspace = true, optional = true }
 reth-rpc-eth-api = { workspace = true, optional = true }
@@ -54,8 +54,9 @@ reth-rpc-types-compat = { workspace = true, optional = true }
 reth-tasks = { workspace = true, optional = true }
 reth-transaction-pool = { workspace = true, optional = true }
 revm = { workspace = true, default-features = false }
+# Keep the bytecode type that v3 databases and batch-proof witnesses use for BCS.
+revm-bytecode-v3 = { package = "revm-bytecode", version = "=2.0.0", default-features = false, features = ["serde"] }
 revm-inspectors = { workspace = true, optional = true, features = ["js-tracer"] }
-revm-precompile = { workspace = true }
 
 [dev-dependencies]
 alloy = { workspace = true, features = ["consensus", "providers", "signers", "signer-local"] }
@@ -70,6 +71,7 @@ reth-chainspec = { workspace = true }
 reth-db = { workspace = true }
 reth-errors = { workspace = true }
 reth-rpc-eth-types = { workspace = true }
+revm-primitives-v3 = { package = "revm-primitives", version = "=17.0.0", default-features = false }
 rstest = "0.28.0"
 secp256k1 = { workspace = true }
 sha2 = { workspace = true }
@@ -96,6 +98,7 @@ native = [
   "revm/serde",
   "dep:reth-tasks",
   "dep:reth-transaction-pool",
+  "alloy-consensus/secp256k1",
   "dep:revm-inspectors",
   "dep:reth-provider",
   "dep:alloy-rpc-types",

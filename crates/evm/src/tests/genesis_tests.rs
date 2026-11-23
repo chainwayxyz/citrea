@@ -1,12 +1,12 @@
 use std::sync::LazyLock;
 
 use alloy_consensus::constants::{EMPTY_RECEIPTS, EMPTY_TRANSACTIONS, EMPTY_WITHDRAWALS};
-use alloy_consensus::EMPTY_OMMER_ROOT_HASH;
+use alloy_consensus::{Header, EMPTY_OMMER_ROOT_HASH};
 use alloy_eips::eip1559::{BaseFeeParams, ETHEREUM_BLOCK_GAS_LIMIT_30M};
 use alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
 use alloy_primitives::hex_literal::hex;
 use alloy_primitives::{Address, Bloom, Bytes, B256, B64, U256};
-use reth_primitives::{Header, SealedHeader};
+use reth_primitives_traits::SealedHeader;
 use sov_modules_api::prelude::*;
 
 use crate::evm::primitive_types::SealedBlock;
@@ -141,6 +141,8 @@ fn genesis_block() {
                     blob_gas_used: Some(0),
                     excess_blob_gas: Some(0),
                     parent_beacon_block_root: Some(B256::ZERO),
+                    block_access_list_hash: None,
+                    slot_number: None,
                     requests_hash: Some(EMPTY_REQUESTS_HASH),
                 },
                 *GENESIS_HASH
@@ -184,6 +186,8 @@ fn genesis_head() {
             blob_gas_used: Some(0),
             excess_blob_gas: Some(0),
             parent_beacon_block_root: Some(B256::ZERO),
+            block_access_list_hash: None,
+            slot_number: None,
             requests_hash: Some(EMPTY_REQUESTS_HASH),
         }
     );

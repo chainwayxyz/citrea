@@ -43,8 +43,9 @@ alloy-rpc-types-txpool = { workspace = true }
 alloy-sol-types = { workspace = true }
 reth-chainspec = { workspace = true }
 reth-db = { workspace = true }
+reth-ethereum-primitives = { workspace = true }
+reth-evm-ethereum = { workspace = true }
 reth-execution-types = { workspace = true }
-reth-primitives = { workspace = true }
 reth-primitives-traits = { workspace = true }
 reth-provider = { workspace = true }
 reth-rpc = { workspace = true }

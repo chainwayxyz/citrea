@@ -8,8 +8,8 @@ use alloy_rpc_types_trace::geth::{
 use reth_rpc_eth_api::FromEthApiError;
 use reth_rpc_eth_types::error::{EthApiError, EthResult, RpcInvalidTransactionError};
 use revm::context::result::{EVMError, ResultAndState};
-use revm::context::{Cfg, CfgEnv, JournalTr, Transaction, TxEnv};
-use revm::{Context, ExecuteEvm, InspectEvm, Inspector, Journal};
+use revm::context::{CfgEnv, JournalTr, Transaction, TxEnv};
+use revm::{Context, ExecuteEvm, Inspector, Journal};
 use revm_inspectors::tracing::geth::PrestateError;
 use revm_inspectors::tracing::js::JsInspector;
 use revm_inspectors::tracing::{
@@ -93,7 +93,7 @@ pub(crate) fn trace_call<C: sov_modules_api::Context>(
                     )?;
                     let frame = inspector
                         .into_geth_builder()
-                        .geth_call_traces(call_config, res.result.gas_used());
+                        .geth_call_traces(call_config, res.result.tx_gas_used());
                     Ok(frame.into())
                 }
                 GethDebugBuiltInTracerType::PreStateTracer => {
@@ -198,7 +198,8 @@ pub(crate) fn trace_call<C: sov_modules_api::Context>(
                         budget,
                     )?;
                     let tx_info = TransactionInfo {
-                        block_number: Some(block_env.number),
+                        block_number: Some(block_number_to_u64(block_env.number)?),
+                        block_timestamp: Some(block_env.timestamp.to::<u64>()),
                         base_fee: Some(block_env.basefee),
                         hash: None,
                         block_hash: None,
@@ -217,6 +218,9 @@ pub(crate) fn trace_call<C: sov_modules_api::Context>(
                     // request budget (see the direct prestate and flat-call paths).
                     usage.charge(size);
                     Ok(frame.into())
+                }
+                GethDebugBuiltInTracerType::Erc7562Tracer => {
+                    Err(EthApiError::Unsupported("ERC-7562 tracer is not supported"))
                 }
                 GethDebugBuiltInTracerType::NoopTracer => Ok(NoopFrame::default().into()),
             },
@@ -259,7 +263,7 @@ pub(crate) fn trace_call<C: sov_modules_api::Context>(
         &mut inspector,
         TraceMemoryBudget::steps(usage, &inspector_config),
     )?;
-    let gas_used = res.result.gas_used();
+    let gas_used = res.result.tx_gas_used();
     let return_value = res.result.into_output().unwrap_or_default();
     let frame = inspector
         .into_geth_builder()
@@ -324,7 +328,7 @@ pub(crate) fn trace_transaction<C: sov_modules_api::Context>(
                     )?;
                     let frame = inspector
                         .into_geth_builder()
-                        .geth_call_traces(call_config, res.result.gas_used());
+                        .geth_call_traces(call_config, res.result.tx_gas_used());
                     Ok((frame.into(), res.state))
                 }
                 GethDebugBuiltInTracerType::PreStateTracer => {
@@ -429,7 +433,8 @@ pub(crate) fn trace_transaction<C: sov_modules_api::Context>(
                         budget,
                     )?;
                     let tx_info = TransactionInfo {
-                        block_number: Some(block_env.number),
+                        block_number: Some(block_number_to_u64(block_env.number)?),
+                        block_timestamp: Some(block_env.timestamp.to::<u64>()),
                         base_fee: Some(block_env.basefee),
                         hash: None,
                         block_hash: None,
@@ -447,6 +452,9 @@ pub(crate) fn trace_transaction<C: sov_modules_api::Context>(
                     // request budget (see the direct prestate and flat-call paths).
                     usage.charge(size);
                     return Ok((frame.into(), res.state));
+                }
+                GethDebugBuiltInTracerType::Erc7562Tracer => {
+                    Err(EthApiError::Unsupported("ERC-7562 tracer is not supported"))
                 }
                 GethDebugBuiltInTracerType::NoopTracer => {
                     Ok((NoopFrame::default().into(), Default::default()))
@@ -498,13 +506,22 @@ pub(crate) fn trace_transaction<C: sov_modules_api::Context>(
         &mut inspector,
         TraceMemoryBudget::steps(usage, &inspector_config),
     )?;
-    let gas_used = res.result.gas_used();
+    let gas_used = res.result.tx_gas_used();
     let return_value = res.result.into_output().unwrap_or_default();
     let frame = inspector
         .into_geth_builder()
         .geth_traces(gas_used, return_value, config);
 
     Ok((frame.into(), res.state))
+}
+
+fn block_number_to_u64(block_number: U256) -> EthResult<u64> {
+    if block_number > U256::from(u64::MAX) {
+        return Err(EthApiError::InvalidParams(
+            "block number exceeds u64::MAX".to_string(),
+        ));
+    }
+    Ok(block_number.to::<u64>())
 }
 
 /// Executes the [Env] against the given [Database] without committing state changes.
@@ -534,11 +551,12 @@ where
     ext.set_current_tx_hash(tx_hash);
 
     let mut journal = Journal::new(db);
-    journal.set_spec_id(config_env.spec());
+    journal.set_spec_id(*config_env.spec());
     let mut evm = Context {
         block: block_env,
         cfg: config_env,
         chain: &mut ext,
+        local: Default::default(),
         tx: tx_env,
         error: Ok(()),
         journaled_state: journal,
@@ -573,11 +591,12 @@ where
     ext.set_current_tx_hash(&tmp_hash);
 
     let mut journal = Journal::new(db);
-    journal.set_spec_id(config_env.spec());
+    journal.set_spec_id(*config_env.spec());
     let mut evm = Context {
         block: block_env,
         cfg: config_env,
         chain: &mut ext,
+        local: Default::default(),
         tx: tx_env,
         error: Ok(()),
         journaled_state: journal,
@@ -607,11 +626,12 @@ where
     ext.set_current_tx_hash(&tmp_hash);
 
     let mut journal = Journal::new(db);
-    journal.set_spec_id(config_env.spec());
+    journal.set_spec_id(*config_env.spec());
     let mut evm = Context {
         block: block_env,
         cfg: config_env,
         chain: &mut ext,
+        local: Default::default(),
         tx: tx_env,
         error: Ok(()),
         journaled_state: journal,

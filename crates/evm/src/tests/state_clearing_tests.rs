@@ -1,5 +1,5 @@
-use alloy_primitives::map::HashMap;
 use alloy_primitives::{Address, U256};
+use revm::primitives::AddressMap;
 use revm::state::Account;
 use revm::DatabaseCommit;
 use sov_rollup_interface::spec::SpecId;
@@ -29,9 +29,9 @@ fn touched_empty_accounts_are_not_persisted() {
         Address::from([0x1a; 20]),
     ];
 
-    let mut changes: HashMap<Address, Account> = HashMap::default();
+    let mut changes: AddressMap<Account> = AddressMap::default();
     for address in addresses {
-        let mut account = Account::new_not_existing();
+        let mut account = Account::new_not_existing(Default::default());
         account.mark_touch();
         changes.insert(address, account);
     }
@@ -56,10 +56,10 @@ fn pre_pomelo_touched_empty_accounts_are_persisted() {
     let mut evm_db = EvmDb::new(&evm, &mut working_set, SpecId::TangeloSelfdestructFix);
 
     let address = Address::from([0x21; 20]);
-    let mut account = Account::new_not_existing();
+    let mut account = Account::new_not_existing(Default::default());
     account.mark_touch();
 
-    let mut changes: HashMap<Address, Account> = HashMap::default();
+    let mut changes: AddressMap<Account> = AddressMap::default();
     changes.insert(address, account);
     evm_db.commit(changes);
 
@@ -89,7 +89,7 @@ fn pre_pomelo_existing_account_emptied_is_still_written() {
     let mut account = Account::default();
     account.mark_touch();
 
-    let mut changes: HashMap<Address, Account> = HashMap::default();
+    let mut changes: AddressMap<Account> = AddressMap::default();
     changes.insert(address, account);
     EvmDb::new(&evm, &mut working_set, SpecId::TangeloSelfdestructFix).commit(changes);
 
@@ -126,7 +126,7 @@ fn pomelo_existing_account_emptied_does_not_keep_stale_info() {
     let mut account = Account::default();
     account.mark_touch();
 
-    let mut changes: HashMap<Address, Account> = HashMap::default();
+    let mut changes: AddressMap<Account> = AddressMap::default();
     changes.insert(address, account);
     EvmDb::new(&evm, &mut working_set, SpecId::Pomelo).commit(changes);
 

@@ -12,7 +12,8 @@
 //! guarantee.
 
 use citrea_primitives::forks::fork_from_block_number;
-use reth_primitives_traits::Block;
+use reth_evm_ethereum::EthEvmConfig;
+use reth_primitives_traits::SealedBlock;
 use reth_transaction_pool::error::InvalidPoolTransactionError;
 use reth_transaction_pool::{
     EthPooledTransaction, EthTransactionValidator, PoolTransaction, TransactionOrigin,
@@ -24,10 +25,10 @@ use crate::db_provider::DbProvider;
 
 /// Wraps reth's [`EthTransactionValidator`] and additionally checks that the sender can also cover
 /// the Citrea L1 data-availability fee (best-effort, based on current state and fee rate).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct CitreaTransactionValidator {
     /// Stock reth validator; runs first and provides all static + L2-balance checks.
-    inner: EthTransactionValidator<DbProvider, EthPooledTransaction>,
+    inner: EthTransactionValidator<DbProvider, EthPooledTransaction, EthEvmConfig>,
     /// Handle to Citrea EVM state, used to simulate the tx and price its L1 fee.
     provider: DbProvider,
 }
@@ -36,7 +37,7 @@ impl CitreaTransactionValidator {
     /// Creates a new [`CitreaTransactionValidator`] from the given inner validator and EVM state
     /// provider.
     pub(crate) fn new(
-        inner: EthTransactionValidator<DbProvider, EthPooledTransaction>,
+        inner: EthTransactionValidator<DbProvider, EthPooledTransaction, EthEvmConfig>,
         provider: DbProvider,
     ) -> Self {
         Self { inner, provider }
@@ -45,6 +46,7 @@ impl CitreaTransactionValidator {
 
 impl TransactionValidator for CitreaTransactionValidator {
     type Transaction = EthPooledTransaction;
+    type Block = reth_ethereum_primitives::Block;
 
     async fn validate_transaction(
         &self,
@@ -62,6 +64,8 @@ impl TransactionValidator for CitreaTransactionValidator {
             state_nonce,
             transaction,
             propagate,
+            bytecode_hash,
+            authorities,
         } = outcome
         else {
             return outcome;
@@ -112,13 +116,12 @@ impl TransactionValidator for CitreaTransactionValidator {
             state_nonce,
             transaction,
             propagate,
+            bytecode_hash,
+            authorities,
         }
     }
 
-    fn on_new_head_block<B>(&self, new_tip_block: &reth_primitives_traits::SealedBlock<B>)
-    where
-        B: Block,
-    {
+    fn on_new_head_block(&self, new_tip_block: &SealedBlock<Self::Block>) {
         // Forward so the inner validator's fork tracker keeps advancing. The default trait impl
         // is a no-op, so skipping this would silently freeze fork-specific timestamp tracking.
         self.inner.on_new_head_block(new_tip_block);

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use alloy_consensus::constants::KECCAK_EMPTY;
-use alloy_primitives::{keccak256, Address, Bytes};
+use alloy_primitives::{keccak256, Address, Bytes, U256};
 use alloy_rpc_types::state::AccountOverride;
 use alloy_rpc_types::{BlockOverrides, EIP1186AccountProofResponse, EIP1186StorageProof};
 use alloy_serde::JsonStorageKey;
@@ -24,6 +24,7 @@ pub use trace_limit::{mb_to_bytes, trace_memory_limit_exceeded};
 pub(crate) use tracing_utils::*;
 
 use crate::db::EvmDb;
+use crate::evm::db_init::InitEvmDb;
 use crate::Evm;
 
 /// Applies all instances [`AccountOverride`] to the [`EvmDb`].
@@ -54,13 +55,9 @@ pub(crate) fn apply_account_override<C: sov_modules_api::Context>(
     }
     if let Some(code) = account_override.code {
         let code_hash = keccak256(&code);
-        let evm = Evm::<C>::default();
-        evm.offchain_code.set(
-            &code_hash,
-            &revm::bytecode::Bytecode::new_raw_checked(code)
-                .map_err(|err| EthApiError::InvalidBytecode(err.to_string()))?,
-            &mut db.working_set.offchain_state(),
-        );
+        let bytecode = revm::bytecode::Bytecode::new_raw_checked(code)
+            .map_err(|err| EthApiError::InvalidBytecode(err.to_string()))?;
+        db.insert_code(code_hash, bytecode);
         account_info.code_hash = code_hash;
     }
     if let Some(balance) = account_override.balance {
@@ -70,11 +67,8 @@ pub(crate) fn apply_account_override<C: sov_modules_api::Context>(
     db.override_account(&account, account_info.clone().into());
 
     // Create a new account marked as touched
-    let mut acc = revm::state::Account {
-        info: account_info,
-        status: AccountStatus::Touched,
-        storage: HashMap::default(),
-    };
+    let mut acc = Account::from(account_info);
+    acc.mark_touch();
 
     // We ensure that not both state and state_diff are set.
     // If state is set, we must mark the account as "NewlyCreated", so that the old storage
@@ -86,13 +80,9 @@ pub(crate) fn apply_account_override<C: sov_modules_api::Context>(
         }
         (Some(new_account_state), None) => {
             // Destroy the account to ensure that its storage is cleared
-            db.commit(HashMap::from_iter([(
-                account,
-                Account {
-                    status: AccountStatus::SelfDestructed | AccountStatus::Touched,
-                    ..Default::default()
-                },
-            )]));
+            let mut cleared = Account::default();
+            cleared.status = AccountStatus::SelfDestructed | AccountStatus::Touched;
+            db.commit(HashMap::from_iter([(account, cleared)]));
             // Mark the account as created to ensure that old storage is not read
             acc.mark_created();
             db.override_set_account_storage(&account, new_account_state);
@@ -127,14 +117,13 @@ pub(crate) fn apply_block_overrides<C: sov_modules_api::Context>(
         coinbase,
         random,
         base_fee,
-        block_hash: _,
-        difficulty: _,
+        ..
     } = *block_overrides;
     if let Some(number) = number {
         block_env.number = number.saturating_to();
     }
     if let Some(time) = time {
-        block_env.timestamp = time;
+        block_env.timestamp = U256::from(time);
     }
     if let Some(gas_limit) = gas_limit {
         // A block override may only *lower* the block gas limit, never raise it, so the `GASLIMIT`
