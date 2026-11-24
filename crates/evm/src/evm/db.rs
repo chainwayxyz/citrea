@@ -2,13 +2,13 @@ use core::error::Error;
 #[cfg(feature = "native")]
 use std::collections::HashMap;
 
-use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
+use alloy_primitives::{keccak256, Address, B256, U256};
 use revm::context::DBErrorMarker;
 use revm::state::{AccountInfo as ReVmAccountInfo, Bytecode};
 use revm::Database;
-use revm_bytecode_v3::Bytecode as StoredBytecode;
 use sov_modules_api::{SpecId, StateMapAccessor, WorkingSet};
 
+use super::stored_bytecode::StoredBytecode;
 #[cfg(feature = "native")]
 use super::AccountInfo;
 use crate::Evm;
@@ -40,47 +40,21 @@ impl std::fmt::Display for DBError {
     }
 }
 
-/// Extracts the bytes that `code_hash` is supposed to commit to, without trusting
-/// any of the value's derived fields.
-///
-/// Returns `None` when the value is structurally malformed
-fn committed_bytes(code: &StoredBytecode) -> Option<Bytes> {
-    match code {
-        StoredBytecode::LegacyAnalyzed(analyzed) => {
-            let padded = analyzed.bytecode();
-            let original_len = analyzed.original_len();
-            (original_len <= padded.len()).then(|| Bytes::copy_from_slice(&padded[..original_len]))
-        }
-        StoredBytecode::Eof(_) => None,
-        StoredBytecode::Eip7702(eip7702) => Some(Bytes::copy_from_slice(eip7702.raw())),
-    }
-}
-
-/// Checks that `code` is exactly what `code_hash` commits to, including every field revm
-/// derives from the code bytes.
+/// Checks that the original bytes hash to `code_hash` and that recomputing the stored
+/// representation reproduces its padding, length, jump table, and EIP-7702 delegation target.
 fn verify_code(code_hash: B256, code: &StoredBytecode) -> Result<(), DBError> {
-    let committed = committed_bytes(code).ok_or(DBError::MalformedCode)?;
-    if keccak256(&committed) != code_hash {
+    let committed = code.committed_bytes().ok_or(DBError::MalformedCode)?;
+    if keccak256(committed) != code_hash {
         return Err(DBError::CodeHashMismatch);
     }
 
-    let canonical = StoredBytecode::new_raw_checked(committed.to_vec().into())
-        .map_err(|_| DBError::MalformedCode)?;
-    if canonical != *code {
+    let analyzed =
+        Bytecode::new_raw_checked(committed.to_vec().into()).map_err(|_| DBError::MalformedCode)?;
+    if StoredBytecode::from_runtime(&analyzed) != *code {
         return Err(DBError::MalformedCode);
     }
 
     Ok(())
-}
-
-/// Converts runtime bytecode to the format used by v3 offchain storage.
-pub(super) fn stored_bytecode(code: &Bytecode) -> StoredBytecode {
-    let raw = code.original_byte_slice().to_vec().into();
-    if code.is_eip7702() {
-        StoredBytecode::new_raw(raw)
-    } else {
-        StoredBytecode::new_legacy(raw)
-    }
 }
 
 pub(crate) struct EvmDb<'a, C: sov_modules_api::Context> {
@@ -145,10 +119,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 },
                 &mut working_set.offchain_state(),
             )?
-            .map(|code| {
-                let raw = committed_bytes(&code).ok_or(DBError::MalformedCode)?;
-                Bytecode::new_raw_checked(raw).map_err(|_| DBError::MalformedCode)
-            })
+            .map(|code| code.to_runtime().map_err(|_| DBError::MalformedCode))
             .transpose()
     }
 }

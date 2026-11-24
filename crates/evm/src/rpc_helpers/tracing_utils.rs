@@ -1,6 +1,7 @@
 use alloy_primitives::{TxHash, U256};
 use alloy_rpc_types::TransactionInfo;
 use alloy_rpc_types_trace::geth::call::FlatCallFrame;
+use alloy_rpc_types_trace::geth::mux::MuxConfig;
 use alloy_rpc_types_trace::geth::{
     FourByteFrame, GethDebugBuiltInTracerType, GethDebugTracerType, GethDebugTracingOptions,
     GethTrace, NoopFrame,
@@ -10,7 +11,6 @@ use reth_rpc_eth_types::error::{EthApiError, EthResult, RpcInvalidTransactionErr
 use revm::context::result::{EVMError, ResultAndState};
 use revm::context::{CfgEnv, JournalTr, Transaction, TxEnv};
 use revm::{Context, ExecuteEvm, Inspector, Journal};
-use revm_inspectors::tracing::geth::PrestateError;
 use revm_inspectors::tracing::js::JsInspector;
 use revm_inspectors::tracing::{
     FourByteInspector, MuxInspector, TracingInspector, TracingInspectorConfig, TransactionContext,
@@ -23,19 +23,36 @@ use crate::handler::{CitreaBuilder, CitreaChain, CitreaChainExt, CitreaContext, 
 use crate::rpc_helpers::trace_limit::{
     trace_memory_limit_exceeded, TraceMemoryBudget, TraceMemoryLimiter, TraceMemoryUsage,
 };
+use crate::rpc_helpers::trace_response_size::{
+    exceeds, flat_call_retained_bytes, mux_frame_retained_bytes, mux_tracing_config,
+    prestate_frame_size,
+};
 use crate::rpc_helpers::*;
 
-/// Maps a prestate build error to an RPC error: a response that would exceed the trace memory
-/// budget becomes the same memory-limit error the step budget raises mid-execution, everything
-/// else is the underlying database error.
-fn map_prestate_err<E>(err: PrestateError<E>, usage: &TraceMemoryUsage) -> EthApiError
-where
-    EthApiError: From<E>,
-{
-    match err {
-        PrestateError::Database(e) => EthApiError::from_eth_err(e),
-        PrestateError::MaxResponseSize { .. } => EthApiError::EvmCustom(usage.response_too_large()),
+/// The state gas tracer requires Amsterdam's EIP-8037. Citrea runs Prague.
+fn state_gas_tracer_unsupported() -> EthApiError {
+    EthApiError::Unsupported("state gas tracer is not supported")
+}
+
+fn reject_state_gas_tracer(config: &MuxConfig) -> EthResult<()> {
+    let state_gas = GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::StateGasTracer);
+    if config.0.contains_key(&state_gas) {
+        return Err(state_gas_tracer_unsupported());
     }
+    Ok(())
+}
+
+/// Charges `size` bytes against the request budget and returns a trace memory limit error
+/// if the charge would exceed the remaining budget.
+///
+/// The per-step limiter counts data recorded during execution. This charge counts prestate
+/// and flat-call output built afterward. All transactions in a block trace share the budget.
+fn charge_response(size: usize, usage: &TraceMemoryUsage) -> EthResult<()> {
+    if exceeds(size, usage.remaining()) {
+        return Err(EthApiError::EvmCustom(usage.response_too_large()));
+    }
+    usage.charge(size);
+    Ok(())
 }
 
 pub(crate) fn trace_call<C: sov_modules_api::Context>(
@@ -115,20 +132,12 @@ pub(crate) fn trace_call<C: sov_modules_api::Context>(
                         &mut inspector,
                         TraceMemoryBudget::steps(usage, &inspector_config),
                     )?;
-                    let (frame, size) = inspector
+                    let frame = inspector
                         .with_transaction_gas_limit(tx_env.gas_limit())
                         .into_geth_builder()
-                        .geth_prestate_traces_with_size_limit(
-                            &res,
-                            &prestate_config,
-                            &db_ref,
-                            usage.remaining(),
-                        )
-                        .map_err(|e| map_prestate_err(e, usage))?;
-                    // Charge the retained prestate against the shared request budget: it is built
-                    // after execution, so no per-step charge covered it, and a block traces many
-                    // transactions against this same budget.
-                    usage.charge(size);
+                        .geth_prestate_traces(&res, &prestate_config, &db_ref)
+                        .map_err(EthApiError::from_eth_err)?;
+                    charge_response(prestate_frame_size(&frame), usage)?;
 
                     Ok(frame.into())
                 }
@@ -153,17 +162,12 @@ pub(crate) fn trace_call<C: sov_modules_api::Context>(
                         TraceMemoryBudget::steps(usage, &inspector_config),
                     )?;
                     let tx_info = TransactionInfo::default();
-                    let (frame, size): (FlatCallFrame, usize) = inspector
-                        .with_transaction_gas_limit(tx_env.gas_limit())
+                    let inspector = inspector.with_transaction_gas_limit(tx_env.gas_limit());
+                    // Reject an oversized `traceAddress` payload before building it.
+                    charge_response(flat_call_retained_bytes(inspector.traces().nodes()), usage)?;
+                    let frame: FlatCallFrame = inspector
                         .into_parity_builder()
-                        .try_into_localized_transaction_traces_with_size_limit(
-                            tx_info,
-                            usage.remaining(),
-                        )
-                        .map_err(|_| EthApiError::EvmCustom(usage.response_too_large()))?;
-                    // The traceAddress vectors are built after execution, so no per-step charge
-                    // covered them; charge them against the shared request budget.
-                    usage.charge(size);
+                        .into_localized_transaction_traces(tx_info);
                     Ok(frame.into())
                 }
                 GethDebugBuiltInTracerType::MuxTracer => {
@@ -171,8 +175,10 @@ pub(crate) fn trace_call<C: sov_modules_api::Context>(
                         .into_mux_config()
                         .map_err(|_| EthApiError::InvalidTracerConfig)?;
 
-                    let mut inspector = MuxInspector::try_from_config(mux_config)
+                    reject_state_gas_tracer(&mux_config)?;
+                    let mut inspector = MuxInspector::try_from_config(mux_config.clone())
                         .map_err(EthApiError::from_eth_err)?;
+                    let tracing_config = mux_tracing_config(&mux_config);
 
                     // Charge the budget the mux's inner tracing inspector actually retains: a mux
                     // holding `callTracer: {withLog: true}` keeps every log, which `call_frames`
@@ -181,7 +187,7 @@ pub(crate) fn trace_call<C: sov_modules_api::Context>(
                     // retain nothing attributable to a frame - so use the same opaque budget as a
                     // standalone four byte tracer rather than `call_frames`, which would charge the
                     // calldata of every frame and falsely reject a call-heavy transaction.
-                    let budget = match inspector.tracing_config() {
+                    let budget = match &tracing_config {
                         Some(config) => TraceMemoryBudget::steps(usage, config),
                         None => TraceMemoryBudget::opaque(usage),
                     };
@@ -206,22 +212,19 @@ pub(crate) fn trace_call<C: sov_modules_api::Context>(
                         index: None,
                     };
 
-                    let (frame, size) = inspector
-                        .try_into_mux_frame_with_size_limit(
-                            &res,
-                            &db_ref,
-                            tx_info,
-                            usage.remaining(),
-                        )
-                        .map_err(|e| map_prestate_err(e, usage))?;
-                    // Charge the prestate and flat-call payload the mux retained against the shared
-                    // request budget (see the direct prestate and flat-call paths).
-                    usage.charge(size);
-                    Ok(frame.into())
+                    let frame: GethTrace = inspector
+                        .try_into_mux_frame(&res, &db_ref, tx_info)
+                        .map_err(EthApiError::from_eth_err)?
+                        .into();
+                    // Charge the prestate and flat-call payload the mux retained (see the direct
+                    // prestate and flat-call paths).
+                    charge_response(mux_frame_retained_bytes(&frame), usage)?;
+                    Ok(frame)
                 }
                 GethDebugBuiltInTracerType::Erc7562Tracer => {
                     Err(EthApiError::Unsupported("ERC-7562 tracer is not supported"))
                 }
+                GethDebugBuiltInTracerType::StateGasTracer => Err(state_gas_tracer_unsupported()),
                 GethDebugBuiltInTracerType::NoopTracer => Ok(NoopFrame::default().into()),
             },
             GethDebugTracerType::JsTracer(code) => {
@@ -349,20 +352,12 @@ pub(crate) fn trace_transaction<C: sov_modules_api::Context>(
                         &mut inspector,
                         TraceMemoryBudget::steps(usage, &inspector_config),
                     )?;
-                    let (frame, size) = inspector
+                    let frame = inspector
                         .with_transaction_gas_limit(tx_env.gas_limit())
                         .into_geth_builder()
-                        .geth_prestate_traces_with_size_limit(
-                            &res,
-                            &prestate_config,
-                            db_ref,
-                            usage.remaining(),
-                        )
-                        .map_err(|e| map_prestate_err(e, usage))?;
-                    // Charge the retained prestate against the shared request budget: it is built
-                    // after execution, so no per-step charge covered it, and a block traces many
-                    // transactions against this same budget.
-                    usage.charge(size);
+                        .geth_prestate_traces(&res, &prestate_config, db_ref)
+                        .map_err(EthApiError::from_eth_err)?;
+                    charge_response(prestate_frame_size(&frame), usage)?;
 
                     Ok((frame.into(), res.state))
                 }
@@ -387,17 +382,12 @@ pub(crate) fn trace_transaction<C: sov_modules_api::Context>(
                     )?;
 
                     let tx_info = TransactionInfo::default();
-                    let (frame, size): (FlatCallFrame, usize) = inspector
-                        .with_transaction_gas_limit(tx_env.gas_limit())
+                    let inspector = inspector.with_transaction_gas_limit(tx_env.gas_limit());
+                    // Reject an oversized `traceAddress` payload before building it.
+                    charge_response(flat_call_retained_bytes(inspector.traces().nodes()), usage)?;
+                    let frame: FlatCallFrame = inspector
                         .into_parity_builder()
-                        .try_into_localized_transaction_traces_with_size_limit(
-                            tx_info,
-                            usage.remaining(),
-                        )
-                        .map_err(|_| EthApiError::EvmCustom(usage.response_too_large()))?;
-                    // The traceAddress vectors are built after execution, so no per-step charge
-                    // covered them; charge them against the shared request budget.
-                    usage.charge(size);
+                        .into_localized_transaction_traces(tx_info);
                     Ok((frame.into(), res.state))
                 }
                 GethDebugBuiltInTracerType::MuxTracer => {
@@ -406,8 +396,10 @@ pub(crate) fn trace_transaction<C: sov_modules_api::Context>(
                         .into_mux_config()
                         .map_err(|_| EthApiError::InvalidTracerConfig)?;
 
-                    let mut inspector = MuxInspector::try_from_config(mux_config)
+                    reject_state_gas_tracer(&mux_config)?;
+                    let mut inspector = MuxInspector::try_from_config(mux_config.clone())
                         .map_err(EthApiError::from_eth_err)?;
+                    let tracing_config = mux_tracing_config(&mux_config);
 
                     // Charge the budget the mux's inner tracing inspector actually retains: a mux
                     // holding `callTracer: {withLog: true}` keeps every log, which `call_frames`
@@ -416,7 +408,7 @@ pub(crate) fn trace_transaction<C: sov_modules_api::Context>(
                     // retain nothing attributable to a frame - so use the same opaque budget as a
                     // standalone four byte tracer rather than `call_frames`, which would charge the
                     // calldata of every frame and falsely reject a call-heavy transaction.
-                    let budget = match inspector.tracing_config() {
+                    let budget = match &tracing_config {
                         Some(config) => TraceMemoryBudget::steps(usage, config),
                         None => TraceMemoryBudget::opaque(usage),
                     };
@@ -440,22 +432,19 @@ pub(crate) fn trace_transaction<C: sov_modules_api::Context>(
                         block_hash: None,
                         index: None,
                     };
-                    let (frame, size) = inspector
-                        .try_into_mux_frame_with_size_limit(
-                            &res,
-                            &db_ref,
-                            tx_info,
-                            usage.remaining(),
-                        )
-                        .map_err(|e| map_prestate_err(e, usage))?;
-                    // Charge the prestate and flat-call payload the mux retained against the shared
-                    // request budget (see the direct prestate and flat-call paths).
-                    usage.charge(size);
-                    return Ok((frame.into(), res.state));
+                    let frame: GethTrace = inspector
+                        .try_into_mux_frame(&res, &db_ref, tx_info)
+                        .map_err(EthApiError::from_eth_err)?
+                        .into();
+                    // Charge the prestate and flat-call payload the mux retained (see the direct
+                    // prestate and flat-call paths).
+                    charge_response(mux_frame_retained_bytes(&frame), usage)?;
+                    return Ok((frame, res.state));
                 }
                 GethDebugBuiltInTracerType::Erc7562Tracer => {
                     Err(EthApiError::Unsupported("ERC-7562 tracer is not supported"))
                 }
+                GethDebugBuiltInTracerType::StateGasTracer => Err(state_gas_tracer_unsupported()),
                 GethDebugBuiltInTracerType::NoopTracer => {
                     Ok((NoopFrame::default().into(), Default::default()))
                 }

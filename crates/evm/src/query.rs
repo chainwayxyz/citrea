@@ -436,15 +436,17 @@ impl<C: sov_modules_api::Context> Evm<C> {
         self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)?;
 
         let account = self.account_info(&address, working_set).unwrap_or_default();
-        let code = if let Some(code_hash) = account.code_hash {
-            self.offchain_code
-                .get(&code_hash, &mut working_set.offchain_state())
-                .expect("for a given code hash code should exist")
-        } else {
-            Default::default()
+        let Some(code_hash) = account.code_hash else {
+            return Ok(Bytes::new());
         };
+        let code = self
+            .offchain_code
+            .get(&code_hash, &mut working_set.offchain_state())
+            .expect("for a given code hash code should exist");
 
-        Ok(Bytes::copy_from_slice(code.original_byte_slice()))
+        Ok(Bytes::copy_from_slice(
+            code.committed_bytes().expect("stored code is well-formed"),
+        ))
     }
 
     /// Handler for: `eth_getTransactionByBlockHashAndIndex`

@@ -8,6 +8,7 @@ use revm::DatabaseCommit;
 use sov_modules_api::{SpecId, StateMapAccessor};
 
 use super::db::EvmDb;
+use super::stored_bytecode::StoredBytecode;
 use super::AccountInfo as DbAccountInfo;
 
 impl<C: sov_modules_api::Context> DatabaseCommit for EvmDb<'_, C> {
@@ -58,7 +59,7 @@ impl<C: sov_modules_api::Context> DatabaseCommit for EvmDb<'_, C> {
                 {
                     self.evm.offchain_code.set(
                         &new_info.code_hash,
-                        &super::db::stored_bytecode(code),
+                        &StoredBytecode::from_runtime(code),
                         &mut self.working_set.offchain_state(),
                     );
                 }

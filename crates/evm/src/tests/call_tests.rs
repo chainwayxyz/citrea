@@ -9,8 +9,8 @@ use alloy_rpc_types::{TransactionInput, TransactionRequest};
 use citrea_primitives::min_base_fee_per_gas;
 use rand::thread_rng;
 use revm::primitives::{KECCAK_EMPTY, U256};
+use revm::state::Bytecode;
 use revm::Database;
-use revm_bytecode_v3::Bytecode;
 use secp256k1::SecretKey;
 use sov_modules_api::default_context::DefaultContext;
 use sov_modules_api::hooks::HookL2BlockInfo;
@@ -22,6 +22,7 @@ use sov_rollup_interface::spec::SpecId as SovSpecId;
 
 use crate::call::CallMessage;
 use crate::evm::primitive_types::CitreaReceiptWithBloom;
+use crate::evm::stored_bytecode::StoredBytecode;
 use crate::handler::{BROTLI_COMPRESSION_PERCENTAGE, L1_FEE_OVERHEAD};
 use crate::smart_contracts::{
     BlockHashContract, InfiniteLoopContract, LogsContract, SelfDestructorContract,
@@ -1561,7 +1562,9 @@ fn test_eip7702_tx() {
             &signer1_account_info_post_tx.code_hash.unwrap(),
             &mut working_set.offchain_state()
         ),
-        Some(Bytecode::new_eip7702(log_contract_address.0 .0.into()))
+        Some(StoredBytecode::from_runtime(&Bytecode::new_eip7702(
+            log_contract_address.0 .0.into()
+        )))
     );
 
     // now let's see if we can call signer1 like it's log contract again
@@ -1675,7 +1678,9 @@ fn test_eip7702_tx() {
             &signer1_account_info_post_tx.code_hash.unwrap(),
             &mut working_set.offchain_state()
         ),
-        Some(Bytecode::new_eip7702(set_arg_contract_address.0 .0.into()))
+        Some(StoredBytecode::from_runtime(&Bytecode::new_eip7702(
+            set_arg_contract_address.0 .0.into()
+        )))
     );
     // and assert storage change
     assert_eq!(
@@ -1751,7 +1756,9 @@ fn test_eip7702_tx() {
             &signer1_account_info_post_tx.code_hash.unwrap(),
             &mut working_set.offchain_state()
         ),
-        Some(Bytecode::new_eip7702(set_arg_contract_address.0 .0.into()))
+        Some(StoredBytecode::from_runtime(&Bytecode::new_eip7702(
+            set_arg_contract_address.0 .0.into()
+        )))
     );
 
     assert_eq!(signer1_account_info_post_tx.nonce, 4);
@@ -2800,7 +2807,9 @@ fn test_eip7702_selfdestruct_delegation() {
             &signer1_info_after.code_hash.unwrap(),
             &mut working_set.offchain_state()
         ),
-        Some(Bytecode::new_eip7702(self_destructor_address.0 .0.into()))
+        Some(StoredBytecode::from_runtime(&Bytecode::new_eip7702(
+            self_destructor_address.0 .0.into()
+        )))
     );
 
     // Balance should have been transferred to beneficiary (selfdestruct sends balance)

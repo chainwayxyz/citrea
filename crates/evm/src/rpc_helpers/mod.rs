@@ -15,6 +15,7 @@ use revm::{Database, DatabaseCommit};
 mod filter;
 mod log_utils;
 mod trace_limit;
+mod trace_response_size;
 mod tracing_utils;
 
 use sov_modules_api::{StateMapAccessor, WorkingSet};

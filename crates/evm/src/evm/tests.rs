@@ -313,15 +313,12 @@ pub(crate) fn execute_tx<C: sov_modules_api::Context>(
 /// puts an unverified value into that cache to begin with.
 mod bytecode_canonicalization {
     use std::str::FromStr;
-    use std::sync::Arc;
 
-    use alloy_primitives::{keccak256, Address, B256, U256};
+    use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
     use revm::bytecode::opcode::{JUMPDEST, POP, PUSH1, STOP};
     use revm::primitives::AddressMap;
-    use revm::state::{Account, AccountInfo, Bytecode as RuntimeBytecode};
+    use revm::state::{Account, AccountInfo, Bytecode};
     use revm::{Database, DatabaseCommit};
-    use revm_bytecode_v3::eip7702::Eip7702Bytecode;
-    use revm_bytecode_v3::{Bytecode, Eof, JumpTable};
     use sov_modules_api::default_context::ZkDefaultContext;
     use sov_modules_api::{SpecId as CitreaSpecId, StateMapAccessor, WorkingSet};
     use sov_prover_storage_manager::new_orphan_storage;
@@ -329,6 +326,7 @@ mod bytecode_canonicalization {
 
     use super::C;
     use crate::evm::db::{DBError, EvmDb};
+    use crate::evm::stored_bytecode::StoredBytecode;
     use crate::smart_contracts::SimpleStorageContract;
     use crate::tests::utils::{commit, config_push_contracts};
     use crate::{Evm, EvmConfig};
@@ -340,14 +338,14 @@ mod bytecode_canonicalization {
     /// the entire job of jump analysis.
     const RUNTIME: [u8; 5] = [PUSH1, JUMPDEST, POP, JUMPDEST, STOP];
 
-    fn runtime_bytecode(code: &Bytecode) -> RuntimeBytecode {
-        RuntimeBytecode::new_raw(code.original_byte_slice().to_vec().into())
+    fn stored(raw: impl Into<Bytes>) -> StoredBytecode {
+        StoredBytecode::from_runtime(&Bytecode::new_raw(raw.into()))
     }
 
     /// Stores `stored` under `code_hash` the way genesis does, commits it, then reads it
     /// back on a fresh working set -- so the read misses the cache and reaches storage,
     /// which is the only place the verification runs.
-    fn read_back(code_hash: B256, stored: Bytecode) -> Result<RuntimeBytecode, DBError> {
+    fn read_back(code_hash: B256, stored: StoredBytecode) -> Result<Bytecode, DBError> {
         let tmpdir = tempfile::tempdir().unwrap();
         let storage = new_orphan_storage(tmpdir.path()).unwrap();
         let evm = Evm::<C>::default();
@@ -362,49 +360,64 @@ mod bytecode_canonicalization {
         db.code_by_hash(code_hash)
     }
 
+    /// The legacy value for `raw` with jump-table bit `pc` set to `valid`.
+    fn with_jump_bit(raw: &[u8], pc: usize, valid: bool) -> StoredBytecode {
+        let honest = stored(raw.to_vec());
+        let (padded, table) = honest.legacy_parts().unwrap();
+        let mut table = table.to_vec();
+        if valid {
+            table[pc / 8] |= 1 << (pc % 8);
+        } else {
+            table[pc / 8] &= !(1 << (pc % 8));
+        }
+        StoredBytecode::forge_legacy(padded.clone(), raw.len() as u64, table)
+    }
+
     #[test]
     fn code_by_hash_returns_honest_bytecode_unchanged() {
         for runtime in [
-            RUNTIME.to_vec().into(),
-            SimpleStorageContract::default().byte_code().to_vec().into(),
+            Bytes::from(RUNTIME.to_vec()),
+            Bytes::from(SimpleStorageContract::default().byte_code()),
             Bytecode::new_eip7702([0x11; 20].into()).original_bytes(),
         ] {
-            // What genesis (`Bytecode::new_raw`) and REVM's own deploy-time
-            // analysis both produce. Re-deriving must reproduce it bit for bit,
-            // or this would change historical execution and need a fork gate.
-            let honest = Bytecode::new_raw(runtime.clone());
+            // The loaded bytecode should match the runtime form produced at genesis
+            // and by revm at deployment.
+            let expected = Bytecode::new_raw(runtime.clone());
+            let read = read_back(keccak256(&runtime), stored(runtime.clone())).unwrap();
 
-            assert_eq!(
-                read_back(keccak256(runtime.as_ref()), honest.clone()),
-                Ok(runtime_bytecode(&honest))
-            );
+            assert_eq!(read.original_byte_slice(), runtime.as_ref());
+            assert_eq!(read.is_eip7702(), expected.is_eip7702());
+            if let Some(table) = expected.legacy_jump_table() {
+                let read_table = read.legacy_jump_table().unwrap();
+                for pc in 0..read.bytecode().len() {
+                    assert_eq!(read_table.is_valid(pc), table.is_valid(pc), "pc {pc}");
+                }
+            }
         }
     }
 
     #[test]
     fn code_by_hash_rejects_a_forged_jump_table() {
-        let runtime: revm_primitives_v3::Bytes = RUNTIME.to_vec().into();
-        let code_hash = keccak256(runtime.as_ref());
-        let honest = Bytecode::new_raw(runtime.clone());
+        let code_hash = keccak256(RUNTIME);
 
-        let Bytecode::LegacyAnalyzed(analyzed) = &honest else {
-            panic!("legacy bytecode expected");
+        // Flip the two jump table entries so the table allows a jump into the PUSH data
+        // at index 1 and rejects the JUMPDEST at index 3.
+        let forged = {
+            let StoredBytecode::LegacyAnalyzed(_) = stored(RUNTIME.to_vec()) else {
+                panic!("legacy bytecode expected");
+            };
+            let with_push_data = with_jump_bit(&RUNTIME, 1, true);
+            let (padded, table) = with_push_data.legacy_parts().unwrap();
+            let mut table = table.to_vec();
+            table[0] &= !(1 << 3);
+            StoredBytecode::forge_legacy(padded.clone(), RUNTIME.len() as u64, table)
         };
-        let padded = analyzed.bytecode().clone();
-
-        // Marks the PUSH data at index 1 valid and the real JUMPDEST at index 3
-        // invalid -- the exact inverse of honest analysis. Bit `pc` of an `Lsb0`
-        // bitvec is bit `pc % 8` of byte `pc / 8`.
-        let forged_table = JumpTable::from_slice(&[0b0000_0010, 0, 0, 0, 0], padded.len());
-        let forged = Bytecode::new_analyzed(padded, runtime.len(), forged_table);
-
         // A well-formed value whose bytes hash correctly, so it survives any
         // check made against the code hash alone.
-        assert_eq!(forged.hash_slow().as_slice(), code_hash.as_slice());
+        assert_eq!(keccak256(forged.committed_bytes().unwrap()), code_hash);
 
-        // The honest analysis disagrees, which is what the check catches: it never
-        // becomes the jump table the interpreter runs against.
-        let honest_table = honest.legacy_jump_table().unwrap();
+        let honest_table = Bytecode::new_raw(RUNTIME.to_vec().into());
+        let honest_table = honest_table.legacy_jump_table().unwrap();
         assert!(honest_table.is_valid(3), "the real JUMPDEST is reachable");
         assert!(
             !honest_table.is_valid(1),
@@ -419,21 +432,24 @@ mod bytecode_canonicalization {
     }
 
     #[test]
-    fn code_by_hash_rejects_an_eip7702_wrapper_around_contract_code() {
-        let runtime: revm_primitives_v3::Bytes =
-            SimpleStorageContract::default().byte_code().to_vec().into();
-        let code_hash = keccak256(runtime.as_ref());
+    fn code_by_hash_rejects_a_jump_bit_in_the_padding() {
+        // Mark a byte in the zero padding as a valid jump destination.
+        let forged = with_jump_bit(&RUNTIME, RUNTIME.len() + 1, true);
+        assert_eq!(
+            read_back(keccak256(RUNTIME), forged),
+            Err(DBError::MalformedCode)
+        );
+    }
 
-        // `Eip7702Bytecode`'s fields are public and its `Deserialize` derive
-        // bypasses `new_raw`, so nothing forces `raw` to be a 23-byte designator.
-        // `original_byte_slice()` returns `raw` for this variant, so the value
-        // hashes to the genuine contract while delegating every call away from it.
-        let forged = Bytecode::Eip7702(Eip7702Bytecode {
-            delegated_address: [0xaa; 20].into(),
-            version: 0,
-            raw: runtime.clone(),
-        });
-        assert_eq!(forged.hash_slow().as_slice(), code_hash.as_slice());
+    #[test]
+    fn code_by_hash_rejects_an_eip7702_wrapper_around_contract_code() {
+        let runtime = Bytes::from(SimpleStorageContract::default().byte_code());
+        let code_hash = keccak256(&runtime);
+
+        // A delegation variant whose `raw` is ordinary contract code hashes to the
+        // genuine contract while delegating every call away from it.
+        let forged = StoredBytecode::forge_eip7702([0xaa; 20].into(), 0, runtime);
+        assert_eq!(keccak256(forged.committed_bytes().unwrap()), code_hash);
 
         assert_eq!(
             read_back(code_hash, forged),
@@ -444,20 +460,13 @@ mod bytecode_canonicalization {
 
     #[test]
     fn code_by_hash_rejects_a_forged_eip7702_delegation_target() {
-        let genuine = [0x11; 20].into();
-        let designator = Bytecode::new_eip7702(genuine);
+        let designator = Bytecode::new_eip7702([0x11; 20].into());
         let raw = designator.original_bytes();
+        let code_hash = keccak256(&raw);
 
         // A genuine 23-byte designator whose cached `delegated_address` disagrees
         // with the bytes it is derived from.
-        let forged = Bytecode::Eip7702(Eip7702Bytecode {
-            delegated_address: [0xaa; 20].into(),
-            version: 0,
-            raw,
-        });
-
-        let code_hash = B256::from_slice(designator.hash_slow().as_slice());
-        assert_eq!(forged.hash_slow().as_slice(), code_hash.as_slice());
+        let forged = StoredBytecode::forge_eip7702([0xaa; 20].into(), 0, raw);
 
         assert_eq!(
             read_back(code_hash, forged),
@@ -468,76 +477,44 @@ mod bytecode_canonicalization {
 
     #[test]
     fn code_by_hash_rejects_code_that_is_not_the_preimage_of_its_key() {
-        let unrelated = Bytecode::new_raw(vec![STOP].into());
-
         assert_eq!(
-            read_back(keccak256(RUNTIME), unrelated),
+            read_back(keccak256(RUNTIME), stored(vec![STOP])),
             Err(DBError::CodeHashMismatch)
         );
     }
 
-    /// Builds a `LegacyAnalyzed` whose `original_len` runs past its own buffer.
-    ///
-    /// `LegacyAnalyzedBytecode::new` panics on that, so such a value can only be
-    /// built the way the offchain map builds one: by decoding it. BCS writes
-    /// `usize` as a little-endian `u64`, so the field is located by diffing two
-    /// encodings that differ only there.
-    fn with_forged_original_len(honest: &Bytecode, forged_len: u8) -> Bytecode {
-        let Bytecode::LegacyAnalyzed(analyzed) = honest else {
-            panic!("legacy bytecode expected");
-        };
-        let padded = analyzed.bytecode().clone();
-        let jump_table = analyzed.jump_table().clone();
-
-        let one = bcs::to_bytes(&Bytecode::new_analyzed(
-            padded.clone(),
-            1,
-            jump_table.clone(),
-        ))
-        .unwrap();
-        let mut two = bcs::to_bytes(&Bytecode::new_analyzed(padded, 2, jump_table)).unwrap();
-
-        let offset = one
-            .iter()
-            .zip(&two)
-            .position(|(a, b)| a != b)
-            .expect("original_len must be encoded");
-        two[offset] = forged_len;
-
-        bcs::from_bytes(&two).expect("a forged length is still well-formed BCS")
-    }
-
     #[test]
     fn code_by_hash_rejects_an_original_len_past_its_buffer() {
-        let runtime: revm_primitives_v3::Bytes = RUNTIME.to_vec().into();
-        let honest = Bytecode::new_raw(runtime.clone());
-
-        // `original_byte_slice()` indexes straight into the buffer, so reading
-        // this value's bytes at all would panic rather than return an error.
-        let forged = with_forged_original_len(&honest, 200);
+        let honest = stored(RUNTIME.to_vec());
+        let (padded, table) = honest.legacy_parts().unwrap();
+        let forged = StoredBytecode::forge_legacy(padded.clone(), 200, table.to_vec());
 
         assert_eq!(
-            read_back(keccak256(runtime.as_ref()), forged),
+            read_back(keccak256(RUNTIME), forged),
             Err(DBError::MalformedCode)
         );
     }
 
-    /// The forged value from `code_by_hash_rejects_a_forged_jump_table`, alongside the
-    /// honest one it collides with: same bytes and therefore the same hash, with the two
-    /// meaningful jump-table bits inverted.
-    fn honest_and_forged() -> (B256, Bytecode, Bytecode) {
-        let runtime: revm_primitives_v3::Bytes = RUNTIME.to_vec().into();
-        let code_hash = keccak256(runtime.as_ref());
-        let honest = Bytecode::new_raw(runtime.clone());
+    #[test]
+    fn code_by_hash_rejects_an_original_len_inside_the_padding() {
+        // Increasing `original_len` by one includes a padding byte in the code hash,
+        // so the hash differs from the lookup key even though the length fits the buffer.
+        let honest = stored(RUNTIME.to_vec());
+        let (padded, table) = honest.legacy_parts().unwrap();
+        let forged =
+            StoredBytecode::forge_legacy(padded.clone(), RUNTIME.len() as u64 + 1, table.to_vec());
+        let code_hash = keccak256(forged.committed_bytes().unwrap());
 
-        let Bytecode::LegacyAnalyzed(analyzed) = &honest else {
-            panic!("legacy bytecode expected");
-        };
-        let padded = analyzed.bytecode().clone();
-        let forged_table = JumpTable::from_slice(&[0b0000_0010, 0, 0, 0, 0], padded.len());
-        let forged = Bytecode::new_analyzed(padded, runtime.len(), forged_table);
-        assert_eq!(forged.hash_slow().as_slice(), code_hash.as_slice());
+        assert_eq!(read_back(code_hash, forged), Err(DBError::MalformedCode));
+    }
 
+    /// Returns the code hash and two values with the same code bytes. The stored value
+    /// uses the forged jump table from `code_by_hash_rejects_a_forged_jump_table`.
+    fn honest_and_forged() -> (B256, Bytecode, StoredBytecode) {
+        let code_hash = keccak256(RUNTIME);
+        let honest = Bytecode::new_raw(RUNTIME.to_vec().into());
+        let forged = with_jump_bit(&RUNTIME, 1, true);
+        assert_eq!(keccak256(forged.committed_bytes().unwrap()), code_hash);
         (code_hash, honest, forged)
     }
 
@@ -548,7 +525,7 @@ mod bytecode_canonicalization {
             balance: U256::ZERO,
             nonce: 1,
             code_hash,
-            code: Some(runtime_bytecode(code)),
+            code: Some(code.clone()),
             account_id: None,
         });
         account.mark_created();
@@ -587,7 +564,11 @@ mod bytecode_canonicalization {
         let mut db: EvmDb<'_, C> = evm.get_db(&mut working_set, CitreaSpecId::latest());
         db.commit(deployment(Address::from([0x42; 20]), code_hash, &honest));
 
-        assert_eq!(db.code_by_hash(code_hash), Ok(runtime_bytecode(&honest)));
+        let read = db.code_by_hash(code_hash).unwrap();
+        assert_eq!(
+            StoredBytecode::from_runtime(&read),
+            stored(RUNTIME.to_vec())
+        );
     }
 
     /// The write condition is "this account did not already have this code", compared
@@ -597,10 +578,9 @@ mod bytecode_canonicalization {
     /// an account whose code hash is unchanged writes nothing.
     #[test]
     fn db_commit_stores_code_per_account_not_per_code_hash() {
-        let runtime: revm_primitives_v3::Bytes =
-            SimpleStorageContract::default().byte_code().to_vec().into();
-        let code_hash = keccak256(runtime.as_ref());
-        let honest = Bytecode::new_raw(runtime);
+        let runtime = Bytes::from(SimpleStorageContract::default().byte_code());
+        let code_hash = keccak256(&runtime);
+        let honest = Bytecode::new_raw(runtime.clone());
 
         let tmpdir = tempfile::tempdir().unwrap();
         let storage = new_orphan_storage(tmpdir.path()).unwrap();
@@ -622,11 +602,12 @@ mod bytecode_canonicalization {
         let mut db: EvmDb<'_, C> = evm.get_db(&mut working_set, CitreaSpecId::latest());
         db.commit(deployment(first, code_hash, &honest));
 
-        assert_eq!(db.code_by_hash(code_hash), Ok(runtime_bytecode(&honest)));
+        let read = db.code_by_hash(code_hash).unwrap();
+        assert_eq!(read.original_byte_slice(), runtime.as_ref());
     }
 
     /// Records `stored` in an offchain witness, then resolves it through `ZkStorage`.
-    fn read_back_zk(code_hash: B256, stored: Bytecode) -> Result<RuntimeBytecode, DBError> {
+    fn read_back_zk(code_hash: B256, stored: StoredBytecode) -> Result<Bytecode, DBError> {
         let tmpdir = tempfile::tempdir().unwrap();
         let storage = new_orphan_storage(tmpdir.path()).unwrap();
         let evm = Evm::<C>::default();
@@ -653,13 +634,8 @@ mod bytecode_canonicalization {
 
     #[test]
     fn circuit_reads_honest_code_from_the_witness_hint() {
-        let runtime: revm_primitives_v3::Bytes = RUNTIME.to_vec().into();
-        let honest = Bytecode::new_raw(runtime.clone());
-
-        assert_eq!(
-            read_back_zk(keccak256(runtime.as_ref()), honest.clone()),
-            Ok(runtime_bytecode(&honest))
-        );
+        let read = read_back_zk(keccak256(RUNTIME), stored(RUNTIME.to_vec())).unwrap();
+        assert_eq!(read.original_byte_slice(), &RUNTIME[..]);
     }
 
     #[test]
@@ -690,7 +666,11 @@ mod bytecode_canonicalization {
 
         let mut working_set = WorkingSet::new(storage);
         let mut db: EvmDb<'_, C> = evm.get_db(&mut working_set, CitreaSpecId::latest());
-        assert_eq!(db.code_by_hash(code_hash), Ok(runtime_bytecode(&honest)));
+        let read = db.code_by_hash(code_hash).unwrap();
+        assert_eq!(
+            StoredBytecode::from_runtime(&read),
+            stored(RUNTIME.to_vec())
+        );
     }
 
     /// Applies the forged jump-table primitive to the Bridge implementation in genesis.
@@ -700,57 +680,30 @@ mod bytecode_canonicalization {
         config_push_contracts(&mut config, None);
 
         let bridge = Address::from_str("0x3200000000000000000000000000000000000002").unwrap();
-        let runtime: revm_primitives_v3::Bytes = config
+        let runtime = config
             .data
             .into_iter()
             .find(|account| account.address == bridge)
             .expect("the Bridge is a genesis account")
-            .code
-            .to_vec()
-            .into();
+            .code;
 
-        let code_hash = keccak256(runtime.as_ref());
-        let honest = Bytecode::new_raw(runtime);
+        let code_hash = keccak256(&runtime);
+        let honest = stored(runtime.clone());
+        let (padded, honest_table) = honest.legacy_parts().unwrap();
 
-        let Bytecode::LegacyAnalyzed(analyzed) = &honest else {
-            panic!("legacy bytecode expected");
-        };
-        let padded = analyzed.bytecode().clone();
-        let honest_table = analyzed.jump_table().clone();
-
-        let zeroed = JumpTable::from_slice(&vec![0u8; padded.len().div_ceil(8)], padded.len());
-        let forged = Bytecode::new_analyzed(padded, honest.original_byte_slice().len(), zeroed);
-        assert_eq!(forged.hash_slow().as_slice(), code_hash.as_slice());
+        let zeroed = vec![0u8; honest_table.len()];
         assert_ne!(
             honest_table,
-            *forged.legacy_jump_table().unwrap(),
-            "the forged table differs from the Bridge's real analysis"
+            &zeroed[..],
+            "the Bridge has jump destinations"
         );
+        let forged = StoredBytecode::forge_legacy(padded.clone(), runtime.len() as u64, zeroed);
+        assert_eq!(keccak256(forged.committed_bytes().unwrap()), code_hash);
 
         assert_eq!(
             read_back(code_hash, forged),
             Err(DBError::MalformedCode),
             "a Bridge with its jump destinations stripped must be rejected"
-        );
-    }
-
-    /// Ordinary legacy bytes cannot be accepted with forged EOF metadata.
-    #[test]
-    fn code_by_hash_rejects_an_eof_wrapper_around_contract_code() {
-        let runtime: revm_primitives_v3::Bytes =
-            SimpleStorageContract::default().byte_code().to_vec().into();
-        let code_hash = keccak256(runtime.as_ref());
-
-        let forged = Bytecode::Eof(Arc::new(Eof {
-            raw: runtime.clone(),
-            ..Default::default()
-        }));
-        assert_eq!(forged.hash_slow().as_slice(), code_hash.as_slice());
-
-        assert_eq!(
-            read_back(code_hash, forged),
-            Err(DBError::MalformedCode),
-            "these bytes are legacy code, not an EOF container"
         );
     }
 }

@@ -206,5 +206,12 @@ pub(crate) fn get_cfg_env(cfg: EvmChainConfig, spec_id: SpecId) -> CfgEnv {
     let mut cfg_env = CfgEnv::new_with_spec(spec_id);
     cfg_env.chain_id = cfg.chain_id;
     cfg_env.limit_contract_code_size = cfg.limit_contract_code_size;
+    // reth's RPC crates enable revm's memory limit in native builds. Disable that cap so
+    // native execution follows the same rule as the circuit, where revm limits memory growth
+    // by charging gas before it allocates.
+    #[cfg(feature = "native")]
+    {
+        cfg_env.memory_limit = u64::MAX;
+    }
     cfg_env
 }

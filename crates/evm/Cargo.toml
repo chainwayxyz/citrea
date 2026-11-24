@@ -54,8 +54,6 @@ reth-rpc-types-compat = { workspace = true, optional = true }
 reth-tasks = { workspace = true, optional = true }
 reth-transaction-pool = { workspace = true, optional = true }
 revm = { workspace = true, default-features = false }
-# Keep the bytecode type that v3 databases and batch-proof witnesses use for BCS.
-revm-bytecode-v3 = { package = "revm-bytecode", version = "=2.0.0", default-features = false, features = ["serde"] }
 revm-inspectors = { workspace = true, optional = true, features = ["js-tracer"] }
 
 [dev-dependencies]
@@ -71,7 +69,6 @@ reth-chainspec = { workspace = true }
 reth-db = { workspace = true }
 reth-errors = { workspace = true }
 reth-rpc-eth-types = { workspace = true }
-revm-primitives-v3 = { package = "revm-primitives", version = "=17.0.0", default-features = false }
 rstest = "0.28.0"
 secp256k1 = { workspace = true }
 sha2 = { workspace = true }
@@ -96,6 +93,7 @@ native = [
   "dep:reth-rpc-server-types",
   "dep:reth-rpc-types-compat",
   "revm/serde",
+  "revm/memory_limit",
   "dep:reth-tasks",
   "dep:reth-transaction-pool",
   "alloy-consensus/secp256k1",

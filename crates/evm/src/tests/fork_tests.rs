@@ -1010,7 +1010,7 @@ fn test_offchain_contract_storage_evm() {
         .get(&code_hash, &mut working_set.offchain_state())
         .unwrap();
 
-    assert!(!cont_code.is_empty());
+    assert!(!cont_code.committed_bytes().unwrap().is_empty());
 
     // compare rpc
 
@@ -1025,7 +1025,7 @@ fn test_offchain_contract_storage_evm() {
         )
         .unwrap();
 
-    assert_eq!(code, *cont_code.original_byte_slice());
+    assert_eq!(code.as_ref(), cont_code.committed_bytes().unwrap());
 
     // Deploy contract in latest fork
     evm.begin_l2_block_hook(&l2_block_info, &mut working_set);

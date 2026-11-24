@@ -1,5 +1,6 @@
 use core::ops::RangeInclusive;
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use alloy_eips::{BlockHashOrNumber, BlockId, BlockNumberOrTag};
 use alloy_genesis::Genesis;
@@ -11,15 +12,17 @@ use alloy_serde::WithOtherFields;
 use citrea_evm::{Evm, EvmChainConfig};
 use citrea_stf::runtime::DefaultContext;
 use jsonrpsee::core::RpcResult;
+use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{Chain, ChainInfo, ChainSpec, ChainSpecBuilder};
 use reth_db::DatabaseError;
+use reth_ethereum_primitives::EthPrimitives;
 use reth_primitives_traits::{Account, Bytecode, RecoveredBlock, SealedHeader};
 use reth_provider::{
     AccountReader, BlockBodyIndicesProvider, BlockHashReader, BlockIdReader, BlockNumReader,
     BlockReader, BlockReaderIdExt, BytecodeReader, ChainSpecProvider, HashedPostStateProvider,
     HeaderProvider, ProviderError, ProviderResult, ReceiptProvider, ReceiptProviderIdExt,
-    StateProofProvider, StateProvider, StateProviderFactory, StateRootProvider,
-    StorageRootProvider, TransactionVariant, TransactionsProvider,
+    RecoveredBlockAndExecutionOutput, StateProofProvider, StateProvider, StateProviderFactory,
+    StateRootProvider, StorageRootProvider, TransactionVariant, TransactionsProvider,
 };
 use reth_trie::updates::TrieUpdates;
 use reth_trie::{HashedPostState, HashedStorage, StorageMultiProof, StorageProof};
@@ -411,13 +414,13 @@ impl BlockReader for DbProvider {
         unimplemented!("find_block_by_hash")
     }
 
-    fn pending_block(&self) -> ProviderResult<Option<RecoveredBlock<Self::Block>>> {
+    fn pending_block(&self) -> ProviderResult<Option<Arc<RecoveredBlock<Self::Block>>>> {
         unimplemented!("pending_block")
     }
 
     fn pending_block_and_receipts(
         &self,
-    ) -> ProviderResult<Option<(RecoveredBlock<Self::Block>, Vec<Self::Receipt>)>> {
+    ) -> ProviderResult<Option<RecoveredBlockAndExecutionOutput<Self::Block, Self::Receipt>>> {
         unimplemented!("pending_block_and_receipts")
     }
 
@@ -593,6 +596,8 @@ impl ChainSpecProvider for DbProvider {
 }
 
 impl StateProviderFactory for DbProvider {
+    type Primitives = EthPrimitives;
+
     fn history_by_block_hash(
         &self,
         _block: BlockHash,
@@ -615,6 +620,14 @@ impl StateProviderFactory for DbProvider {
 
     fn pending(&self) -> ProviderResult<reth_provider::StateProviderBox> {
         unimplemented!("pending")
+    }
+
+    fn state_with_block_appended(
+        &self,
+        _parent_hash: BlockHash,
+        _block: ExecutedBlock<Self::Primitives>,
+    ) -> ProviderResult<reth_provider::StateProviderBox> {
+        unimplemented!("state_with_block_appended")
     }
 
     fn pending_state_by_hash(
@@ -682,6 +695,14 @@ impl StateProofProvider for DbProvider {
         _targets: reth_trie::MultiProofTargets,
     ) -> ProviderResult<reth_trie::MultiProof> {
         unimplemented!("multiproof")
+    }
+
+    fn multiproof_v2(
+        &self,
+        _targets: reth_trie::MultiProofTargetsV2,
+        _requires_masks: bool,
+    ) -> ProviderResult<reth_trie::DecodedMultiProofV2> {
+        unimplemented!("multiproof_v2")
     }
 
     fn proof(
