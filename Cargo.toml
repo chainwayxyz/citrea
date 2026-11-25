@@ -100,7 +100,7 @@ rustc_version_runtime = { version = "0.3.0", default-features = false }
 rs_merkle = "1.4.2"
 reqwest = { version = "0.12.28", features = ["rustls-tls", "json", "http2"], default-features = false }
 rocksdb = { version = "0.24.0", features = ["lz4", "jemalloc", "bindgen-runtime"], default-features = false }
-serde = { version = "=1.0.229", default-features = false, features = ["alloc", "derive"] }
+serde = { version = ">=1.0.218, <=1.0.229", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10.9", default-features = false, features = ["asm"] }
 schemars = { version = "1.2", features = ["derive"] }
@@ -148,17 +148,19 @@ revm = { version = "=43.0.3", features = ["serde", "bn"], default-features = fal
 revm-primitives = { version = "=43.0.0", default-features = false }
 revm-bytecode = { version = "=43.0.0", default-features = false }
 alloy-genesis = { version = "=2.5.0", default-features = false }
+# Pin alloy-trie because reth 2.8.1 constructs HashBuilder without the field added in 0.9.9.
 alloy-trie = { version = "=0.9.8", default-features = false }
 alloy-rlp = { version = "0.3.10", default-features = false }
 alloy-rpc-types = { version = "=2.5.0", features = ["eth"], default-features = false }
 alloy-rpc-types-eth = { version = "=2.5.0", default-features = false }
 alloy-rpc-types-trace = { version = "=2.5.0", default-features = false }
 alloy-rpc-types-txpool = { version = "=2.5.0", default-features = false }
-alloy-primitives = { version = "=1.6.1", default-features = false, features = ["serde", "tiny-keccak", "k256"] }
+# Keep older alloy versions in the light-client guest lockfiles to preserve the pinned ELFs.
+alloy-primitives = { version = ">=0.8.26, <=1.6.1", default-features = false, features = ["serde", "tiny-keccak", "k256"] }
 alloy-serde = { version = "=2.5.0", default-features = false }
 alloy-sol-types = { version = "=1.6.1", default-features = false, features = ["json"] }
 alloy = { version = "=2.5.0", default-features = false }
-alloy-eips = { version = "=2.5.0", default-features = false }
+alloy-eips = { version = ">=0.13.0, <=2.5.0", default-features = false }
 alloy-consensus = { version = "=2.5.0", default-features = false, features = ["serde", "serde-bincode-compat"] }
 alloy-network = { version = "=2.5.0", default-features = false }
 alloy-signer = { version = "=2.5.0", default-features = false }

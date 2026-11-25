@@ -44,12 +44,11 @@ impl std::fmt::Display for DBError {
 /// representation reproduces its padding, length, jump table, and EIP-7702 delegation target.
 fn verify_code(code_hash: B256, code: &StoredBytecode) -> Result<(), DBError> {
     let committed = code.committed_bytes().ok_or(DBError::MalformedCode)?;
-    if keccak256(committed) != code_hash {
+    if keccak256(&committed) != code_hash {
         return Err(DBError::CodeHashMismatch);
     }
 
-    let analyzed =
-        Bytecode::new_raw_checked(committed.to_vec().into()).map_err(|_| DBError::MalformedCode)?;
+    let analyzed = Bytecode::new_raw_checked(committed).map_err(|_| DBError::MalformedCode)?;
     if StoredBytecode::from_runtime(&analyzed) != *code {
         return Err(DBError::MalformedCode);
     }

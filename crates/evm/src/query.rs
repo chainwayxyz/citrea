@@ -273,7 +273,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
                         let tx_info = TransactionInfo {
                             hash: Some(*tx.signed_transaction.hash()),
                             block_hash: Some(sealed_block.header.hash()),
-                            block_timestamp: Some(sealed_block.header.timestamp),
+                            block_timestamp: None,
                             block_number: Some(tx.block_number),
                             base_fee: sealed_block.header.base_fee_per_gas,
                             index: Some(idx as u64),
@@ -444,9 +444,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             .get(&code_hash, &mut working_set.offchain_state())
             .expect("for a given code hash code should exist");
 
-        Ok(Bytes::copy_from_slice(
-            code.committed_bytes().expect("stored code is well-formed"),
-        ))
+        Ok(code.committed_bytes().expect("stored code is well-formed"))
     }
 
     /// Handler for: `eth_getTransactionByBlockHashAndIndex`
@@ -489,7 +487,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let tx_info = TransactionInfo {
             hash: Some(*tx.signed_transaction.hash()),
             block_hash: Some(block.header.hash()),
-            block_timestamp: Some(block.header.timestamp),
+            block_timestamp: None,
             block_number: Some(tx.block_number),
             base_fee: block.header.base_fee_per_gas,
             index: Some(tx_number - block.transactions.start),
@@ -571,7 +569,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let tx_info = TransactionInfo {
             hash: Some(*tx.signed_transaction.hash()),
             block_hash: Some(block.header.hash()),
-            block_timestamp: Some(block.header.timestamp),
+            block_timestamp: None,
             block_number: Some(tx.block_number),
             base_fee: block.header.base_fee_per_gas,
             index: Some(tx_number - block.transactions.start),
@@ -1159,8 +1157,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         // Disabled because eth_estimateGas is sometimes used with eoa senders
         // See <https://github.com/paradigmxyz/reth/issues/1959>
         // The revm feature is enabled through reth-rpc dependencies
-        // luckily the execution paths in our evm module use CfgEnv::default, which
-        // sets this and other similar properties to false
+        // The onchain transaction executor still enforces EIP-3607.
         cfg_env.disable_eip3607 = true;
 
         // The basefee should be ignored for eth_estimateGas and similar
@@ -1511,7 +1508,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     let tx_info = TransactionInfo {
                         hash: Some(*tx.signed_transaction.hash()),
                         block_hash: Some(block.header.hash()),
-                        block_timestamp: Some(block.header.timestamp),
+                        block_timestamp: None,
                         block_number: Some(block.header.number),
                         base_fee: block.header.base_fee_per_gas,
                         index: Some(number - block.transactions.start),

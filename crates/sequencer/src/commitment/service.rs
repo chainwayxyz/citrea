@@ -165,9 +165,19 @@ where
                             .expect("Commit check tokio blocking task failed")
                             .expect("Commitment criteria check failed")
                         {
-                            self.commit(index, commitment_range.clone())
-                                .await
-                                .expect("Failed to submit commitment");
+                            if let Err(error) = self.commit(index, commitment_range.clone()).await {
+                                // Shutdown can close the DA queue before the commitment is sent.
+                                select! {
+                                    biased;
+                                    _ = &mut shutdown_signal => {
+                                        info!(%error, "Commitment interrupted by shutdown");
+                                        return;
+                                    }
+                                    _ = std::future::ready(()) => {
+                                        panic!("Failed to submit commitment: {error}");
+                                    }
+                                }
+                            }
 
                             record_commitment_process_duration_metrics(
                                 start_commitment_processing,

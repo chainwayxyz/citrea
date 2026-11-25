@@ -5,7 +5,7 @@
 
 #![allow(clippy::type_complexity)]
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::path::Path;
 use std::sync::Arc;
@@ -17,7 +17,6 @@ use base64::prelude::BASE64_STANDARD;
 use base64::Engine;
 use citrea_common::rpc::utils::internal_rpc_error;
 use citrea_common::RpcConfig;
-use citrea_primitives::forks::proof_guest_spec_id;
 use citrea_stf::runtime::DefaultContext;
 use citrea_stf::verifier::get_last_l1_hash_on_contract;
 use jsonrpsee::core::RpcResult;
@@ -27,7 +26,7 @@ use sov_db::ledger_db::BatchProverLedgerOps;
 use sov_db::schema::types::batch_proof::StoredBatchProofOutput;
 use sov_db::schema::types::job_status::JobStatus;
 use sov_db::schema::types::{L2BlockNumber, SlotNumber};
-use sov_modules_api::{BatchProofCircuitOutputV3, SpecId, Zkvm};
+use sov_modules_api::{BatchProofCircuitOutputV3, Zkvm};
 use sov_prover_storage_manager::ProverStorageManager;
 use sov_rollup_interface::da::{DaTxRequest, SequencerCommitment};
 use sov_rollup_interface::rpc::{
@@ -96,7 +95,7 @@ where
     /// Storage manager for prover-related storage operations
     pub storage_manager: ProverStorageManager,
     /// Code commitments for different specs, used to verify the proofs
-    pub code_commitments: HashMap<SpecId, Vm::CodeCommitment>,
+    pub code_commitments: BTreeMap<u64, Vm::CodeCommitment>,
     /// RPC config
     pub rpc_config: RpcConfig,
 }
@@ -108,7 +107,7 @@ where
 /// * `request_tx` - The channel sender for prover requests.
 /// * `da_service` - The data availability service instance.
 /// * `storage_manager` - The storage manager for prover-related storage operations.
-/// * `code_commitments` - A map of spec IDs to their respective code commitments.
+/// * `code_commitments` - Code commitments keyed by L2 activation height.
 ///
 /// # Type Parameters
 /// * `Da` - The data availability service type.
@@ -123,7 +122,7 @@ pub fn create_rpc_context<Da, DB, Vm>(
     request_tx: mpsc::Sender<ProverRequest>,
     da_service: Arc<Da>,
     storage_manager: ProverStorageManager,
-    code_commitments: HashMap<SpecId, Vm::CodeCommitment>,
+    code_commitments: BTreeMap<u64, Vm::CodeCommitment>,
     rpc_config: RpcConfig,
 ) -> RpcContext<Da, DB, Vm>
 where
@@ -505,8 +504,10 @@ where
         let method_id: [u32; 8] = self
             .context
             .code_commitments
-            .get(&proof_guest_spec_id())
-            .expect("Proof guest spec must have a code commitment")
+            .range(..=last_l2_block.height)
+            .next_back()
+            .map(|(_, commitment)| commitment)
+            .ok_or_else(|| internal_rpc_error("No batch proof guest for the requested L2 height"))?
             .clone()
             .into();
 

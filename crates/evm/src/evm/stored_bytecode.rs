@@ -116,14 +116,14 @@ impl StoredBytecode {
     }
 
     /// Returns the bytes the code hash commits to, without trusting any derived field.
-    pub fn committed_bytes(&self) -> Option<&[u8]> {
+    pub fn committed_bytes(&self) -> Option<Bytes> {
         match self {
             Self::LegacyAnalyzed(legacy) => {
                 let len = usize::try_from(legacy.original_len).ok()?;
-                legacy.bytecode.get(..len)
+                (len <= legacy.bytecode.len()).then(|| legacy.bytecode.slice(..len))
             }
             Self::Eof(never) => match *never {},
-            Self::Eip7702(eip7702) => Some(&eip7702.raw),
+            Self::Eip7702(eip7702) => Some(eip7702.raw.clone()),
         }
     }
 
@@ -232,7 +232,7 @@ mod tests {
         ] {
             let code = Bytecode::new_raw(raw.clone().into());
             let stored = StoredBytecode::from_runtime(&code);
-            assert_eq!(stored.committed_bytes(), Some(&raw[..]));
+            assert_eq!(stored.committed_bytes(), Some(Bytes::copy_from_slice(&raw)));
             let restored = stored.to_runtime().unwrap();
             assert_eq!(restored.original_byte_slice(), &raw[..]);
             assert_eq!(restored.is_eip7702(), code.is_eip7702());

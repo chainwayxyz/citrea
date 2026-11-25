@@ -2,7 +2,9 @@
 ## [Unreleased]
 ### Changed
 - fix(rpc): validate all `eth_feeHistory` reward percentiles before reading block history.
-
+- Upgrade the EVM stack to revm 43, reth 2.8.1, and alloy 2.5. Citrea keeps its Cancun and Prague rules.
+- Batch provers and verifiers use the guest active at the last L2 block in the proof. This lets them follow security council updates to the batch proof method ID.
+- JavaScript tracers now receive only a `fault` callback for `REVERT`, which previously also triggered a `step` callback. `log.getCost()` now returns the gas cost of the opcode being traced.
 
 ## [v3.0.0](2026-11-23)
 v3.0.0 introduces the Pomelo upgrade and migrates proving from RISC Zero to SP1.

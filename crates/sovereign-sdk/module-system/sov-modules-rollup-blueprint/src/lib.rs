@@ -1,7 +1,7 @@
 #![deny(missing_docs)]
 #![doc = include_str!("../README.md")]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -44,16 +44,15 @@ pub trait RollupBlueprint: Sized + Send + Sync {
     /// Creates a new instance of the blueprint.
     fn new(network: Network) -> Self;
 
-    /// Get batch proof guest code elfs by fork.
-    fn get_batch_proof_elfs(&self) -> HashMap<SpecId, Vec<u8>>;
+    /// Returns batch proof guest ELFs keyed by L2 activation height.
+    fn get_batch_proof_elfs(&self) -> BTreeMap<u64, Vec<u8>>;
 
     /// Get light client guest code elfs by fork.
     fn get_light_client_elfs(&self) -> HashMap<SpecId, Vec<u8>>;
 
-    /// Get batch prover code commitments by fork.
-    fn get_batch_proof_code_commitments(
-        &self,
-    ) -> HashMap<SpecId, <Self::Vm as Zkvm>::CodeCommitment>;
+    /// Returns batch proof code commitments keyed by L2 activation height.
+    fn get_batch_proof_code_commitments(&self)
+        -> BTreeMap<u64, <Self::Vm as Zkvm>::CodeCommitment>;
 
     /// Get light client prover code commitment.
     fn get_light_client_proof_code_commitments(

@@ -3,14 +3,14 @@ use alloy_rpc_types::TransactionInfo;
 use alloy_rpc_types_trace::geth::call::FlatCallFrame;
 use alloy_rpc_types_trace::geth::mux::MuxConfig;
 use alloy_rpc_types_trace::geth::{
-    FourByteFrame, GethDebugBuiltInTracerType, GethDebugTracerType, GethDebugTracingOptions,
-    GethTrace, NoopFrame,
+    CallFrame, FourByteFrame, GethDebugBuiltInTracerType, GethDebugTracerType,
+    GethDebugTracingOptions, GethTrace, NoopFrame, PreStateConfig, PreStateFrame,
 };
 use reth_rpc_eth_api::FromEthApiError;
 use reth_rpc_eth_types::error::{EthApiError, EthResult, RpcInvalidTransactionError};
 use revm::context::result::{EVMError, ResultAndState};
 use revm::context::{CfgEnv, JournalTr, Transaction, TxEnv};
-use revm::{Context, ExecuteEvm, Inspector, Journal};
+use revm::{Context, DatabaseRef, ExecuteEvm, Inspector, Journal};
 use revm_inspectors::tracing::js::JsInspector;
 use revm_inspectors::tracing::{
     FourByteInspector, MuxInspector, TracingInspector, TracingInspectorConfig, TransactionContext,
@@ -24,7 +24,7 @@ use crate::rpc_helpers::trace_limit::{
     trace_memory_limit_exceeded, TraceMemoryBudget, TraceMemoryLimiter, TraceMemoryUsage,
 };
 use crate::rpc_helpers::trace_response_size::{
-    exceeds, flat_call_retained_bytes, mux_frame_retained_bytes, mux_tracing_config,
+    charge_response, default_prestate, flat_call_retained_bytes, mux_tracing_config,
     prestate_frame_size,
 };
 use crate::rpc_helpers::*;
@@ -42,17 +42,91 @@ fn reject_state_gas_tracer(config: &MuxConfig) -> EthResult<()> {
     Ok(())
 }
 
-/// Charges `size` bytes against the request budget and returns a trace memory limit error
-/// if the charge would exceed the remaining budget.
-///
-/// The per-step limiter counts data recorded during execution. This charge counts prestate
-/// and flat-call output built afterward. All transactions in a block trace share the budget.
-fn charge_response(size: usize, usage: &TraceMemoryUsage) -> EthResult<()> {
-    if exceeds(size, usage.remaining()) {
-        return Err(EthApiError::EvmCustom(usage.response_too_large()));
+/// Removes log indexes from all call frames to preserve Citrea's RPC response format.
+fn remove_call_log_indexes(frame: &mut CallFrame) {
+    let mut frames = vec![frame];
+    while let Some(frame) = frames.pop() {
+        for log in &mut frame.logs {
+            log.index = None;
+        }
+        frames.extend(&mut frame.calls);
     }
-    usage.charge(size);
-    Ok(())
+}
+
+fn build_prestate(
+    inspector: TracingInspector,
+    result: &ResultAndState,
+    config: &PreStateConfig,
+    db: &impl DatabaseRef<Error = DBError>,
+    usage: &TraceMemoryUsage,
+) -> EthResult<PreStateFrame> {
+    if !config.is_diff_mode() {
+        return default_prestate(&result.state, config, db, usage);
+    }
+
+    let frame = inspector
+        .into_geth_builder()
+        .geth_prestate_traces(result, config, db)
+        .map_err(EthApiError::from_eth_err)?;
+    charge_response(prestate_frame_size(&frame), usage)?;
+    Ok(frame)
+}
+
+const PRESTATE_TRACER: GethDebugTracerType =
+    GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::PreStateTracer);
+const FLAT_CALL_TRACER: GethDebugTracerType =
+    GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::FlatCallTracer);
+
+fn mux_memory_budget<'a>(config: &MuxConfig, usage: &'a TraceMemoryUsage) -> TraceMemoryBudget<'a> {
+    // Budget for what the shared inspector records, including call logs. A mux that runs
+    // only the four-byte tracer uses the opaque budget because it retains no per-frame data.
+    let budget = match mux_tracing_config(config) {
+        Some(config) => TraceMemoryBudget::steps(usage, &config),
+        None => TraceMemoryBudget::opaque(usage),
+    };
+    budget.with_flat_call_addresses(config.0.contains_key(&FLAT_CALL_TRACER))
+}
+
+fn take_default_prestate(config: &mut MuxConfig) -> Option<PreStateConfig> {
+    let prestate = config
+        .0
+        .get(&PRESTATE_TRACER)?
+        .clone()?
+        .into_pre_state_config()
+        .ok()?;
+    if prestate.is_diff_mode() {
+        return None;
+    }
+    config.0.remove(&PRESTATE_TRACER);
+    Some(prestate)
+}
+
+fn build_mux_frame(
+    inspector: MuxInspector,
+    result: &ResultAndState,
+    db: &impl DatabaseRef<Error = DBError>,
+    tx_info: TransactionInfo,
+    prestate: Option<PreStateConfig>,
+    usage: &TraceMemoryUsage,
+) -> EthResult<GethTrace> {
+    let prestate = prestate
+        .map(|config| default_prestate(&result.state, &config, db, usage))
+        .transpose()?;
+    let mut frame = inspector
+        .try_into_mux_frame(result, db, tx_info)
+        .map_err(EthApiError::from_eth_err)?;
+    for trace in frame.0.values_mut() {
+        if let GethTrace::CallTracer(call) = trace {
+            remove_call_log_indexes(call);
+        }
+    }
+    if let Some(GethTrace::PreStateTracer(diff)) = frame.0.get(&PRESTATE_TRACER) {
+        charge_response(prestate_frame_size(diff), usage)?;
+    }
+    if let Some(prestate) = prestate {
+        frame.0.insert(PRESTATE_TRACER, prestate.into());
+    }
+    Ok(frame.into())
 }
 
 pub(crate) fn trace_call<C: sov_modules_api::Context>(
@@ -108,9 +182,10 @@ pub(crate) fn trace_call<C: sov_modules_api::Context>(
                         &mut inspector,
                         TraceMemoryBudget::steps(usage, &inspector_config),
                     )?;
-                    let frame = inspector
+                    let mut frame = inspector
                         .into_geth_builder()
                         .geth_call_traces(call_config, res.result.tx_gas_used());
+                    remove_call_log_indexes(&mut frame);
                     Ok(frame.into())
                 }
                 GethDebugBuiltInTracerType::PreStateTracer => {
@@ -132,12 +207,7 @@ pub(crate) fn trace_call<C: sov_modules_api::Context>(
                         &mut inspector,
                         TraceMemoryBudget::steps(usage, &inspector_config),
                     )?;
-                    let frame = inspector
-                        .with_transaction_gas_limit(tx_env.gas_limit())
-                        .into_geth_builder()
-                        .geth_prestate_traces(&res, &prestate_config, &db_ref)
-                        .map_err(EthApiError::from_eth_err)?;
-                    charge_response(prestate_frame_size(&frame), usage)?;
+                    let frame = build_prestate(inspector, &res, &prestate_config, &db_ref, usage)?;
 
                     Ok(frame.into())
                 }
@@ -171,26 +241,15 @@ pub(crate) fn trace_call<C: sov_modules_api::Context>(
                     Ok(frame.into())
                 }
                 GethDebugBuiltInTracerType::MuxTracer => {
-                    let mux_config = tracer_config
+                    let mut mux_config = tracer_config
                         .into_mux_config()
                         .map_err(|_| EthApiError::InvalidTracerConfig)?;
 
                     reject_state_gas_tracer(&mux_config)?;
-                    let mut inspector = MuxInspector::try_from_config(mux_config.clone())
+                    let prestate = take_default_prestate(&mut mux_config);
+                    let budget = mux_memory_budget(&mux_config, usage);
+                    let mut inspector = MuxInspector::try_from_config(mux_config)
                         .map_err(EthApiError::from_eth_err)?;
-                    let tracing_config = mux_tracing_config(&mux_config);
-
-                    // Charge the budget the mux's inner tracing inspector actually retains: a mux
-                    // holding `callTracer: {withLog: true}` keeps every log, which `call_frames`
-                    // would never charge. `tracing_config` is the merged config of all muxed
-                    // tracers; `None` means only the four byte / noop tracers are present, which
-                    // retain nothing attributable to a frame - so use the same opaque budget as a
-                    // standalone four byte tracer rather than `call_frames`, which would charge the
-                    // calldata of every frame and falsely reject a call-heavy transaction.
-                    let budget = match &tracing_config {
-                        Some(config) => TraceMemoryBudget::steps(usage, config),
-                        None => TraceMemoryBudget::opaque(usage),
-                    };
 
                     let mut db_ref = EvmDbRef::new(db);
                     let res = trace_citrea(
@@ -212,13 +271,8 @@ pub(crate) fn trace_call<C: sov_modules_api::Context>(
                         index: None,
                     };
 
-                    let frame: GethTrace = inspector
-                        .try_into_mux_frame(&res, &db_ref, tx_info)
-                        .map_err(EthApiError::from_eth_err)?
-                        .into();
-                    // Charge the prestate and flat-call payload the mux retained (see the direct
-                    // prestate and flat-call paths).
-                    charge_response(mux_frame_retained_bytes(&frame), usage)?;
+                    let frame =
+                        build_mux_frame(inspector, &res, &db_ref, tx_info, prestate, usage)?;
                     Ok(frame)
                 }
                 GethDebugBuiltInTracerType::Erc7562Tracer => {
@@ -329,9 +383,10 @@ pub(crate) fn trace_transaction<C: sov_modules_api::Context>(
                         &mut inspector,
                         TraceMemoryBudget::steps(usage, &inspector_config),
                     )?;
-                    let frame = inspector
+                    let mut frame = inspector
                         .into_geth_builder()
                         .geth_call_traces(call_config, res.result.tx_gas_used());
+                    remove_call_log_indexes(&mut frame);
                     Ok((frame.into(), res.state))
                 }
                 GethDebugBuiltInTracerType::PreStateTracer => {
@@ -352,12 +407,7 @@ pub(crate) fn trace_transaction<C: sov_modules_api::Context>(
                         &mut inspector,
                         TraceMemoryBudget::steps(usage, &inspector_config),
                     )?;
-                    let frame = inspector
-                        .with_transaction_gas_limit(tx_env.gas_limit())
-                        .into_geth_builder()
-                        .geth_prestate_traces(&res, &prestate_config, db_ref)
-                        .map_err(EthApiError::from_eth_err)?;
-                    charge_response(prestate_frame_size(&frame), usage)?;
+                    let frame = build_prestate(inspector, &res, &prestate_config, &db_ref, usage)?;
 
                     Ok((frame.into(), res.state))
                 }
@@ -391,27 +441,16 @@ pub(crate) fn trace_transaction<C: sov_modules_api::Context>(
                     Ok((frame.into(), res.state))
                 }
                 GethDebugBuiltInTracerType::MuxTracer => {
-                    let mux_config = tracer_config
+                    let mut mux_config = tracer_config
                         .clone()
                         .into_mux_config()
                         .map_err(|_| EthApiError::InvalidTracerConfig)?;
 
                     reject_state_gas_tracer(&mux_config)?;
-                    let mut inspector = MuxInspector::try_from_config(mux_config.clone())
+                    let prestate = take_default_prestate(&mut mux_config);
+                    let budget = mux_memory_budget(&mux_config, usage);
+                    let mut inspector = MuxInspector::try_from_config(mux_config)
                         .map_err(EthApiError::from_eth_err)?;
-                    let tracing_config = mux_tracing_config(&mux_config);
-
-                    // Charge the budget the mux's inner tracing inspector actually retains: a mux
-                    // holding `callTracer: {withLog: true}` keeps every log, which `call_frames`
-                    // would never charge. `tracing_config` is the merged config of all muxed
-                    // tracers; `None` means only the four byte / noop tracers are present, which
-                    // retain nothing attributable to a frame - so use the same opaque budget as a
-                    // standalone four byte tracer rather than `call_frames`, which would charge the
-                    // calldata of every frame and falsely reject a call-heavy transaction.
-                    let budget = match &tracing_config {
-                        Some(config) => TraceMemoryBudget::steps(usage, config),
-                        None => TraceMemoryBudget::opaque(usage),
-                    };
 
                     let mut db_ref = EvmDbRef::new(db);
                     let res = trace_citrea(
@@ -432,13 +471,8 @@ pub(crate) fn trace_transaction<C: sov_modules_api::Context>(
                         block_hash: None,
                         index: None,
                     };
-                    let frame: GethTrace = inspector
-                        .try_into_mux_frame(&res, &db_ref, tx_info)
-                        .map_err(EthApiError::from_eth_err)?
-                        .into();
-                    // Charge the prestate and flat-call payload the mux retained (see the direct
-                    // prestate and flat-call paths).
-                    charge_response(mux_frame_retained_bytes(&frame), usage)?;
+                    let frame =
+                        build_mux_frame(inspector, &res, &db_ref, tx_info, prestate, usage)?;
                     return Ok((frame, res.state));
                 }
                 GethDebugBuiltInTracerType::Erc7562Tracer => {
@@ -653,4 +687,111 @@ pub(crate) fn caller_gas_allowance(balance: U256, value: U256, gas_price: U256) 
         .checked_div(gas_price)
         // This will be 0 if gas price is 0. It is fine, because we check it before.
         .unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::map::AddressMap;
+    use alloy_primitives::TxKind;
+    use revm::bytecode::opcode::{CALL, GAS, POP, PUSH0, PUSH20, SELFDESTRUCT};
+    use revm::primitives::hardfork::SpecId;
+    use revm_inspectors::tracing::types::CallTraceNode;
+    use sov_modules_api::default_context::DefaultContext;
+    use sov_modules_api::SpecId as CitreaSpecId;
+    use sov_prover_storage_manager::new_orphan_storage;
+
+    use super::*;
+    use crate::call::get_cfg_env;
+
+    #[test]
+    fn mux_reserves_flat_call_addresses_before_formatting() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let mut working_set = WorkingSet::new(new_orphan_storage(tmpdir.path()).unwrap());
+        let evm = Evm::<DefaultContext>::default();
+        let mut db = evm.get_db(&mut working_set, CitreaSpecId::Pomelo);
+        let caller = Address::repeat_byte(0x99);
+        let contract = Address::repeat_byte(0xaa);
+        let callee = Address::repeat_byte(0xbb);
+        let beneficiary = Address::repeat_byte(0xcc);
+
+        let mut code = vec![PUSH0, PUSH0, PUSH0, PUSH0, PUSH0, PUSH20];
+        code.extend_from_slice(callee.as_slice());
+        code.extend_from_slice(&[GAS, CALL, POP, PUSH20]);
+        code.extend_from_slice(beneficiary.as_slice());
+        code.push(SELFDESTRUCT);
+        let overrides = AddressMap::from_iter([
+            (
+                caller,
+                AccountOverride {
+                    balance: Some(U256::from(10u128.pow(20))),
+                    ..Default::default()
+                },
+            ),
+            (
+                contract,
+                AccountOverride {
+                    code: Some(code.into()),
+                    balance: Some(U256::from(1)),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        apply_state_overrides(overrides, &mut db).unwrap();
+        let tx = TxEnv {
+            caller,
+            kind: TxKind::Call(contract),
+            gas_limit: 100_000,
+            ..Default::default()
+        };
+        let config: MuxConfig =
+            serde_json::from_value(serde_json::json!({"flatCallTracer": {}})).unwrap();
+        let trace_bytes =
+            2 * std::mem::size_of::<CallTraceNode>() + 2 * std::mem::size_of::<usize>();
+        let limit = mb_to_bytes(1);
+
+        for available in [trace_bytes, trace_bytes - 1] {
+            let usage = TraceMemoryUsage::new(1);
+            usage.charge(limit - available);
+            let budget = mux_memory_budget(&config, &usage);
+            let mut inspector = MuxInspector::try_from_config(config.clone()).unwrap();
+            let mut db = EvmDbRef::new(&mut db);
+            let result = trace_citrea(
+                &mut db,
+                get_cfg_env(Default::default(), SpecId::PRAGUE),
+                BlockEnv::default(),
+                tx.clone(),
+                None,
+                0,
+                &mut inspector,
+                budget,
+            );
+            if available < trace_bytes {
+                assert!(matches!(result, Err(EVMError::Custom(message))
+                    if message == trace_memory_limit_exceeded(limit)));
+                continue;
+            }
+
+            let frame = build_mux_frame(
+                inspector,
+                &result.unwrap(),
+                &db,
+                TransactionInfo::default(),
+                None,
+                &usage,
+            )
+            .unwrap();
+            assert_eq!(usage.remaining(), Some(0));
+            let frame = serde_json::to_value(frame).unwrap();
+            let addresses: Vec<_> = frame["flatCallTracer"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|trace| trace["traceAddress"].clone())
+                .collect();
+            assert_eq!(
+                serde_json::json!(addresses),
+                serde_json::json!([[], [0], [1]])
+            );
+        }
+    }
 }

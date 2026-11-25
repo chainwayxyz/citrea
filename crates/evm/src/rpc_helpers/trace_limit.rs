@@ -22,7 +22,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use revm::bytecode::opcode;
-use revm::context::ContextTr;
+use revm::context::{ContextTr, JournalTr};
 use revm::context_interface::context::ContextError;
 use revm::inspector::JournalExt;
 use revm::interpreter::interpreter::EthInterpreter;
@@ -88,8 +88,7 @@ impl TraceMemoryUsage {
         }
     }
 
-    /// Add to the running total. Used both by the per-step limiter and to charge a prestate or
-    /// flat-call response, which is built after execution and so is never charged per step.
+    /// Add to the running total during tracing or response construction.
     pub(crate) fn charge(&self, bytes: usize) {
         self.used.set(self.used.get().saturating_add(bytes));
     }
@@ -99,9 +98,8 @@ impl TraceMemoryUsage {
         self.limit.filter(|limit| self.used.get() > *limit)
     }
 
-    /// Bytes still available before the budget is hit, or [`None`] if tracing is unlimited. Used to
-    /// bound a prestate or flat-call response, which is built after execution and is never charged
-    /// per step.
+    /// Returns the request's remaining trace memory in bytes, or [`None`] for an unlimited
+    /// request. Prestate and standalone flat-call builders use this budget for response data.
     pub(crate) fn remaining(&self) -> Option<usize> {
         self.limit
             .map(|limit| limit.saturating_sub(self.used.get()))
@@ -141,6 +139,8 @@ pub(crate) struct TraceMemoryBudget<'a> {
     /// Whether each emitted log (its data and topics) is retained in the frame. Set from
     /// `TracingInspectorConfig::record_logs`, i.e. the call tracer's `withLog`.
     record_logs: bool,
+    /// Whether to budget for `traceAddress` entries in a mux flat-call response.
+    record_trace_addresses: bool,
 }
 
 impl<'a> TraceMemoryBudget<'a> {
@@ -178,6 +178,7 @@ impl<'a> TraceMemoryBudget<'a> {
             record_storage: false,
             record_frames: true,
             record_logs: false,
+            record_trace_addresses: false,
         }
     }
 
@@ -192,6 +193,13 @@ impl<'a> TraceMemoryBudget<'a> {
             record_frames: false,
             ..Self::call_frames(usage)
         }
+    }
+
+    /// Enables charging for flat-call addresses during execution so the limiter can reject
+    /// oversized responses before the mux builds them.
+    pub(crate) fn with_flat_call_addresses(mut self, enabled: bool) -> Self {
+        self.record_trace_addresses = enabled;
+        self
     }
 
     /// Whether the retained total has passed the budget. `step` is the only hook that aborts, so
@@ -214,6 +222,8 @@ pub(crate) struct TraceMemoryLimiter<'a, I> {
     memory_dirty: bool,
     /// Opcode of the step currently in flight, needed to attribute a storage change in `step_end`.
     current_op: u8,
+    /// Depth of the synthetic flat-call entry if the current SELFDESTRUCT emits one.
+    selfdestruct_address_depth: usize,
     /// Storage slots seen per contract, mirroring the map the struct log builder accumulates and
     /// copies into every step that changes storage.
     storage_slots: HashMap<Address, HashSet<U256>>,
@@ -227,6 +237,7 @@ impl<'a, I> TraceMemoryLimiter<'a, I> {
             // the first step of every frame allocates a snapshot of its own
             memory_dirty: true,
             current_op: opcode::STOP,
+            selfdestruct_address_depth: 0,
             storage_slots: HashMap::new(),
         }
     }
@@ -263,6 +274,11 @@ where
 
         let op = interp.bytecode.opcode();
         self.current_op = op;
+        if self.budget.record_trace_addresses && op == opcode::SELFDESTRUCT {
+            // The journal counts the executing frame's checkpoint. Its depth therefore
+            // matches the SELFDESTRUCT trace's address, which extends the frame's address by one.
+            self.selfdestruct_address_depth = context.journal_ref().depth();
+        }
         // mirrors the snapshot reuse in `TracingInspector::start_step`
         self.memory_dirty =
             revm::bytecode::opcode::OpCode::new(op).is_some_and(|op| op.modifies_memory());
@@ -308,7 +324,7 @@ where
     }
 
     fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
-        self.charge_frame(inputs.input.len());
+        self.charge_frame(inputs.input.len(), context.journal_ref().depth());
         self.inner.call(context, inputs)
     }
 
@@ -324,7 +340,7 @@ where
     }
 
     fn create(&mut self, context: &mut CTX, inputs: &mut CreateInputs) -> Option<CreateOutcome> {
-        self.charge_frame(inputs.init_code().len());
+        self.charge_frame(inputs.init_code().len(), context.journal_ref().depth());
         self.inner.create(context, inputs)
     }
 
@@ -344,6 +360,9 @@ where
     }
 
     fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
+        if self.budget.record_trace_addresses {
+            self.charge(self.selfdestruct_address_depth * std::mem::size_of::<usize>());
+        }
         self.inner.selfdestruct(contract, target, value)
     }
 }
@@ -360,9 +379,14 @@ impl<I> TraceMemoryLimiter<'_, I> {
     /// call data it keeps a reference to. A call sourcing its input from memory allocates a fresh
     /// copy of it (`Bytes::copy_from_slice` in revm's call helpers) that stays alive for as long as
     /// the trace does, which is what lets a loop of large calls exhaust memory in frames alone.
-    fn charge_frame(&mut self, input_len: usize) {
+    fn charge_frame(&mut self, input_len: usize, depth: usize) {
         if self.budget.record_frames {
             self.charge(std::mem::size_of::<CallTraceNode>() + input_len);
+        }
+        if self.budget.record_trace_addresses {
+            // At frame entry, the journal counts the frame's ancestors. Charge for that
+            // depth even when the flat-call formatter will omit the frame.
+            self.charge(depth * std::mem::size_of::<usize>());
         }
         // a new frame has its own memory, so its first step allocates a snapshot
         self.memory_dirty = true;

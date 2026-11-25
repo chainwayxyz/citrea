@@ -1,21 +1,27 @@
-//! Memory estimates for tracer responses built after execution.
+//! Charges tracer responses built after execution to the request's memory budget.
 //!
-//! The per-step limiter in [`super::trace_limit`] charges for the recorded trace during
-//! execution. Tracers build prestate and flat-call responses afterward, so these helpers
-//! measure the additional output for callers to check and charge against the same request
-//! budget.
+//! Covers prestate responses and `traceAddress` entries from standalone flat-call traces.
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY};
 use alloy_rpc_types_trace::geth::mux::MuxConfig;
 use alloy_rpc_types_trace::geth::{
-    AccountState, GethDebugBuiltInTracerType, GethDebugTracerType, GethTrace, PreStateFrame,
+    AccountState, GethDebugBuiltInTracerType, GethDebugTracerType, PreStateConfig, PreStateFrame,
+    PreStateMode,
 };
+use reth_rpc_eth_api::FromEthApiError;
+use reth_rpc_eth_types::error::{EthApiError, EthResult};
+use revm::state::EvmState;
+use revm::DatabaseRef;
 use revm_inspectors::tracing::types::CallTraceNode;
 use revm_inspectors::tracing::TracingInspectorConfig;
+
+use super::trace_limit::TraceMemoryUsage;
+use crate::evm::db::DBError;
 
 /// Estimated memory overhead per `BTreeMap` entry for child pointers and unused slots.
 /// The estimate excludes the key and value, which callers count separately.
 const BTREE_ENTRY_OVERHEAD: usize = 2 * core::mem::size_of::<usize>();
+const STORAGE_ENTRY_SIZE: usize = 2 * core::mem::size_of::<B256>() + BTREE_ENTRY_OVERHEAD;
 
 /// Estimates the memory a prestate frame retains for an [`AccountState`], including its
 /// address key, map entry overhead, account record, code, and storage slots. Code can account
@@ -25,7 +31,49 @@ fn account_state_size(account: &AccountState) -> usize {
         + BTREE_ENTRY_OVERHEAD
         + core::mem::size_of::<AccountState>()
         + account.code.as_ref().map_or(0, |code| code.len())
-        + account.storage.len() * (2 * core::mem::size_of::<B256>() + BTREE_ENTRY_OVERHEAD)
+        + account.storage.len() * STORAGE_ENTRY_SIZE
+}
+
+/// Builds the default prestate response, including entries for empty accounts.
+/// Checks the memory budget for each account before allocating its storage map.
+pub(crate) fn default_prestate(
+    state: &EvmState,
+    config: &PreStateConfig,
+    db: &impl DatabaseRef<Error = DBError>,
+    usage: &TraceMemoryUsage,
+) -> EthResult<PreStateFrame> {
+    let mut frame = PreStateMode::default();
+    for (&address, changed) in state {
+        let original = db
+            .basic_ref(address)
+            .map_err(EthApiError::from_eth_err)?
+            .unwrap_or_default();
+        let code = if config.code_enabled() && original.code_hash != KECCAK256_EMPTY {
+            original
+                .code
+                .or_else(|| db.code_by_hash_ref(original.code_hash).ok())
+                .map(|code| code.original_bytes())
+        } else {
+            None
+        };
+        let mut entry = AccountState::from_account_info(original.nonce, original.balance, code);
+        let storage_size = if config.storage_enabled() {
+            changed.storage.len() * STORAGE_ENTRY_SIZE
+        } else {
+            0
+        };
+        charge_response(account_state_size(&entry) + storage_size, usage)?;
+        if config.storage_enabled() {
+            entry.storage.extend(
+                changed
+                    .storage
+                    .iter()
+                    .map(|(&key, slot)| (B256::from(key), B256::from(slot.original_value))),
+            );
+        }
+        frame.0.insert(address, entry);
+    }
+    Ok(PreStateFrame::Default(frame))
 }
 
 /// Approximate bytes a prestate frame retains.
@@ -114,27 +162,11 @@ pub(crate) fn mux_tracing_config(config: &MuxConfig) -> Option<TracingInspectorC
     has_tracing.then_some(merged)
 }
 
-/// Approximate bytes the post-execution parts of a mux frame retain: its prestate frame and
-/// flat-call `traceAddress` payload.
-pub(crate) fn mux_frame_retained_bytes(frame: &GethTrace) -> usize {
-    let GethTrace::MuxTracer(mux) = frame else {
-        return 0;
-    };
-    mux.0
-        .values()
-        .map(|trace| match trace {
-            GethTrace::PreStateTracer(prestate) => prestate_frame_size(prestate),
-            GethTrace::FlatCallTracer(traces) => traces
-                .iter()
-                .map(|trace| trace.trace.trace_address.len())
-                .sum::<usize>()
-                .saturating_mul(core::mem::size_of::<usize>()),
-            _ => 0,
-        })
-        .sum()
-}
-
-/// Rejects a response of `size` bytes when it exceeds what is left of the request budget.
-pub(crate) fn exceeds(size: usize, remaining: Option<usize>) -> bool {
-    remaining.is_some_and(|remaining| size > remaining)
+/// Charges response bytes against the shared request budget.
+pub(crate) fn charge_response(size: usize, usage: &TraceMemoryUsage) -> EthResult<()> {
+    if usage.remaining().is_some_and(|remaining| size > remaining) {
+        return Err(EthApiError::EvmCustom(usage.response_too_large()));
+    }
+    usage.charge(size);
+    Ok(())
 }

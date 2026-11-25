@@ -1025,7 +1025,7 @@ fn test_offchain_contract_storage_evm() {
         )
         .unwrap();
 
-    assert_eq!(code.as_ref(), cont_code.committed_bytes().unwrap());
+    assert_eq!(code, cont_code.committed_bytes().unwrap());
 
     // Deploy contract in latest fork
     evm.begin_l2_block_hook(&l2_block_info, &mut working_set);

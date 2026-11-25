@@ -6,6 +6,8 @@ use reth_ethereum_primitives::TransactionSigned;
 use reth_primitives_traits::Recovered;
 use revm::context::result::{ExecutionResult, Output};
 use revm::context::{BlockEnv, CfgEnv};
+use revm::precompile::secp256r1::P256VERIFY;
+use revm::precompile::{PrecompileHalt, PrecompileStatus};
 use revm::primitives::hardfork::SpecId;
 use revm::primitives::AddressMap;
 use revm::state::{Account, EvmStorageSlot};
@@ -17,7 +19,7 @@ use self::executor::CitreaEvm;
 use super::db::EvmDb;
 use super::db_init::InitEvmDb;
 use super::executor;
-use crate::evm::handler::CitreaChain;
+use crate::evm::handler::{cancun, prague, CitreaChain};
 use crate::evm::AccountInfo;
 use crate::smart_contracts::SimpleStorageContract;
 use crate::tests::test_signer::TestSigner;
@@ -26,6 +28,221 @@ use crate::Evm;
 type C = sov_modules_api::default_context::DefaultContext;
 
 use crate::tests::DEFAULT_CHAIN_ID;
+
+#[test]
+fn prague_p256verify_uses_rip7212_gas() {
+    let address = *P256VERIFY.address();
+    assert!(!cancun().contains(&address));
+    let precompile = prague().get(&address).unwrap();
+
+    let output = precompile.execute(&[], 3_450, 0).unwrap();
+    assert_eq!(output.status, PrecompileStatus::Success);
+    assert_eq!(output.gas_used, 3_450);
+    assert!(output.bytes.is_empty());
+
+    let output = precompile.execute(&[], 3_449, 0).unwrap();
+    assert_eq!(
+        output.status,
+        PrecompileStatus::Halt(PrecompileHalt::OutOfGas)
+    );
+}
+
+mod prague_regressions {
+    use revm::bytecode::opcode::{BALANCE, MSTORE, POP, PUSH0, PUSH1, PUSH20, SSTORE, STOP};
+    use revm::context::result::{HaltReason, OutOfGasError};
+    use revm::context::JournalTr;
+    use revm::handler::precompile_output_to_interpreter_result;
+    use revm::interpreter::InstructionResult;
+    use revm::precompile::PrecompileOutput;
+    use revm::state::Bytecode;
+    use revm::Journal;
+
+    use super::*;
+    use crate::call::get_cfg_env;
+    use crate::evm::EvmChainConfig;
+
+    fn with_db(test: impl FnOnce(EvmDb<'_, C>, TestSigner)) {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let mut working_set = WorkingSet::new(new_orphan_storage(tmpdir.path()).unwrap());
+        let evm = Evm::<C>::default();
+        let mut db = evm.get_db(&mut working_set, CitreaSpecId::Pomelo);
+        let signer = TestSigner::new_default();
+        db.insert_account_info(
+            signer.address(),
+            AccountInfo {
+                balance: U256::from(10u128.pow(20)),
+                ..Default::default()
+            },
+        );
+        test(db, signer);
+    }
+
+    fn insert_contract(db: &mut EvmDb<'_, C>, address: Address, code: Bytecode) {
+        let code_hash = code.hash_slow();
+        db.insert_code(code_hash, code);
+        db.insert_account_info(
+            address,
+            AccountInfo {
+                code_hash: Some(code_hash),
+                nonce: 1,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn executor<'a, 'db>(
+        db: EvmDb<'db, C>,
+        chain: &'a mut CitreaChain,
+    ) -> CitreaEvm<'a, EvmDb<'db, C>> {
+        let spec = crate::citrea_spec_id_to_evm_spec_id(CitreaSpecId::Pomelo);
+        assert_eq!(spec, SpecId::PRAGUE);
+        CitreaEvm::new(
+            db,
+            BlockEnv::default(),
+            get_cfg_env(EvmChainConfig::default(), spec),
+            chain,
+        )
+    }
+
+    #[test]
+    fn prague_transfer_calldata_and_storage_gas() {
+        with_db(|mut db, signer| {
+            let recipient = Address::repeat_byte(0xaa);
+            let contract = Address::repeat_byte(0xbb);
+            insert_contract(
+                &mut db,
+                contract,
+                Bytecode::new_raw(vec![PUSH1, 1, PUSH0, SSTORE, STOP].into()),
+            );
+            let mut chain = CitreaChain::new(0);
+            let mut evm = executor(db, &mut chain);
+            for (nonce, address, data, value, gas_used) in [
+                (0, recipient, vec![], 1, 21_000),
+                (1, recipient, vec![1; 32], 0, 22_280),
+                (2, contract, vec![], 0, 43_105),
+            ] {
+                let tx = signer
+                    .sign_default_transaction(TxKind::Call(address), data, nonce, value)
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let result = evm.transact(&tx).unwrap();
+                assert!(result.result.is_success());
+                assert_eq!(result.result.tx_gas_used(), gas_used);
+                assert_eq!(result.result.gas().block_state_gas_used(), 0);
+                evm.commit(result.state);
+            }
+        });
+    }
+
+    #[test]
+    fn prague_account_warmth_resets_between_transactions() {
+        with_db(|mut db, signer| {
+            let contract = Address::repeat_byte(0xbb);
+            let observed = Address::repeat_byte(0xcc);
+            let mut code = Vec::new();
+            for _ in 0..2 {
+                code.push(PUSH20);
+                code.extend_from_slice(observed.as_slice());
+                code.extend([BALANCE, POP]);
+            }
+            code.push(STOP);
+            insert_contract(&mut db, contract, Bytecode::new_raw(code.into()));
+            let mut chain = CitreaChain::new(0);
+            let mut evm = executor(db, &mut chain);
+            for nonce in 0..2 {
+                let tx = signer
+                    .sign_default_transaction(TxKind::Call(contract), vec![], nonce, 0)
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let result = evm.transact(&tx).unwrap();
+                assert!(result.result.is_success());
+                assert_eq!(result.result.tx_gas_used(), 23_710);
+                evm.commit(result.state);
+            }
+        });
+    }
+
+    #[test]
+    fn prague_discard_clears_access_list_warmth() {
+        with_db(|db, _| {
+            let mut journal = Journal::<_>::new(db);
+            journal.set_spec_id(SpecId::PRAGUE);
+            let address = Address::repeat_byte(0xaa);
+            journal.warm_access_list(AddressMap::from_iter([(address, Default::default())]));
+            assert!(!journal.load_account(address).unwrap().is_cold);
+            journal.discard_tx();
+            assert!(journal.load_account(address).unwrap().is_cold);
+        });
+    }
+
+    #[test]
+    fn prague_delegation_preserves_the_authority_account_nonemptiness() {
+        with_db(|mut db, _| {
+            let authority = Address::repeat_byte(0xaa);
+            let target = Address::repeat_byte(0xbb);
+            insert_contract(&mut db, authority, Bytecode::new_eip7702(target));
+            let mut journal = Journal::<_>::new(db);
+            journal.set_spec_id(SpecId::PRAGUE);
+            let account = journal.load_account_delegated(authority).unwrap();
+            assert!(!account.data.is_empty);
+            assert_eq!(account.data.is_delegate_account_cold, Some(true));
+        });
+    }
+
+    #[test]
+    fn prague_reports_memory_and_precompile_out_of_gas() {
+        with_db(|mut db, signer| {
+            let contract = Address::repeat_byte(0xaa);
+            insert_contract(
+                &mut db,
+                contract,
+                Bytecode::new_raw(vec![PUSH0, PUSH1, 32, MSTORE, STOP].into()),
+            );
+            let mut chain = CitreaChain::new(0);
+            let mut evm = executor(db, &mut chain);
+            for (nonce, address, gas_limit, reason) in [
+                (0, contract, 21_008, OutOfGasError::Memory),
+                (1, *P256VERIFY.address(), 24_449, OutOfGasError::Precompile),
+            ] {
+                let tx = signer
+                    .sign_default_transaction_with_fee_and_gas_limit(
+                        TxKind::Call(address),
+                        vec![],
+                        nonce,
+                        0,
+                        10_000_000_000,
+                        gas_limit,
+                    )
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let result = evm.transact(&tx).unwrap();
+                assert!(
+                    matches!(
+                        result.result,
+                        ExecutionResult::Halt { reason: HaltReason::OutOfGas(actual), .. }
+                            if actual == reason
+                    ),
+                    "{:?}",
+                    result.result
+                );
+                assert_eq!(result.result.tx_gas_used(), gas_limit);
+                evm.commit(result.state);
+            }
+        });
+    }
+
+    #[test]
+    fn precompile_gas_accounting_rejects_an_over_budget_report() {
+        let report = PrecompileOutput::new(101, Default::default(), 0);
+        let result = precompile_output_to_interpreter_result(report, 100);
+        assert_eq!(result.result, InstructionResult::PrecompileOOG);
+        assert_eq!(result.gas.remaining(), 0);
+        assert_eq!(result.gas.total_gas_spent(), 100);
+    }
+}
 
 #[test]
 fn simple_contract_execution_sov_state() {
