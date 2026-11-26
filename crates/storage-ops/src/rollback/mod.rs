@@ -118,9 +118,14 @@ impl Rollback {
                         .next_version()
                         .saturating_sub(1);
 
-                    if last_scanned_l1_height <= state_db_last_version {
-                        unreachable!("Last scanned L1 height should not be less than or equal to the last state DB version");
-                    }
+                    // Each scanned L1 block adds one state version on top of the empty tree at
+                    // version 0, so the last state version cannot exceed the number of L1 heights
+                    // up to the last scanned one. It equals the last scanned height when the
+                    // initial DA height is 1.
+                    anyhow::ensure!(
+                        state_db_last_version <= last_scanned_l1_height + 1,
+                        "State DB version {state_db_last_version} is ahead of the last scanned L1 height {last_scanned_l1_height}"
+                    );
 
                     // This is done because the state DB version will start from 0 but the L1 height starts from a random value
                     // We take the difference with the last scanned l1 height and the target l1 height we want to rollback to
