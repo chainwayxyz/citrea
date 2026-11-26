@@ -19,7 +19,10 @@ use crate::common::helpers::{
 fn assert_rpc_error(result: Result<Value, Error>, message: &str) {
     match result {
         Err(Error::Call(error)) => assert!(
-            error.message().contains(message),
+            error.message().contains(message)
+                || error
+                    .data()
+                    .is_some_and(|data| data.get().contains(message)),
             "expected {message:?}, got {error}"
         ),
         other => panic!("expected a JSON-RPC error containing {message:?}, got {other:?}"),

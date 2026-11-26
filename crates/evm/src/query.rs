@@ -769,6 +769,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
             }
         };
 
+        self.check_if_l2_block_pruned(block_num, working_set)
+            .map_err(EthApiError::from)?;
         Ok(ensure_success::<_, EthApiError>(result)?)
     }
 
@@ -900,6 +902,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
         )
         .map_err(EthApiError::from)?;
 
+        self.check_if_l2_block_pruned(block_num, working_set)
+            .map_err(EthApiError::from)?;
         match result.result {
             ExecutionResult::Halt { reason, .. } => Err(match reason {
                 HaltReason::NonceOverflow => RpcInvalidTransactionError::NonceMaxValue,
@@ -981,7 +985,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let cfg_env = get_cfg_env(cfg, evm_spec_id);
 
-        self.estimate_gas_with_env(
+        let result = self.estimate_gas_with_env(
             request,
             l1_fee_rate,
             block_env,
@@ -989,7 +993,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
             citrea_spec_id,
             state_overrides,
             working_set,
-        )
+        );
+        self.check_if_l2_block_pruned(block_num, working_set)
+            .map_err(EthApiError::from)?;
+        result
     }
 
     /// Handler for: `eth_estimateGas`
@@ -1757,6 +1764,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
             l1_fee_rate,
             &TraceMemoryUsage::new(memory_limit_mb),
         )?;
+        self.check_if_l2_block_pruned(block_num, working_set)
+            .map_err(EthApiError::from)?;
         Ok(trace)
     }
 
