@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -17,17 +16,17 @@ pub(crate) fn prune_native_db(
     info!("Pruning native DB, up to L2 block {}", up_to_block);
     let start = Instant::now();
 
-    // We iterate backwards (newest to oldest) so that when we see a key for the first time,
-    // it's the newest version. This allows us to keep the newest version and delete older ones.
-    // For versioned state (accounts, etc.): seen_keys tracks which keys we want to preserve.
+    // Entries are ordered by key, then by version, and iterated backwards. So the entries of a
+    // key are adjacent and come newest first.
     let mut iter = native_db
         .iter_with_direction::<ModuleAccessoryState>(Default::default(), ScanDirection::Backward)
         .map_err(|e| anyhow::anyhow!("Failed to create iterator for native DB pruning: {e:?}"))?;
 
     iter.seek_to_last();
 
-    let mut seen_keys = HashSet::new();
     let mut keys_to_delete = vec![];
+    let mut current_key = None;
+    let mut kept_entry_at_cutoff = false;
 
     let cutoff_version = up_to_block + 1;
     for entry in iter {
@@ -60,17 +59,18 @@ pub(crate) fn prune_native_db(
             continue;
         }
 
-        // Handle other versioned entries.
+        // Reads at the cutoff version and later use the newest entry at or before it.
+        // Keep that entry and delete the older ones.
+        if current_key.as_ref() != Some(key) {
+            current_key = Some(key.clone());
+            kept_entry_at_cutoff = false;
+        }
         if version <= cutoff_version {
-            // Delete only after preserving a newer (or first-seen) version for this key.
-            if seen_keys.contains(key) {
-                keys_to_delete.push(entry.key.clone());
+            if kept_entry_at_cutoff {
+                keys_to_delete.push(entry.key);
             } else {
-                seen_keys.insert(key.clone());
+                kept_entry_at_cutoff = true;
             }
-        } else {
-            // Track that we've seen a recent version of this key
-            seen_keys.insert(key.clone());
         }
     }
 

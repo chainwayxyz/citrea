@@ -1229,6 +1229,56 @@ fn prepare_native_data(native_db: &NativeDB) {
 }
 
 #[test]
+fn test_pruning_native_db_keeps_entries_read_at_the_cutoff() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let rocksdb_config = RocksdbConfig::new(tmpdir.path(), None, None);
+    let native_db = Arc::new(NativeDB::setup_schema_db(&rocksdb_config).unwrap());
+    let native_writer = NativeDB::new(native_db.clone());
+    let blocks_len = b"E/blocks/l".to_vec();
+    let transactions_len = b"E/transactions/l".to_vec();
+    for (key, version) in [
+        (&blocks_len, 1),
+        (&transactions_len, 3),
+        (&blocks_len, 5),
+        (&transactions_len, 8),
+        (&blocks_len, 15),
+    ] {
+        native_writer
+            .set_values([(key.clone(), Some(vec![version as u8]))], version)
+            .unwrap();
+    }
+    native_db
+        .write_schemas(native_writer.freeze().unwrap())
+        .unwrap();
+
+    // Pruning up to block 10 keeps version 11 readable.
+    prune_native_db(native_db.clone(), 10, None).unwrap();
+
+    let remaining = |key: &Vec<u8>| {
+        [1, 3, 5, 8, 15]
+            .into_iter()
+            .filter(|&version| {
+                native_db
+                    .get::<ModuleAccessoryState>(&(key.clone(), version))
+                    .unwrap()
+                    .is_some()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(remaining(&blocks_len), [5, 15]);
+    assert_eq!(remaining(&transactions_len), [8]);
+    let reader = NativeDB::new(native_db.clone());
+    assert_eq!(
+        reader.get_value_option(&blocks_len, 11).unwrap(),
+        Some(vec![5])
+    );
+    assert_eq!(
+        reader.get_value_option(&transactions_len, 11).unwrap(),
+        Some(vec![8])
+    );
+}
+
+#[test]
 pub fn test_pruning_native_db() {
     let tmpdir = tempfile::tempdir().unwrap();
     let rocksdb_config = RocksdbConfig::new(tmpdir.path(), None, None);
