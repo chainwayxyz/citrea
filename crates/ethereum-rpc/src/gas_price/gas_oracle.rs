@@ -268,6 +268,14 @@ impl<C: sov_modules_api::Context> GasPriceOracle<C> {
         })
     }
 
+    /// Returns the last pruned L2 height, or zero if nothing was pruned.
+    fn last_pruned_l2_height(working_set: &mut WorkingSet<C::Storage>) -> EthResult<u64> {
+        Ok(working_set
+            .get_last_pruned_l2_height()
+            .map_err(|error| EthApiError::EvmCustom(error.to_string()))?
+            .unwrap_or_default())
+    }
+
     /// Suggests a gas price estimate based on recent blocks, using the configured percentile.
     pub fn suggest_tip_cap(&self, working_set: &mut WorkingSet<C::Storage>) -> EthResult<u128> {
         let header = &self
@@ -293,20 +301,23 @@ impl<C: sov_modules_api::Context> GasPriceOracle<C> {
         let mut results = Vec::new();
         let mut populated_blocks = 0;
 
-        let last_pruned = working_set
-            .get_last_pruned_l2_height()
-            .map_err(|error| EthApiError::EvmCustom(error.to_string()))?
-            .unwrap_or_default();
+        let last_pruned = Self::last_pruned_l2_height(working_set)?;
         let max_blocks = self
             .oracle_config
             .max_block_history
             .saturating_mul(2)
             .min(header.number.saturating_sub(last_pruned));
 
-        for _ in 0..max_blocks {
-            let (parent_hash, block_values) = self
-                .get_block_values(current_hash, SAMPLE_NUMBER as usize, working_set)?
-                .ok_or(EthApiError::HeaderNotFound(current_hash.into()))?;
+        for offset in 0..max_blocks {
+            let Some((parent_hash, block_values)) =
+                self.get_block_values(current_hash, SAMPLE_NUMBER as usize, working_set)?
+            else {
+                // Pruning can reach the walk after it started. Price from the blocks seen so far.
+                if header.number - offset <= Self::last_pruned_l2_height(working_set)? {
+                    break;
+                }
+                return Err(EthApiError::HeaderNotFound(current_hash.into()));
+            };
 
             if block_values.is_empty() {
                 results.push(last_price.price);
