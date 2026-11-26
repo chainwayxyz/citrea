@@ -27,6 +27,7 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use super::Rollback;
+use crate::pruning::state::prune_state_db;
 
 /// A JMT write: the key hash, its preimage, and the new value (`None` deletes the key).
 type StateWrite<'a> = (KeyHash, &'a [u8], Option<&'a [u8]>);
@@ -557,4 +558,45 @@ async fn test_batch_prover_rollback_drops_jobs_with_rolled_back_commitments() {
         );
         assert_eq!(ledger_db.get_job_id_by_commitment_index(3).unwrap(), None);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pruning_after_state_rollback_keeps_canonical_nodes() {
+    // B1 and B2 share their first nibble, so they hang off one internal node, which A does not.
+    let a = KeyHash([0x10; 32]);
+    let b1 = KeyHash([0x21; 32]);
+    let b2 = KeyHash([0x22; 32]);
+
+    let dbs = TestDbs::open();
+    dbs.commit_state_version(0, &[]);
+    dbs.commit_state_version(1, &[(a, b"a", Some(b"1"))]);
+    dbs.commit_state_version(2, &[(b1, b"b1", Some(b"2")), (b2, b"b2", Some(b"2"))]);
+    for version in 3..=10u64 {
+        let value = version.to_be_bytes();
+        dbs.commit_state_version(version, &[(a, b"a", Some(&value))]);
+    }
+
+    // The abandoned branch updates B1, which marks the shared internal node stale.
+    dbs.commit_state_version(11, &[(b1, b"b1", Some(b"11"))]);
+    dbs.commit_state_version(12, &[(a, b"a", Some(b"12"))]);
+
+    // Roll back to L2 block 9, i.e. state version 10.
+    dbs.rollback()
+        .execute(NodeType::FullNode, Some(9), None, None)
+        .await
+        .unwrap();
+    assert_eq!(dbs.last_state_version(), 10);
+
+    // The canonical branch only touches A, so the shared internal node stays live.
+    for version in 11..=13u64 {
+        let value = version.to_be_bytes();
+        dbs.commit_state_version(version, &[(a, b"a", Some(&value))]);
+    }
+    prune_state_db(dbs.state.clone(), 12, None).unwrap();
+
+    let state = StateDB::new(dbs.state.clone());
+    let (value, _proof) = jmt::Sha256Jmt::new(&state)
+        .get_with_proof(b2, 13)
+        .expect("B2 must still be reachable after pruning");
+    assert_eq!(value, Some(b"2".to_vec()));
 }

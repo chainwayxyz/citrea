@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use jmt::storage::Node;
-use sov_db::schema::tables::{JmtNodes, JmtValues, KeyHashToKey};
+use sov_db::schema::tables::{JmtNodes, JmtValues, KeyHashToKey, StaleNodes};
 use sov_schema_db::{ScanDirection, SchemaBatch};
 use tracing::info;
 
@@ -77,6 +77,14 @@ pub(crate) fn rollback_state_db(
             last_version_bytes.to_vec(),
         )?;
     }
+
+    // Stale node indices recorded after the target describe the rolled back branch. Pruning would
+    // otherwise delete nodes they list that the replayed branch still uses. The index keys start
+    // with the big-endian stale-since version.
+    state_db.delete_range_raw::<StaleNodes>(
+        (target_version + 1).to_be_bytes().to_vec(),
+        u64::MAX.to_be_bytes().to_vec(),
+    )?;
 
     state_db.flush()?;
 
