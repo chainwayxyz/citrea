@@ -54,6 +54,38 @@ pub struct BackupManager {
     pub config: BackupConfig,
 }
 
+/// A db checkpoint taken for a backup. It is deleted when dropped.
+struct BackupCheckpoint(PathBuf);
+
+impl BackupCheckpoint {
+    fn create(db: &sov_schema_db::DB) -> anyhow::Result<Self> {
+        let mut name = db
+            .path()
+            .file_name()
+            .context("Database path has no file name")?
+            .to_os_string();
+        name.push(".backup-checkpoint");
+        let path = db.path().with_file_name(name);
+        // An interrupted backup can leave its checkpoint behind.
+        if path.exists() {
+            std::fs::remove_dir_all(&path)?;
+        }
+        db.create_checkpoint(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for BackupCheckpoint {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            warn!(
+                "Failed to remove backup checkpoint {}: {e}",
+                self.0.display()
+            );
+        }
+    }
+}
+
 /// Information about a created backup
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateBackupInfo {
@@ -144,7 +176,8 @@ impl BackupManager {
 
     /// Creates a backup of all the databases held in config at the specified path.
     ///
-    /// Acquires both L1 and L2 processing locks to ensure consistency between dbs
+    /// Holds both L1 and L2 processing locks while it checkpoints the dbs, so that they are
+    /// backed up at the same height.
     ///
     /// # Arguments
     /// * `path`      - Base directory where the backup will be created
@@ -188,25 +221,29 @@ impl BackupManager {
             backup_path.display()
         );
 
-        let mut handles = Vec::new();
+        // Checkpoint every db while no blocks are processed, then back up the checkpoints.
+        // Checkpoints hard-link the db files, so this is quick, and blocks processed after
+        // the locks are released cannot reach the backup.
+        let mut checkpoints = Vec::new();
         {
             let dbs = self.databases.read().unwrap();
             for dir in &self.config.backup_dirs {
-                let path = backup_path.join(dir);
-                let db = dbs.get(dir).context("Missing required db")?.clone();
-                db.flush()?;
-                let permit = permit.clone();
-                handles.push(tokio::task::spawn_blocking(move || {
-                    // The backup can continue even if its RPC request is cancelled.
-                    let _permit = permit;
-                    db.create_backup(&path)
-                }));
+                let db = dbs.get(dir).context("Missing required db")?;
+                checkpoints.push((backup_path.join(dir), BackupCheckpoint::create(db)?));
             }
         }
-
-        // Wait for all dbs to start backing up under lock before releasing
         drop(l2_lock);
         drop(l1_lock);
+
+        let mut handles = Vec::new();
+        for (path, checkpoint) in checkpoints {
+            let permit = permit.clone();
+            handles.push(tokio::task::spawn_blocking(move || {
+                // The backup can continue even if its RPC request is cancelled.
+                let _permit = permit;
+                sov_schema_db::DB::backup_checkpoint(&checkpoint.0, &path)
+            }));
+        }
 
         let mut backup_id = None;
         for handle in handles {
@@ -492,5 +529,91 @@ impl BackupManager {
             info!("Successfully deleted backups in {dir}");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sov_db::rocks_db_config::RocksdbConfig;
+    use sov_db::schema::tables::ModuleAccessoryState;
+
+    use super::*;
+
+    #[test]
+    fn test_backup_excludes_blocks_processed_after_the_locks_are_released() {
+        // With one blocking thread, which the test keeps busy, the backup's blocking work
+        // cannot start until a block has been processed after the locks were released.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("db");
+            let config = RocksdbConfig::new(&db_path, None, None);
+            let ledger_db = LedgerDB::with_config(&config).unwrap();
+            let native_db = Arc::new(NativeDB::setup_schema_db(&config).unwrap());
+            let manager = Arc::new(BackupManager::new(NodeType::FullNode, None, None));
+            for (dir, db) in [
+                (LedgerDB::DB_PATH_SUFFIX, ledger_db.inner()),
+                (
+                    StateDB::DB_PATH_SUFFIX,
+                    Arc::new(StateDB::setup_schema_db(&config).unwrap()),
+                ),
+                (NativeDB::DB_PATH_SUFFIX, native_db.clone()),
+            ] {
+                manager.register_database(dir.to_string(), db).unwrap();
+            }
+            let key = |name: &[u8]| (name.to_vec(), 1);
+            native_db
+                .put::<ModuleAccessoryState>(&key(b"before"), &Some(vec![1]))
+                .unwrap();
+
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+            let backup_path = dir.path().join("backup");
+            let backup = tokio::spawn({
+                let manager = manager.clone();
+                let ledger_db = ledger_db.clone();
+                let backup_path = backup_path.clone();
+                async move { manager.create_backup(Some(backup_path), &ledger_db).await }
+            });
+
+            // Wait for the backup to take the L1 lock, then process a block after it is released.
+            while manager.l1_processing_lock.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+            {
+                let _lock = manager.start_l1_processing().await;
+                native_db
+                    .put::<ModuleAccessoryState>(&key(b"after"), &Some(vec![2]))
+                    .unwrap();
+            }
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let info = backup.await.unwrap().unwrap();
+
+            let restore_path = dir.path().join("restored");
+            manager
+                .restore_dbs_from_backup(&restore_path, &backup_path, info.backup_id)
+                .unwrap();
+            let restored =
+                NativeDB::setup_schema_db(&RocksdbConfig::new(&restore_path, None, None)).unwrap();
+            assert_eq!(
+                restored
+                    .get::<ModuleAccessoryState>(&key(b"before"))
+                    .unwrap(),
+                Some(Some(vec![1]))
+            );
+            assert_eq!(
+                restored
+                    .get::<ModuleAccessoryState>(&key(b"after"))
+                    .unwrap(),
+                None
+            );
+            assert!(!db_path.join("native-db.backup-checkpoint").exists());
+        });
     }
 }

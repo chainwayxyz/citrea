@@ -23,7 +23,7 @@
 //! # Safety
 //!
 //! The backup system ensures consistency by:
-//! - Acquiring L1/L2 processing locks during backup to prevent concurrent modifications
+//! - Checkpointing all databases while L1/L2 processing is paused, then backing up the checkpoints
 //! - Validating backup integrity before any restoration attempt
 //! - Using atomic filesystem operations for restoration
 //! - Automatically backing up existing databases with .bak extension during restore
