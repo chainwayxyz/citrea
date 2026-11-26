@@ -21,7 +21,7 @@ use sov_db::state_db::StateDB;
 use sov_rollup_interface::da::SequencerCommitment;
 use sov_rollup_interface::zk::batch_proof::output::v3::BatchProofCircuitOutputV3;
 use sov_rollup_interface::zk::{ProvingSessionInfo, Sp1ExecutionStats};
-use sov_schema_db::schema::KeyCodec;
+use sov_schema_db::schema::{KeyCodec, KeyDecoder, KeyEncoder};
 use sov_schema_db::{Schema, DB};
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -639,4 +639,61 @@ async fn test_state_rollback_removes_values_of_deleted_keys() {
             "version {version}"
         );
     }
+}
+
+/// Stores a row whose value the current release cannot decode, like a proving session a release
+/// before the SP1 migration stored.
+fn put_undecodable_row<T: Schema<Key = SlotNumber>>(ledger: &DB, slot: u64)
+where
+    SlotNumber: KeyCodec<T>,
+{
+    let key = <SlotNumber as KeyEncoder<T>>::encode_key(&SlotNumber(slot)).unwrap();
+    ledger
+        .put_cf(
+            ledger.get_cf_handle(T::COLUMN_FAMILY_NAME).unwrap(),
+            &key,
+            &[0xff; 3],
+        )
+        .unwrap();
+}
+
+/// Lists the slots `T` holds without decoding their values.
+fn stored_slots<T: Schema<Key = SlotNumber>>(ledger: &DB) -> Vec<u64>
+where
+    SlotNumber: KeyCodec<T>,
+{
+    let cf_handle = ledger.get_cf_handle(T::COLUMN_FAMILY_NAME).unwrap();
+    ledger
+        .iter_cf(cf_handle, None)
+        .map(|record| {
+            let (key, _) = record.unwrap();
+            <SlotNumber as KeyDecoder<T>>::decode_key(&key).unwrap().0
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_light_client_prover_rollback_deletes_undecodable_rows() {
+    let dbs = TestDbs::open();
+    for slot in [L1_TARGET, 200] {
+        put_undecodable_row::<ProvingSessionInfoBySlotNumber>(&dbs.ledger, slot);
+        put_undecodable_row::<LightClientProofBySlotNumber>(&dbs.ledger, slot);
+    }
+    dbs.ledger
+        .put::<ProverLastScannedSlot>(&(), &SlotNumber(200))
+        .unwrap();
+
+    dbs.rollback()
+        .execute(NodeType::LightClientProver, None, Some(L1_TARGET), None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        stored_slots::<ProvingSessionInfoBySlotNumber>(&dbs.ledger),
+        vec![L1_TARGET]
+    );
+    assert_eq!(
+        stored_slots::<LightClientProofBySlotNumber>(&dbs.ledger),
+        vec![L1_TARGET]
+    );
 }
