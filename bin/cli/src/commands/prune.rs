@@ -17,6 +17,8 @@ pub(crate) async fn prune(
     db_path: PathBuf,
     distance: u64,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(distance > 0, "Pruning distance must be greater than zero");
+
     info!(
         "Pruning DB at {} with pruning distance of {}",
         db_path.display(),
@@ -36,10 +38,7 @@ pub(crate) async fn prune(
     };
     let last_pruned_block_number = ledger_db.get_last_pruned_l2_height()?.unwrap_or(0);
 
-    debug!(
-        "Pruning up to latest l2 block number: {}, taking into consideration the configured distance of {}",
-        l2_block_number, distance
-    );
+    let up_to_block = l2_block_number.saturating_sub(distance);
 
     let pruner = Pruner::new(
         config,
@@ -47,7 +46,8 @@ pub(crate) async fn prune(
         Arc::new(state_db),
         Arc::new(native_db),
     );
-    if let Some(up_to_block) = pruner.should_prune(last_pruned_block_number, l2_block_number) {
+    if up_to_block > last_pruned_block_number {
+        debug!(up_to_block, "Pruning historical L2 blocks");
         pruner.prune(node_type.into(), up_to_block, None).await?;
     }
     Ok(())

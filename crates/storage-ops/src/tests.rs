@@ -99,6 +99,12 @@ pub fn test_pruning_should_prune() {
     assert_eq!(criteria.should_prune(1000, 2500), None);
     assert_eq!(criteria.should_prune(1000, 2999), None);
     assert_eq!(criteria.should_prune(1000, 3000), Some(2000));
+    assert_eq!(criteria.should_prune(u64::MAX - 1000, u64::MAX), None);
+
+    let criteria = DistanceCriteria { distance: 0 };
+    assert_eq!(criteria.should_prune(0, 0), None);
+    let criteria = DistanceCriteria { distance: u64::MAX };
+    assert_eq!(criteria.should_prune(0, u64::MAX), None);
 }
 
 #[test]

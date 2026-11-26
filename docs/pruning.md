@@ -32,6 +32,8 @@ The 2× multiplier prevents pruning too aggressively - it ensures you always hav
 
 ## Configuration
 
+Set the pruning distance to at least one block.
+
 ### In Config File
 
 Add this section to your `rollup_config.toml`:
@@ -94,6 +96,8 @@ You can manually prune an existing database using the CLI:
   --db-path resources/dbs \
   --distance 259200
 ```
+
+The CLI prunes up to the current L2 head minus the requested distance in one run.
 
 This is useful for:
 - One-time cleanup of old data
