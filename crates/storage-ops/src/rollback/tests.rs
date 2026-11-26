@@ -642,12 +642,15 @@ async fn test_pruning_after_state_rollback_keeps_canonical_nodes() {
     dbs.commit_state_version(11, &[(b1, b"b1", Some(b"11"))]);
     dbs.commit_state_version(12, &[(a, b"a", Some(b"12"))]);
 
-    // Roll back to L2 block 9, i.e. state version 10.
-    dbs.rollback()
-        .execute(NodeType::FullNode, Some(9), None, None)
-        .await
-        .unwrap();
-    assert_eq!(dbs.last_state_version(), 10);
+    // Roll back to L2 block 9, i.e. state version 10. Retrying must also succeed if the state
+    // batch made it to disk before the process stopped.
+    for _ in 0..2 {
+        dbs.rollback()
+            .execute(NodeType::FullNode, Some(9), None, None)
+            .await
+            .unwrap();
+        assert_eq!(dbs.last_state_version(), 10);
+    }
 
     // The canonical branch only touches A, so the shared internal node stays live.
     for version in 11..=13u64 {

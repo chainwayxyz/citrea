@@ -19,31 +19,22 @@ pub(crate) fn rollback_state_db(
         return Ok(());
     };
 
-    let mut nodes =
-        state_db.iter_with_direction::<JmtNodes>(Default::default(), ScanDirection::Backward)?;
-
-    nodes.seek_to_last();
-
-    let mut iter = nodes.peekable();
-
-    let last_version = match iter.peek() {
-        Some(Ok(node)) => node.key.version() + 1,
-        Some(Err(e)) => anyhow::bail!("Could not read the last JMT node: {e:?}"),
-        None => {
-            info!("State DB is empty, nothing to roll back");
-            return Ok(());
-        }
-    };
+    // Delete values, nodes, and stale indexes in one batch so an interrupted rollback cannot
+    // leave stale indexes pointing at discarded nodes.
+    let mut batch = SchemaBatch::new();
 
     // Collect every key written after the target version. Inserts and updates create a leaf at
     // the version they happen, and updates and deletions mark the key's previous leaf stale. A
     // deletion creates no leaf but still stores an empty value, which would shadow the key's value
     // once the replayed branch reaches that version.
+    let mut nodes =
+        state_db.iter_with_direction::<JmtNodes>(Default::default(), ScanDirection::Backward)?;
+    nodes.seek_to_last();
+
     let mut key_hashes = BTreeSet::new();
-    for node in iter {
+    for node in nodes {
         let node = node?;
 
-        // Exit loop if we go down below the target block
         if node.key.version() <= target_version {
             break;
         }
@@ -51,8 +42,11 @@ pub(crate) fn rollback_state_db(
         if let Node::Leaf(leaf) = node.value {
             key_hashes.insert(leaf.key_hash().0);
         }
+        batch.delete::<JmtNodes>(&node.key)?;
     }
 
+    // Later stale indexes describe the discarded branch. Keeping them would let pruning delete
+    // nodes that the replayed branch still uses.
     let mut stale_indices =
         state_db.iter_with_direction::<StaleNodes>(Default::default(), ScanDirection::Backward)?;
     stale_indices.seek_to_last();
@@ -70,11 +64,10 @@ pub(crate) fn rollback_state_db(
         if let Node::Leaf(leaf) = node {
             key_hashes.insert(leaf.key_hash().0);
         }
+        batch.delete::<StaleNodes>(&index)?;
     }
 
     let mut deletions = 0;
-
-    let mut batch = SchemaBatch::new();
     for key_hash in key_hashes {
         let key_preimage = state_db
             .get::<KeyHashToKey>(&key_hash)?
@@ -95,31 +88,6 @@ pub(crate) fn rollback_state_db(
     }
 
     state_db.write_schemas(batch)?;
-
-    if last_version > target_version {
-        let mut last_version_output = Vec::with_capacity(8);
-        let last_version_bytes = last_version.to_be_bytes();
-        last_version_output.extend_from_slice(&last_version_bytes);
-
-        let mut target_version_output = Vec::with_capacity(8);
-        // Delete starting from/including the block AFTER `down_to_block`.
-        let target_version_bytes = first_discarded_version.to_be_bytes();
-        target_version_output.extend_from_slice(&target_version_bytes);
-
-        state_db.delete_range_raw::<JmtNodes>(
-            target_version_bytes.to_vec(),
-            last_version_bytes.to_vec(),
-        )?;
-    }
-
-    // Stale node indices recorded after the target describe the rolled back branch. Pruning would
-    // otherwise delete nodes they list that the replayed branch still uses. The index keys start
-    // with the big-endian stale-since version.
-    state_db.delete_range_raw::<StaleNodes>(
-        first_discarded_version.to_be_bytes().to_vec(),
-        u64::MAX.to_be_bytes().to_vec(),
-    )?;
-
     state_db.flush()?;
 
     info!("Rolled back {} JMT values from state DB", deletions);
