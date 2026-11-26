@@ -11,8 +11,9 @@ use sov_db::native_db::NativeDB;
 use sov_db::rocks_db_config::RocksdbConfig;
 use sov_db::schema::tables::{
     CommitmentsByNumber, JmtValues, L2BlockByHash, L2BlockByNumber, L2RangeByL1Height, L2Witness,
-    LightClientProofBySlotNumber, ModuleAccessoryState, ProofsBySlotNumber, ProofsBySlotNumberV2,
-    ProverStateDiffs, ShortHeaderProofBySlotHash, SlotByHash, VerifiedBatchProofsBySlotNumber,
+    LastPrunedL2Height, LightClientProofBySlotNumber, ModuleAccessoryState, ProofsBySlotNumber,
+    ProofsBySlotNumberV2, ProverStateDiffs, PruningHeightKey, ShortHeaderProofBySlotHash,
+    SlotByHash, VerifiedBatchProofsBySlotNumber,
 };
 use sov_db::schema::types::l2_block::{StoredL2Block, StoredTransaction};
 use sov_db::schema::types::light_client_proof::{
@@ -50,7 +51,7 @@ async fn test_pruning_simple_run() {
             Arc::new(state_db),
             Arc::new(native_db),
         );
-        let pruner_service = PrunerService::new(pruner, 0, receiver);
+        let pruner_service = PrunerService::new(pruner, 0, receiver).unwrap();
 
         task_executor.spawn_with_graceful_shutdown_signal(|shutdown| {
             pruner_service.run(NodeType::Sequencer, shutdown)
@@ -87,6 +88,59 @@ async fn test_pruning_simple_run() {
 
     assert_eq!(native_height, 5);
     assert_eq!(ledger_height, 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pruning_resumes_after_a_database_fails() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let config = RocksdbConfig::new(tmpdir.path(), None, None);
+    let ledger_db = LedgerDB::with_config(&config).unwrap();
+    let native_db = Arc::new(NativeDB::setup_schema_db(&config).unwrap());
+    // A DB without the state column families makes the state pruner fail.
+    let pruner = Pruner::new(
+        PruningConfig { distance: 5 },
+        ledger_db.inner(),
+        native_db.clone(),
+        native_db.clone(),
+    );
+    let error = pruner.prune(NodeType::FullNode, 5, None).await.unwrap_err();
+    assert!(error.to_string().contains("Failed to prune state database"));
+
+    assert_eq!(ledger_db.get_last_pruned_l2_height().unwrap(), Some(5));
+    assert_eq!(
+        NativeDB::new(native_db.clone())
+            .get_last_pruned_l2_height()
+            .unwrap(),
+        Some(5)
+    );
+    assert_eq!(pruner.pending_target().unwrap(), Some(5));
+
+    // Resume the pending target on startup, even if no new block arrives.
+    let pruner = Pruner::new(
+        PruningConfig { distance: 5 },
+        ledger_db.inner(),
+        Arc::new(StateDB::setup_schema_db(&config).unwrap()),
+        native_db.clone(),
+    );
+    let (_sender, receiver) = broadcast::channel(1);
+    let service = PrunerService::new(pruner, 5, receiver).unwrap();
+    let task_manager = TaskManager::current();
+    task_manager
+        .executor()
+        .spawn_with_graceful_shutdown_signal(|shutdown| service.run(NodeType::FullNode, shutdown));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while native_db
+            .get::<LastPrunedL2Height>(&PruningHeightKey::PendingTarget)
+            .unwrap()
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ledger_db.get_last_pruned_l2_height().unwrap(), Some(5));
+    task_manager.graceful_shutdown();
 }
 
 #[test]

@@ -247,16 +247,20 @@ where
     }
 
     let last_pruned_block = ledger_db.get_last_pruned_l2_height()?.unwrap_or(0);
-    let pruner = runner_config.pruning_config.as_ref().map(|pruning_config| {
-        let pruner = Pruner::new(
-            pruning_config.clone(),
-            ledger_db.inner(),
-            storage_manager.get_state_db_handle(),
-            storage_manager.get_native_db_handle(),
-        );
+    let pruner = runner_config
+        .pruning_config
+        .as_ref()
+        .map(|pruning_config| {
+            let pruner = Pruner::new(
+                pruning_config.clone(),
+                ledger_db.inner(),
+                storage_manager.get_state_db_handle(),
+                storage_manager.get_native_db_handle(),
+            );
 
-        PrunerService::new(pruner, last_pruned_block, l2_block_tx.subscribe())
-    });
+            PrunerService::new(pruner, last_pruned_block, l2_block_tx.subscribe())
+        })
+        .transpose()?;
 
     // Initialize metrics once at component startup
     if let Err(e) = crate::metrics::initialize_metrics(&ledger_db) {

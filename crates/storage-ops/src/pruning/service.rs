@@ -1,15 +1,17 @@
 use citrea_common::NodeType;
 use reth_tasks::shutdown::GracefulShutdown;
 use tokio::select;
-use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::{self};
 use tracing::{debug, error, instrument};
 
 use super::Pruner;
 
 pub struct PrunerService {
     pruner: Pruner,
-    /// The last block number which was pruned.
+    /// The persisted pruning cutoff.
     last_pruned_block: u64,
+    pending_target: Option<u64>,
     /// A channel receiver which gets notified of new L2 blocks.
     l2_receiver: broadcast::Receiver<u64>,
 }
@@ -19,45 +21,54 @@ impl PrunerService {
         pruner: Pruner,
         last_pruned_block: u64,
         l2_receiver: broadcast::Receiver<u64>,
-    ) -> Self {
-        Self {
+    ) -> anyhow::Result<Self> {
+        let pending_target = pruner.pending_target()?;
+        Ok(Self {
             pruner,
             last_pruned_block,
+            pending_target,
             l2_receiver,
+        })
+    }
+
+    async fn prune_to(&mut self, node_type: NodeType, target: u64, shutdown: &GracefulShutdown) {
+        self.pending_target = Some(target);
+        match self
+            .pruner
+            .prune(node_type, target, Some(shutdown.clone()))
+            .await
+        {
+            Ok(cutoff) => {
+                self.last_pruned_block = cutoff;
+                self.pending_target = None;
+            }
+            Err(e) => error!("Failed to prune up to block {}: {:?}", target, e),
         }
     }
 
     #[instrument(name = "PrunerService", skip(self))]
     pub async fn run(mut self, node_type: NodeType, mut shutdown_signal: GracefulShutdown) {
+        if let Some(target) = self.pending_target {
+            self.prune_to(node_type, target, &shutdown_signal).await;
+        }
+
         loop {
-            select! {
+            let current_l2_block = select! {
                 biased;
-                _ = &mut shutdown_signal => {
-                    // Store the last pruned l2 height in ledger DB to be restored in the next initialization.
-                    if let Err(e) = self.pruner.store_last_pruned_l2_height(self.last_pruned_block) {
-                        error!("Failed to store last pruned L2 height {}: {:?}", self.last_pruned_block, e);
-                    }
-                    return;
+                _ = &mut shutdown_signal => return,
+                result = self.l2_receiver.recv() => match result {
+                    Ok(height) => height,
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return,
                 }
-                current_l2_block = self.l2_receiver.recv() => {
-                    if let Ok(current_l2_block) = current_l2_block {
-                        debug!("Pruner received L2 {}, checking criteria", current_l2_block);
-                        if let Some(up_to_block) = self.pruner.should_prune(self.last_pruned_block, current_l2_block) {
-                            match self
-                                .pruner
-                                .prune(node_type, up_to_block, Some(shutdown_signal.clone()))
-                                .await
-                            {
-                                Ok(()) => {
-                                    self.last_pruned_block = up_to_block;
-                                }
-                                Err(e) => {
-                                    error!("Failed to prune up to block {}: {:?}", up_to_block, e);
-                                }
-                            }
-                        }
-                    }
-                },
+            };
+
+            debug!("Pruner received L2 {}, checking criteria", current_l2_block);
+            if let Some(target) = self.pending_target.or_else(|| {
+                self.pruner
+                    .should_prune(self.last_pruned_block, current_l2_block)
+            }) {
+                self.prune_to(node_type, target, &shutdown_signal).await;
             }
         }
     }

@@ -5,7 +5,8 @@ use citrea_common::NodeType;
 use futures::future;
 use native::prune_native_db;
 use reth_tasks::shutdown::GracefulShutdown;
-use sov_db::schema::tables::{LastPrunedBlock, LastPrunedL2Height};
+use sov_db::schema::tables::{LastPrunedBlock, LastPrunedL2Height, PruningHeightKey};
+use sov_schema_db::SchemaBatch;
 use state::prune_state_db;
 
 use self::criteria::{Criteria, DistanceCriteria};
@@ -61,12 +62,9 @@ impl Pruner {
         }
     }
 
-    pub fn store_last_pruned_l2_height(&self, last_pruned_l2_height: u64) -> anyhow::Result<()> {
-        self.ledger_db
-            .put::<LastPrunedBlock>(&(), &last_pruned_l2_height)?;
-
+    pub fn pending_target(&self) -> anyhow::Result<Option<u64>> {
         self.native_db
-            .put::<LastPrunedL2Height>(&(), &last_pruned_l2_height)
+            .get::<LastPrunedL2Height>(&PruningHeightKey::PendingTarget)
     }
 
     pub fn should_prune(&self, last_pruned_l2_height: u64, current_l2_height: u64) -> Option<u64> {
@@ -80,7 +78,23 @@ impl Pruner {
         node_type: NodeType,
         up_to_block: u64,
         shutdown_signal: Option<GracefulShutdown>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<u64> {
+        let up_to_block = up_to_block
+            .max(self.ledger_db.get::<LastPrunedBlock>(&())?.unwrap_or(0))
+            .max(
+                self.native_db
+                    .get::<LastPrunedL2Height>(&PruningHeightKey::RpcCutoff)?
+                    .unwrap_or(0),
+            );
+
+        // Make the range unavailable to both RPC providers before deleting any data.
+        // Keep the target across restarts until every database has finished pruning.
+        let mut batch = SchemaBatch::new();
+        batch.put::<LastPrunedL2Height>(&PruningHeightKey::RpcCutoff, &up_to_block)?;
+        batch.put::<LastPrunedL2Height>(&PruningHeightKey::PendingTarget, &up_to_block)?;
+        self.native_db.write_schemas(batch)?;
+        self.ledger_db.put::<LastPrunedBlock>(&(), &up_to_block)?;
+
         let ledger_db = self.ledger_db.clone();
         let native_db = self.native_db.clone();
         let state_db = self.state_db.clone();
@@ -118,8 +132,8 @@ impl Pruner {
         check_pruning_result(state_result, "state")?;
         check_pruning_result(native_result, "native")?;
 
-        self.store_last_pruned_l2_height(up_to_block)?;
-
-        Ok(())
+        self.native_db
+            .delete::<LastPrunedL2Height>(&PruningHeightKey::PendingTarget)?;
+        Ok(up_to_block)
     }
 }

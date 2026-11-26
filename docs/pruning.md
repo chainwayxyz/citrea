@@ -92,7 +92,7 @@ You can manually prune an existing database using the CLI:
 # Stop your node first
 
 ./citrea-cli prune \
-  --node-type fullnode \
+  --node-type full-node \
   --db-path resources/dbs \
   --distance 259200
 ```

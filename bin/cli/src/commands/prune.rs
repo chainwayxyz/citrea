@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use citrea_common::PruningConfig;
+use citrea_common::{NodeType, PruningConfig};
 use citrea_storage_ops::pruning::Pruner;
 use sov_db::ledger_db::{LedgerDB, SharedLedgerOps};
 use sov_db::native_db::NativeDB;
@@ -23,6 +23,11 @@ pub(crate) async fn prune(
         "Pruning DB at {} with pruning distance of {}",
         db_path.display(),
         distance
+    );
+    let node: NodeType = node_type.into();
+    anyhow::ensure!(
+        matches!(node, NodeType::FullNode | NodeType::Sequencer),
+        "L2 pruning is supported for full nodes and sequencers"
     );
     let config = PruningConfig { distance };
 
@@ -46,9 +51,13 @@ pub(crate) async fn prune(
         Arc::new(state_db),
         Arc::new(native_db),
     );
-    if up_to_block > last_pruned_block_number {
+    if let Some(pending_target) = pruner.pending_target()? {
+        let up_to_block = up_to_block.max(pending_target);
+        debug!(up_to_block, "Resuming interrupted L2 pruning");
+        pruner.prune(node, up_to_block, None).await?;
+    } else if up_to_block > last_pruned_block_number {
         debug!(up_to_block, "Pruning historical L2 blocks");
-        pruner.prune(node_type.into(), up_to_block, None).await?;
+        pruner.prune(node, up_to_block, None).await?;
     }
     Ok(())
 }
