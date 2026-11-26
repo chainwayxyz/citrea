@@ -145,7 +145,7 @@ V3's guest after the cutoff. The light client likewise always uses V3's guest.
   L2 state and JMT. The JMT already holds the commitments, proofs, and L1 hashes seen
   up to `L0`. Start the prover on the RISC0 light client prover database: either stop
   the RISC0 prover right after it proves `L0`, or roll its database back to `L0` with
-  `citrea-cli rollback --node-type light-client-prover --l1-target <L0>`. Keep
+  `citrea-cli rollback --node-type light-client-prover --l1-target <L0> --initial-da-height <configured initial DA height>`. Keep
   `initial_da_height` (`INITIAL_DA_HEIGHT`) unchanged: at `L0 + 1` the prover finds the
   RISC0 proof of `L0` and starts the SP1 chain from P0 instead, and it refuses an L0
   without a stored proof.

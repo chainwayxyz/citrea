@@ -91,6 +91,14 @@ impl TestDbs {
     fn last_state_version(&self) -> u64 {
         StateDB::new(self.state.clone()).next_version() - 1
     }
+
+    fn commit_light_client_state_through(&self, last_version: u64) {
+        self.commit_state_version(0, &[]);
+        for version in 1..=last_version {
+            let value = version.to_be_bytes();
+            self.commit_state_version(version, &[(KeyHash([1; 32]), b"key", Some(&value))]);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -129,6 +137,7 @@ async fn test_rollback_rejects_l1_target_above_last_scanned_slot() {
             .unwrap();
 
         dbs.rollback()
+            .with_light_client_initial_da_height(1)
             .execute(node_type, None, Some(20), None)
             .await
             .expect_err("rolling back to an unscanned L1 height must fail");
@@ -170,34 +179,60 @@ async fn test_light_client_prover_rollback_maps_l1_target_to_state_version() {
     for initial_da_height in [1, 101] {
         let dbs = TestDbs::open();
 
-        // The light client prover commits the empty tree as version 0, then one version per
-        // L1 block starting at its initial DA height.
-        dbs.commit_state_version(0, &[]);
-        for version in 1..=10u64 {
-            let value = version.to_be_bytes();
-            dbs.commit_state_version(version, &[(KeyHash([1; 32]), b"key", Some(&value))]);
-        }
+        // The prover committed version 11 before it could advance the ledger cursor past
+        // the tenth block.
+        dbs.commit_light_client_state_through(11);
         let last_scanned_l1_height = initial_da_height + 9;
+        let l1_target = last_scanned_l1_height - 1;
+        for slot in l1_target..=last_scanned_l1_height {
+            dbs.ledger
+                .put::<LightClientProofBySlotNumber>(&SlotNumber(slot), &light_client_proof(slot))
+                .unwrap();
+        }
         dbs.ledger
             .put::<ProverLastScannedSlot>(&(), &SlotNumber(last_scanned_l1_height))
             .unwrap();
 
         dbs.rollback()
-            .execute(
-                NodeType::LightClientProver,
-                None,
-                Some(last_scanned_l1_height - 4),
-                None,
-            )
+            .with_light_client_initial_da_height(initial_da_height)
+            .execute(NodeType::LightClientProver, None, Some(l1_target), None)
             .await
             .unwrap();
 
         assert_eq!(
             dbs.last_state_version(),
-            6,
+            9,
             "initial DA height {initial_da_height}"
         );
+        assert!(dbs
+            .ledger
+            .get::<LightClientProofBySlotNumber>(&SlotNumber(l1_target))
+            .unwrap()
+            .is_some());
+        assert!(dbs
+            .ledger
+            .get::<LightClientProofBySlotNumber>(&SlotNumber(last_scanned_l1_height))
+            .unwrap()
+            .is_none());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_light_client_prover_rollback_before_saving_first_l1_cursor() {
+    let dbs = TestDbs::open();
+    dbs.commit_light_client_state_through(1);
+
+    dbs.rollback()
+        .with_light_client_initial_da_height(101)
+        .execute(NodeType::LightClientProver, None, Some(100), None)
+        .await
+        .unwrap();
+
+    assert_eq!(dbs.last_state_version(), 0);
+    assert_eq!(
+        dbs.ledger.get::<ProverLastScannedSlot>(&()).unwrap(),
+        Some(SlotNumber(100))
+    );
 }
 
 /// Slots on both sides of 256, where the little-endian key order of the slot-keyed ledger tables
@@ -337,6 +372,7 @@ async fn test_batch_prover_rollback_deletes_every_slot_above_target() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_light_client_prover_rollback_deletes_every_proof_above_target() {
     let dbs = TestDbs::open();
+    dbs.commit_light_client_state_through(L1_TARGET);
     for slot in SLOTS {
         dbs.ledger
             .put::<LightClientProofBySlotNumber>(&SlotNumber(slot), &light_client_proof(slot))
@@ -347,6 +383,7 @@ async fn test_light_client_prover_rollback_deletes_every_proof_above_target() {
         .unwrap();
 
     dbs.rollback()
+        .with_light_client_initial_da_height(1)
         .execute(NodeType::LightClientProver, None, Some(L1_TARGET), None)
         .await
         .unwrap();
@@ -412,6 +449,7 @@ async fn test_rollback_deletes_slot_hashes_of_reorged_blocks() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_light_client_prover_rollback_deletes_slot_hashes_and_sessions() {
     let dbs = TestDbs::open();
+    dbs.commit_light_client_state_through(L1_TARGET);
     for slot in SLOTS {
         dbs.ledger
             .put::<SlotByHash>(&slot_hash(slot), &SlotNumber(slot))
@@ -432,6 +470,7 @@ async fn test_light_client_prover_rollback_deletes_slot_hashes_and_sessions() {
         .unwrap();
 
     dbs.rollback()
+        .with_light_client_initial_da_height(1)
         .execute(NodeType::LightClientProver, None, Some(L1_TARGET), None)
         .await
         .unwrap();
@@ -675,6 +714,7 @@ where
 #[tokio::test(flavor = "multi_thread")]
 async fn test_light_client_prover_rollback_deletes_undecodable_rows() {
     let dbs = TestDbs::open();
+    dbs.commit_light_client_state_through(1);
     for slot in [L1_TARGET, 200] {
         put_undecodable_row::<ProvingSessionInfoBySlotNumber>(&dbs.ledger, slot);
         put_undecodable_row::<LightClientProofBySlotNumber>(&dbs.ledger, slot);
@@ -684,6 +724,7 @@ async fn test_light_client_prover_rollback_deletes_undecodable_rows() {
         .unwrap();
 
     dbs.rollback()
+        .with_light_client_initial_da_height(L1_TARGET)
         .execute(NodeType::LightClientProver, None, Some(L1_TARGET), None)
         .await
         .unwrap();

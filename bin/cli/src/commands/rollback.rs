@@ -16,6 +16,7 @@ pub(crate) async fn rollback(
     db_path: PathBuf,
     l2_target: Option<u64>,
     l1_target: Option<u64>,
+    initial_da_height: Option<u64>,
     last_sequencer_commitment_index: Option<u32>,
 ) -> anyhow::Result<()> {
     info!(
@@ -33,6 +34,10 @@ pub(crate) async fn rollback(
     let state_db = StateDB::setup_schema_db(&rocksdb_config)?;
 
     let rollback = Rollback::new(ledger_db.inner(), Arc::new(state_db), Arc::new(native_db));
+    let rollback = match initial_da_height {
+        Some(height) => rollback.with_light_client_initial_da_height(height),
+        None => rollback,
+    };
     rollback
         .execute(
             node_type.into(),

@@ -171,6 +171,8 @@ impl TestCase for TestRollBackLightClientProverToInitialDaHeight {
                         .unwrap(),
                     "--l1-target",
                     &(lcp_initial_da_height - 1).to_string(),
+                    "--initial-da-height",
+                    &lcp_initial_da_height.to_string(),
                 ],
             )
             .await?;

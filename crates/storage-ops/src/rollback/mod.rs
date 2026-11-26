@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use anyhow::Context;
 use citrea_common::NodeType;
 use futures::future;
 use ledger::rollback_ledger;
@@ -42,6 +43,8 @@ pub struct Rollback {
     native_db: Arc<sov_schema_db::DB>,
     /// Access to state DB.
     state_db: Arc<sov_schema_db::DB>,
+    /// The first L1 block the light-client prover processes.
+    light_client_initial_da_height: Option<u64>,
 }
 
 impl Rollback {
@@ -55,7 +58,51 @@ impl Rollback {
             ledger_db,
             state_db,
             native_db,
+            light_client_initial_da_height: None,
         }
+    }
+
+    /// Supplies the prover's configured starting height for light-client L1 rollback.
+    pub fn with_light_client_initial_da_height(mut self, initial_da_height: u64) -> Self {
+        self.light_client_initial_da_height = Some(initial_da_height);
+        self
+    }
+
+    fn light_client_target_version(&self, l1_target: u64) -> anyhow::Result<u64> {
+        let initial_da_height = self
+            .light_client_initial_da_height
+            .context("The initial DA height is required for light-client L1 rollback")?;
+        let last_scanned_l1_height = self
+            .ledger_db
+            .get::<ProverLastScannedSlot>(&())?
+            .map(|slot| slot.0)
+            .or_else(|| initial_da_height.checked_sub(1))
+            .context("Cannot roll back the light client before it has scanned L1 block 0")?;
+        anyhow::ensure!(
+            l1_target <= last_scanned_l1_height,
+            "Cannot roll back to L1 height {l1_target} as the last scanned L1 height is {last_scanned_l1_height}"
+        );
+        anyhow::ensure!(
+            l1_target >= initial_da_height.saturating_sub(1),
+            "Cannot roll back to L1 height {l1_target} as the initial DA height is {initial_da_height}"
+        );
+
+        // Version 0 is the empty tree. Each L1 block starting at the configured initial height
+        // commits one version, even if the ledger cursor still points to the previous block.
+        let Some(block_offset) = l1_target.checked_sub(initial_da_height) else {
+            return Ok(0);
+        };
+        let target_version = block_offset
+            .checked_add(1)
+            .context("Light-client rollback target exceeds the maximum state version")?;
+        let state = StateDB::new(self.state_db.clone());
+        anyhow::ensure!(
+            jmt::Sha256Jmt::new(&state)
+                .get_root_hash_option(target_version)?
+                .is_some(),
+            "State DB is missing version {target_version} for L1 height {l1_target}"
+        );
+        Ok(target_version)
     }
 
     /// Rollback the provided L2/L1 block combination.
@@ -73,13 +120,15 @@ impl Rollback {
 
         // Validate the targets before touching any database, so that an invalid target leaves
         // every database untouched.
-        let last_scanned_l1_height = self
-            .ledger_db
-            .get::<ProverLastScannedSlot>(&())?
-            .unwrap_or(SlotNumber(0))
-            .0;
+        if let (Some(l1_target), NodeType::FullNode | NodeType::BatchProver | NodeType::Sequencer) =
+            (l1_target, node_type)
+        {
+            let last_scanned_l1_height = self
+                .ledger_db
+                .get::<ProverLastScannedSlot>(&())?
+                .unwrap_or(SlotNumber(0))
+                .0;
 
-        if let Some(l1_target) = l1_target {
             // The ledger rollback sets the last scanned L1 height to the target. A target above it
             // would move the last scanned height forward and make the node skip L1 blocks.
             anyhow::ensure!(
@@ -101,40 +150,13 @@ impl Rollback {
             }
         }
 
-        // If node is light client, the target version is the L1 height
-        // as light client prover does not hold L2 state.
         let target_version = match node_type {
             NodeType::FullNode | NodeType::BatchProver | NodeType::Sequencer => {
                 l2_target.map(|l2| l2 + 1)
             } // +1 because version = height + 1
-            NodeType::LightClientProver => match l1_target {
-                Some(_) if last_scanned_l1_height == 0 => {
-                    info!("No state rollback needed: no L1 slots have been scanned.");
-                    None
-                }
-                Some(l1_target) => {
-                    // Get highest state version from the state DB
-                    let state_db_last_version = StateDB::new(self.state_db.clone())
-                        .next_version()
-                        .saturating_sub(1);
-
-                    // Each scanned L1 block adds one state version on top of the empty tree at
-                    // version 0, so the last state version cannot exceed the number of L1 heights
-                    // up to the last scanned one. It equals the last scanned height when the
-                    // initial DA height is 1.
-                    anyhow::ensure!(
-                        state_db_last_version <= last_scanned_l1_height + 1,
-                        "State DB version {state_db_last_version} is ahead of the last scanned L1 height {last_scanned_l1_height}"
-                    );
-
-                    // This is done because the state DB version will start from 0 but the L1 height starts from a random value
-                    // We take the difference with the last scanned l1 height and the target l1 height we want to rollback to
-                    // and subtract it from the latest state DB version to get the target state version.
-                    let difference = last_scanned_l1_height.saturating_sub(l1_target);
-                    Some(state_db_last_version.saturating_sub(difference))
-                }
-                None => None,
-            },
+            NodeType::LightClientProver => l1_target
+                .map(|l1_target| self.light_client_target_version(l1_target))
+                .transpose()?,
         };
 
         let mut db_names = Vec::with_capacity(3);

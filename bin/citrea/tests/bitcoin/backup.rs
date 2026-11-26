@@ -1163,7 +1163,7 @@ impl TestCase for BackupLightClientProverTest {
 
         light_client_prover.wait_until_stopped().await?;
 
-        let rollback_target_l1 = light_client_prover.config.node.initial_da_height;
+        let initial_da_height = light_client_prover.config.node.initial_da_height;
 
         // Doesn't matter for LCP
         let rollback_target_commitment_index = 0;
@@ -1186,7 +1186,9 @@ impl TestCase for BackupLightClientProverTest {
                     "--l2-target",
                     &rollback_target_l2.to_string(),
                     "--l1-target",
-                    &rollback_target_l1.to_string(),
+                    &initial_da_height.to_string(),
+                    "--initial-da-height",
+                    &initial_da_height.to_string(),
                     "--sequencer-commitment-index",
                     &rollback_target_commitment_index.to_string(),
                 ],
