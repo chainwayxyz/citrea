@@ -146,6 +146,60 @@ async fn test_pruning_resumes_after_a_database_fails() {
     task_manager.graceful_shutdown();
 }
 
+fn l2_block_with_tx_body(height: u64) -> StoredL2Block {
+    StoredL2Block {
+        height,
+        hash: [height as u8; 32],
+        prev_hash: [height as u8 - 1; 32],
+        txs: vec![StoredTransaction {
+            hash: [height as u8; 32],
+            body: Some(vec![height as u8; 100]),
+        }],
+        state_root: [height as u8; 32],
+        signature: vec![],
+        tx_merkle_root: [0; 32],
+        l1_fee_rate: 0,
+        timestamp: height,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pruning_below_head_in_steps() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let config = RocksdbConfig::new(tmpdir.path(), None, None);
+    let ledger_db = LedgerDB::with_config(&config).unwrap();
+    for height in 1..=20 {
+        ledger_db
+            .inner()
+            .put::<L2BlockByNumber>(&L2BlockNumber(height), &l2_block_with_tx_body(height))
+            .unwrap();
+    }
+    let pruner = Pruner::new(
+        PruningConfig { distance: 3 },
+        ledger_db.inner(),
+        Arc::new(StateDB::setup_schema_db(&config).unwrap()),
+        Arc::new(NativeDB::setup_schema_db(&config).unwrap()),
+    );
+
+    // Runs to 3, 6, ..., 15 and 17. Each run starts after the previous cutoff.
+    let cutoff = pruner
+        .prune_below_head(NodeType::FullNode, 20)
+        .await
+        .unwrap();
+
+    assert_eq!(cutoff, 17);
+    assert_eq!(ledger_db.get_last_pruned_l2_height().unwrap(), Some(17));
+    assert_eq!(pruner.pending_target().unwrap(), None);
+    for height in 1..=20 {
+        let block = ledger_db
+            .inner()
+            .get::<L2BlockByNumber>(&L2BlockNumber(height))
+            .unwrap()
+            .unwrap();
+        assert_eq!(block.txs[0].body.is_none(), height <= 17, "block {height}");
+    }
+}
+
 #[test]
 pub fn test_pruning_should_prune() {
     let criteria = DistanceCriteria { distance: 1000 };
@@ -219,7 +273,7 @@ pub fn test_pruning_ledger_db_l2_blocks() {
     assert!(ledger_db.get::<L2BlockByHash>(&[10; 32]).unwrap().is_some());
     assert!(ledger_db.get::<L2BlockByHash>(&[20; 32]).unwrap().is_some());
 
-    prune_ledger_db(NodeType::Sequencer, ledger_db.clone(), 10, None).unwrap();
+    prune_ledger_db(NodeType::Sequencer, ledger_db.clone(), 0, 10, None).unwrap();
 
     let block_1 = ledger_db
         .get::<L2BlockByNumber>(&L2BlockNumber(1))
@@ -376,7 +430,7 @@ pub fn test_pruning_ledger_db_batch_prover_l2_blocks() {
         .unwrap()
         .is_some());
 
-    prune_ledger_db(NodeType::BatchProver, ledger_db.clone(), 10, None).unwrap();
+    prune_ledger_db(NodeType::BatchProver, ledger_db.clone(), 0, 10, None).unwrap();
 
     let block_1 = ledger_db
         .get::<L2BlockByNumber>(&L2BlockNumber(1))
@@ -573,7 +627,7 @@ pub fn test_pruning_ledger_db_fullnode_slots() {
 
     prepare_slots_data(&ledger_db);
 
-    prune_ledger_db(NodeType::FullNode, ledger_db.clone(), 10, None).unwrap();
+    prune_ledger_db(NodeType::FullNode, ledger_db.clone(), 0, 10, None).unwrap();
 
     // SHOULD NOT CHANGE
     assert!(ledger_db
@@ -672,7 +726,7 @@ fn test_pruning_ledger_slots_with_unordered_hashes() {
             .unwrap();
     }
 
-    prune_ledger_db(NodeType::FullNode, ledger_db.clone(), 10, None).unwrap();
+    prune_ledger_db(NodeType::FullNode, ledger_db.clone(), 0, 10, None).unwrap();
 
     assert_eq!(ledger_db.get::<SlotByHash>(&old_hash).unwrap(), None);
     assert_eq!(
@@ -699,7 +753,7 @@ pub fn test_pruning_ledger_db_light_client_slots() {
 
     prepare_slots_data(&ledger_db);
 
-    prune_ledger_db(NodeType::LightClientProver, ledger_db.clone(), 10, None).unwrap();
+    prune_ledger_db(NodeType::LightClientProver, ledger_db.clone(), 0, 10, None).unwrap();
 
     // SHOULD NOT CHANGE
     assert!(ledger_db
@@ -790,7 +844,7 @@ pub fn test_pruning_ledger_db_batch_prover_slots() {
 
     prepare_slots_data(&ledger_db);
 
-    prune_ledger_db(NodeType::BatchProver, ledger_db.clone(), 10, None).unwrap();
+    prune_ledger_db(NodeType::BatchProver, ledger_db.clone(), 0, 10, None).unwrap();
 
     // SHOULD NOT CHANGE
     assert!(ledger_db

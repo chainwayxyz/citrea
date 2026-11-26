@@ -14,9 +14,12 @@ mod l2_blocks;
 mod slots;
 
 /// Prune ledger
+///
+/// L2 blocks before `first_l2_block` were pruned by an earlier run and are skipped.
 pub(crate) fn prune_ledger_db(
     node_type: NodeType,
     ledger_db: Arc<DB>,
+    first_l2_block: u64,
     up_to_block: u64,
     shutdown_signal: Option<&GracefulShutdown>,
 ) -> anyhow::Result<()> {
@@ -27,7 +30,13 @@ pub(crate) fn prune_ledger_db(
         NodeType::Sequencer | NodeType::FullNode | NodeType::BatchProver => {
             log_result_or_error!(
                 "l2_blocks",
-                prune_l2_blocks(node_type, &ledger_db, up_to_block, shutdown_signal)
+                prune_l2_blocks(
+                    node_type,
+                    &ledger_db,
+                    first_l2_block,
+                    up_to_block,
+                    shutdown_signal
+                )
             );
             log_result_or_error!(
                 "slots",

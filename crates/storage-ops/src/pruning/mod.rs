@@ -8,6 +8,7 @@ use reth_tasks::shutdown::GracefulShutdown;
 use sov_db::schema::tables::{LastPrunedBlock, LastPrunedL2Height, PruningHeightKey};
 use sov_schema_db::SchemaBatch;
 use state::prune_state_db;
+use tracing::{debug, info};
 
 use self::criteria::{Criteria, DistanceCriteria};
 pub use self::service::*;
@@ -39,6 +40,8 @@ pub struct Pruner {
     native_db: Arc<sov_schema_db::DB>,
     /// Access to state DB.
     state_db: Arc<sov_schema_db::DB>,
+    /// The number of L2 blocks to keep, and the most a single run prunes.
+    distance: u64,
     /// Criteria to decide pruning
     criteria: Box<dyn Criteria + Send + Sync>,
 }
@@ -58,6 +61,7 @@ impl Pruner {
             ledger_db,
             state_db,
             native_db,
+            distance: config.distance,
             criteria,
         }
     }
@@ -72,6 +76,31 @@ impl Pruner {
             .should_prune(last_pruned_l2_height, current_l2_height)
     }
 
+    /// Prunes everything except the last `distance` blocks up to `head`.
+    ///
+    /// An interrupted run is finished first. Then each run prunes at most `distance` blocks,
+    /// as the pruning service does, so that a run's write batches stay bounded.
+    pub async fn prune_below_head(&self, node_type: NodeType, head: u64) -> anyhow::Result<u64> {
+        anyhow::ensure!(
+            self.distance > 0,
+            "Pruning distance must be greater than zero"
+        );
+        let target = head.saturating_sub(self.distance);
+
+        let mut cutoff = self.ledger_db.get::<LastPrunedBlock>(&())?.unwrap_or(0);
+        if let Some(pending_target) = self.pending_target()? {
+            debug!(pending_target, "Resuming interrupted L2 pruning");
+            cutoff = self.prune(node_type, pending_target, None).await?;
+        }
+
+        while cutoff < target {
+            let up_to_block = cutoff.saturating_add(self.distance).min(target);
+            info!(up_to_block, target, "Pruning historical L2 blocks");
+            cutoff = self.prune(node_type, up_to_block, None).await?;
+        }
+        Ok(cutoff)
+    }
+
     /// Prune everything
     pub async fn prune(
         &self,
@@ -79,13 +108,19 @@ impl Pruner {
         up_to_block: u64,
         shutdown_signal: Option<GracefulShutdown>,
     ) -> anyhow::Result<u64> {
-        let up_to_block = up_to_block
-            .max(self.ledger_db.get::<LastPrunedBlock>(&())?.unwrap_or(0))
-            .max(
-                self.native_db
-                    .get::<LastPrunedL2Height>(&PruningHeightKey::RpcCutoff)?
-                    .unwrap_or(0),
-            );
+        let previous_cutoff = self.ledger_db.get::<LastPrunedBlock>(&())?;
+        // Blocks up to the cutoff of a finished run have nothing left to prune.
+        // An interrupted run may have stopped anywhere, so scan from the start after one.
+        let first_l2_block = match (self.pending_target()?, previous_cutoff) {
+            (None, Some(cutoff)) => cutoff.saturating_add(1),
+            _ => 0,
+        };
+
+        let up_to_block = up_to_block.max(previous_cutoff.unwrap_or(0)).max(
+            self.native_db
+                .get::<LastPrunedL2Height>(&PruningHeightKey::RpcCutoff)?
+                .unwrap_or(0),
+        );
 
         // Make the range unavailable to both RPC providers before deleting any data.
         // Keep the target across restarts until every database has finished pruning.
@@ -104,6 +139,7 @@ impl Pruner {
             prune_ledger_db(
                 node_type,
                 ledger_db,
+                first_l2_block,
                 up_to_block,
                 ledger_shutdown_signal.as_ref(),
             )
