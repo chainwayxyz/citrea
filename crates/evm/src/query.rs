@@ -245,18 +245,20 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 None => return Ok(None), // if block doesn't exist return null
             };
         // Collect transactions with ids from db
-        let transactions = sealed_block
+        let Some(transactions) = sealed_block
             .transactions
             .clone()
             .map(|id| {
                 self.transactions
                     .get(id as usize, &mut working_set.accessory_state())
-                    .ok_or(ProviderError::BlockBodyIndicesNotFound(
-                        sealed_block.header.number,
-                    ))
             })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(EthApiError::from)?;
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Err(EthApiError::from(
+                self.missing_block_body(sealed_block.header.number, working_set),
+            )
+            .into());
+        };
 
         let block_body: BlockBody<TransactionSignedAndRecovered, AlloyConsensusHeader> =
             BlockBody {
@@ -352,23 +354,19 @@ impl<C: sov_modules_api::Context> Evm<C> {
             .transactions
             .clone()
             .map(|id| {
-                let missing_body = || {
-                    EthApiError::from(ProviderError::BlockBodyIndicesNotFound(block.header.number))
-                };
-                let tx = self
-                    .transactions
-                    .get(id as usize, &mut accessory_state)
-                    .ok_or_else(missing_body)?;
-                let receipt = self
-                    .receipts
-                    .get(id as usize, &mut accessory_state)
-                    .ok_or_else(missing_body)?;
-
-                Ok(build_rpc_receipt(&block, tx, id, receipt))
+                let tx = self.transactions.get(id as usize, &mut accessory_state)?;
+                let receipt = self.receipts.get(id as usize, &mut accessory_state)?;
+                Some(build_rpc_receipt(&block, tx, id, receipt))
             })
-            .collect::<Result<Vec<_>, EthApiError>>()?;
+            .collect::<Option<Vec<_>>>();
 
-        Ok(Some(receipts))
+        match receipts {
+            Some(receipts) => Ok(Some(receipts)),
+            None => Err(EthApiError::from(
+                self.missing_block_body(block.header.number, working_set),
+            )
+            .into()),
+        }
     }
 
     /// Handler for: `eth_getBalance`
@@ -1535,16 +1533,19 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let parent_block_number = block_number - 1;
         self.check_if_l2_block_pruned(parent_block_number, working_set)
             .map_err(EthApiError::from)?;
-        let block_txs = tx_range
+        let Some(block_txs) = tx_range
             .clone()
             .map(|id| {
                 self.transactions
                     .get(id as usize, &mut working_set.accessory_state())
                     .map(Recovered::<TransactionSigned>::from)
-                    .ok_or(ProviderError::BlockBodyIndicesNotFound(block_number))
             })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(EthApiError::from)?;
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Err(
+                EthApiError::from(self.missing_block_body(block_number, working_set)).into(),
+            );
+        };
 
         self.recheck_pruning(parent_block_number, working_set, |working_set| {
             // set state to end of the previous block
@@ -1920,15 +1921,15 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let first_tx = tx_range.start;
         let filter = FilteredParams::new(Some(filter));
         for i in tx_range {
-            let missing_body = || ProviderError::BlockBodyIndicesNotFound(block.header.number);
             let receipt = self
                 .receipts
-                .get(i as usize, &mut working_set.accessory_state())
-                .ok_or_else(missing_body)?;
+                .get(i as usize, &mut working_set.accessory_state());
             let tx = self
                 .transactions
-                .get(i as usize, &mut working_set.accessory_state())
-                .ok_or_else(missing_body)?;
+                .get(i as usize, &mut working_set.accessory_state());
+            let (Some(receipt), Some(tx)) = (receipt, tx) else {
+                return Err(self.missing_block_body(block.header.number, working_set));
+            };
 
             for log in receipt.receipt.logs() {
                 let num_hash = BlockNumHash::new(block.header.number, block.header.hash());
@@ -2092,8 +2093,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let block = self
             .blocks
             .get(block_number as usize, &mut working_set.accessory_state());
+        if block.is_some() {
+            return Ok(block);
+        }
+        // The block may have been pruned since the check above.
+        self.check_if_l2_block_pruned(block_number, working_set)?;
         if block_number == 0
-            && block.is_none()
             && working_set
                 .get_last_pruned_l2_height()
                 .map_err(|error| ProviderError::other(std::io::Error::other(error)))?
@@ -2154,6 +2159,19 @@ impl<C: sov_modules_api::Context> Evm<C> {
         self.check_if_l2_block_pruned(block_num, working_set)?;
         set_state_to_end_of_evm_block::<C>(block_num, working_set);
         Ok(Some(block_num))
+    }
+
+    /// Returns the error for an existing block whose transactions or receipts are missing.
+    /// Pruning can remove them during a read, so report the block as pruned if it now is.
+    fn missing_block_body(
+        &self,
+        block_number: u64,
+        working_set: &mut WorkingSet<C::Storage>,
+    ) -> ProviderError {
+        match self.check_if_l2_block_pruned(block_number, working_set) {
+            Err(error) => error,
+            Ok(()) => ProviderError::BlockBodyIndicesNotFound(block_number),
+        }
     }
 
     /// Runs `read` on the state at `block_number`, then returns `StateAtBlockPruned` instead of
