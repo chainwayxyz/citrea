@@ -71,6 +71,54 @@ impl Rollback {
             node_type, l2_target, l1_target
         );
 
+        // Validate the targets before touching any database, so that an invalid target leaves
+        // every database untouched.
+        let last_scanned_l1_height = self
+            .ledger_db
+            .get::<ProverLastScannedSlot>(&())?
+            .unwrap_or(SlotNumber(0))
+            .0;
+
+        if let Some(l1_target) = l1_target {
+            // The ledger rollback sets the last scanned L1 height to the target. A target above it
+            // would move the last scanned height forward and make the node skip L1 blocks.
+            anyhow::ensure!(
+                l1_target <= last_scanned_l1_height,
+                "Cannot roll back to L1 height {l1_target} as the last scanned L1 height is {last_scanned_l1_height}"
+            );
+        }
+
+        // If node is light client, the target version is the L1 height
+        // as light client prover does not hold L2 state.
+        let target_version = match node_type {
+            NodeType::FullNode | NodeType::BatchProver | NodeType::Sequencer => {
+                l2_target.map(|l2| l2 + 1)
+            } // +1 because version = height + 1
+            NodeType::LightClientProver => match l1_target {
+                Some(_) if last_scanned_l1_height == 0 => {
+                    info!("No state rollback needed: no L1 slots have been scanned.");
+                    None
+                }
+                Some(l1_target) => {
+                    // Get highest state version from the state DB
+                    let state_db_last_version = StateDB::new(self.state_db.clone())
+                        .next_version()
+                        .saturating_sub(1);
+
+                    if last_scanned_l1_height <= state_db_last_version {
+                        unreachable!("Last scanned L1 height should not be less than or equal to the last state DB version");
+                    }
+
+                    // This is done because the state DB version will start from 0 but the L1 height starts from a random value
+                    // We take the difference with the last scanned l1 height and the target l1 height we want to rollback to
+                    // and subtract it from the latest state DB version to get the target state version.
+                    let difference = last_scanned_l1_height.saturating_sub(l1_target);
+                    Some(state_db_last_version.saturating_sub(difference))
+                }
+                None => None,
+            },
+        };
+
         let mut db_names = Vec::with_capacity(3);
         let mut futures = Vec::with_capacity(3);
 
@@ -88,56 +136,6 @@ impl Rollback {
         });
         db_names.push("ledger");
         futures.push(ledger_rollback_handle);
-
-        let ledger_db = self.ledger_db.clone();
-
-        // If node is light client, the target version is the L1 height
-        // as light client prover does not hold L2 state.
-        let target_version = match node_type {
-            NodeType::FullNode | NodeType::BatchProver | NodeType::Sequencer => {
-                l2_target.map(|l2| l2 + 1)
-            } // +1 because version = height + 1
-            NodeType::LightClientProver => {
-                if let Some(l1_target) = l1_target {
-                    // Get highest state version from the state DB
-                    let state_db_last_version = StateDB::new(state_db.clone())
-                        .next_version()
-                        .saturating_sub(1);
-
-                    let last_scanned_l1_height = ledger_db
-                        .get::<ProverLastScannedSlot>(&())?
-                        .unwrap_or(SlotNumber(0))
-                        .0;
-
-                    if last_scanned_l1_height < l1_target {
-                        // If the last scanned L1 height is less than the target, we cannot rollback
-                        return Err(anyhow::anyhow!(
-                            "Cannot rollback to L1 height {l1_target} as the last scanned height is {last_scanned_l1_height}"
-                        ));
-                    }
-
-                    if last_scanned_l1_height == 0 {
-                        // If no slots have been scanned, we can rollback to the target version
-                        info!("No rollback needed: no L1 slots have been scanned.");
-                        return Ok(());
-                    }
-
-                    if last_scanned_l1_height <= state_db_last_version {
-                        unreachable!("Last scanned L1 height should not be less than or equal to the last state DB version");
-                    }
-
-                    // This is done because the state DB version will start from 0 but the L1 height starts from a random value
-                    // We take the difference with the last scanned l1 height and the target l1 height we want to rollback to
-                    // and subtract it from the latest state DB version to get the target state version.
-                    let difference = last_scanned_l1_height.saturating_sub(l1_target);
-                    let target_version = state_db_last_version.saturating_sub(difference);
-
-                    Some(target_version)
-                } else {
-                    None
-                }
-            }
-        };
 
         if let Some(target_version) = target_version {
             let state_db_rollback_handle =

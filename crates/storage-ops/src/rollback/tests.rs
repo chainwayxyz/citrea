@@ -4,7 +4,8 @@ use citrea_common::NodeType;
 use sov_db::ledger_db::{LedgerDB, SharedLedgerOps};
 use sov_db::native_db::NativeDB;
 use sov_db::rocks_db_config::RocksdbConfig;
-use sov_db::schema::tables::LIGHT_CLIENT_PROVER_LEDGER_TABLES;
+use sov_db::schema::tables::{ProverLastScannedSlot, LIGHT_CLIENT_PROVER_LEDGER_TABLES};
+use sov_db::schema::types::SlotNumber;
 use sov_db::state_db::StateDB;
 use sov_schema_db::DB;
 use tempfile::TempDir;
@@ -65,4 +66,26 @@ async fn test_rollback_of_empty_dbs_is_noop() {
         .execute(NodeType::FullNode, Some(5), None, Some(1))
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rollback_rejects_l1_target_above_last_scanned_slot() {
+    for node_type in [NodeType::FullNode, NodeType::LightClientProver] {
+        let dbs = TestDbs::open();
+        dbs.ledger
+            .put::<ProverLastScannedSlot>(&(), &SlotNumber(10))
+            .unwrap();
+
+        dbs.rollback()
+            .execute(node_type, None, Some(20), None)
+            .await
+            .expect_err("rolling back to an unscanned L1 height must fail");
+
+        // Moving the last scanned slot forward would make the node skip L1 blocks.
+        assert_eq!(
+            dbs.ledger.get::<ProverLastScannedSlot>(&()).unwrap(),
+            Some(SlotNumber(10)),
+            "{node_type:?}"
+        );
+    }
 }
