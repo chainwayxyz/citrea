@@ -474,7 +474,7 @@ where
         let proof = generate_eth_proof(&evm, address, keys, version, &mut working_set);
         evm.check_if_l2_block_pruned(version.saturating_sub(1), &mut working_set)
             .map_err(EthApiError::from)?;
-        proof.map_err(|error| EthApiError::EvmCustom(error.to_string().into()).into())
+        proof.map_err(|error| EthApiError::EvmCustom(error.to_string()).into())
     }
 
     async fn debug_trace_block_by_hash(

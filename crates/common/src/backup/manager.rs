@@ -401,7 +401,7 @@ impl BackupManager {
         num_to_keep: Option<u32>,
         backup_id: Option<u32>,
     ) -> anyhow::Result<()> {
-        let permit = Arc::new(self.backup_or_prune.clone().acquire_owned().await?);
+        let _permit = self.backup_or_prune.acquire().await?;
 
         if !backup_path.exists() {
             bail!("Backup directory does not exist: {backup_path:?}");

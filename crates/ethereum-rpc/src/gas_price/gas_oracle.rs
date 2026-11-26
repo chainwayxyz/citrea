@@ -295,7 +295,7 @@ impl<C: sov_modules_api::Context> GasPriceOracle<C> {
 
         let last_pruned = working_set
             .get_last_pruned_l2_height()
-            .map_err(|error| EthApiError::EvmCustom(error.to_string().into()))?
+            .map_err(|error| EthApiError::EvmCustom(error.to_string()))?
             .unwrap_or_default();
         let max_blocks = self
             .oracle_config
