@@ -152,8 +152,9 @@ impl Rollback {
 
         let target_version = match node_type {
             NodeType::FullNode | NodeType::BatchProver | NodeType::Sequencer => {
-                l2_target.map(|l2| l2 + 1)
-            } // +1 because version = height + 1
+                // State version is L2 height + 1. If that overflows, no state can be newer.
+                l2_target.and_then(|l2| l2.checked_add(1))
+            }
             NodeType::LightClientProver => l1_target
                 .map(|l1_target| self.light_client_target_version(l1_target))
                 .transpose()?,

@@ -15,6 +15,10 @@ pub(crate) fn rollback_state_db(
         target_version
     );
 
+    let Some(first_discarded_version) = target_version.checked_add(1) else {
+        return Ok(());
+    };
+
     let mut nodes =
         state_db.iter_with_direction::<JmtNodes>(Default::default(), ScanDirection::Backward)?;
 
@@ -77,7 +81,7 @@ pub(crate) fn rollback_state_db(
             .ok_or_else(|| anyhow::anyhow!("Missing preimage for JMT key hash {key_hash:?}"))?;
 
         let mut values = state_db.iter::<JmtValues>()?;
-        values.seek(&(key_preimage.as_slice(), target_version + 1))?;
+        values.seek(&(key_preimage.as_slice(), first_discarded_version))?;
 
         for value in values {
             let (key, version) = value?.key;
@@ -99,7 +103,7 @@ pub(crate) fn rollback_state_db(
 
         let mut target_version_output = Vec::with_capacity(8);
         // Delete starting from/including the block AFTER `down_to_block`.
-        let target_version_bytes = (target_version + 1).to_be_bytes();
+        let target_version_bytes = first_discarded_version.to_be_bytes();
         target_version_output.extend_from_slice(&target_version_bytes);
 
         state_db.delete_range_raw::<JmtNodes>(
@@ -112,7 +116,7 @@ pub(crate) fn rollback_state_db(
     // otherwise delete nodes they list that the replayed branch still uses. The index keys start
     // with the big-endian stale-since version.
     state_db.delete_range_raw::<StaleNodes>(
-        (target_version + 1).to_be_bytes().to_vec(),
+        first_discarded_version.to_be_bytes().to_vec(),
         u64::MAX.to_be_bytes().to_vec(),
     )?;
 

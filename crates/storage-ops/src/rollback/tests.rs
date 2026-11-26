@@ -10,7 +10,7 @@ use sov_db::rocks_db_config::RocksdbConfig;
 use sov_db::schema::tables::{
     CommitmentIndicesByL1, CommitmentsByNumber, L2RangeByL1Height, LastPrunedBlock,
     LightClientProofBySlotNumber, ProverLastScannedSlot, ProvingSessionInfoBySlotNumber,
-    ShortHeaderProofBySlotHash, SlotByHash,
+    ShortHeaderProofBySlotHash, SlotByHash, StaleNodes,
 };
 use sov_db::schema::types::batch_proof::StoredBatchProofOutput;
 use sov_db::schema::types::light_client_proof::{
@@ -126,6 +126,29 @@ async fn test_rollback_of_empty_dbs_is_noop() {
         .execute(NodeType::FullNode, Some(5), None, Some(1))
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rollback_to_max_l2_heights_preserves_stale_indices() {
+    let dbs = TestDbs::open();
+    dbs.commit_light_client_state_through(2);
+
+    let stale_indices = || {
+        let mut iter = dbs.state.iter::<StaleNodes>().unwrap();
+        iter.seek_to_first();
+        iter.map(|record| record.unwrap().key).collect::<Vec<_>>()
+    };
+    let expected = stale_indices();
+    assert!(!expected.is_empty());
+
+    for l2_target in [u64::MAX - 1, u64::MAX] {
+        dbs.rollback()
+            .execute(NodeType::FullNode, Some(l2_target), None, None)
+            .await
+            .unwrap();
+        assert_eq!(stale_indices(), expected);
+        assert_eq!(dbs.last_state_version(), 2);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
