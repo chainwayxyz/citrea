@@ -18,6 +18,7 @@ mod trace_limit;
 mod tracing_utils;
 
 use sov_modules_api::{StateMapAccessor, WorkingSet};
+use sov_rollup_interface::anyhow;
 use sov_state::storage::{NativeStorage, StateCodec, StorageKey};
 pub(crate) use trace_limit::TraceMemoryUsage;
 pub use trace_limit::{mb_to_bytes, trace_memory_limit_exceeded};
@@ -165,13 +166,11 @@ pub fn generate_eth_proof<C: sov_modules_api::Context>(
     keys: Vec<JsonStorageKey>,
     version: u64,
     working_set: &mut WorkingSet<C::Storage>,
-) -> EIP1186AccountProofResponse
+) -> anyhow::Result<EIP1186AccountProofResponse>
 where
     C::Storage: NativeStorage,
 {
-    let root_hash = working_set
-        .get_root_hash(version)
-        .expect("Root hash must exist for all blocks");
+    let root_hash = working_set.get_root_hash(version)?;
 
     let account = evm.account_info(&address, working_set).unwrap_or_default();
     let balance = account.balance;
@@ -183,7 +182,7 @@ where
         account: &Address,
         version: u64,
         working_set: &mut WorkingSet<C::Storage>,
-    ) -> Vec<Bytes>
+    ) -> anyhow::Result<Vec<Bytes>>
     where
         C: sov_modules_api::Context,
         C::Storage: NativeStorage,
@@ -193,7 +192,7 @@ where
             account,
             evm.account_idxs.codec().key_codec(),
         );
-        let index_proof = working_set.get_with_proof(index_key, version);
+        let index_proof = working_set.get_with_proof(index_key, version)?;
         let index_proof_exists = index_proof.value.is_some();
         let index_proof = borsh::to_vec(&index_proof.proof).expect("Serialization shouldn't fail");
         let index_proof = Bytes::from(index_proof);
@@ -203,7 +202,7 @@ where
             let index = evm
                 .account_idxs
                 .get(account, working_set)
-                .expect("Account index exists");
+                .ok_or_else(|| anyhow::anyhow!("Account index is missing at version {version}"))?;
             let index_bytes = Bytes::from_iter(index.to_le_bytes());
 
             let account_key = StorageKey::new(
@@ -212,7 +211,7 @@ where
                 evm.accounts.codec().key_codec(),
             );
 
-            let account_proof = working_set.get_with_proof(account_key, version);
+            let account_proof = working_set.get_with_proof(account_key, version)?;
             let account_exists = if account_proof.value.is_some() {
                 Bytes::from("y")
             } else {
@@ -221,11 +220,16 @@ where
             let account_proof =
                 borsh::to_vec(&account_proof.proof).expect("Serialization shouldn't fail");
             let account_proof = Bytes::from(account_proof);
-            vec![index_proof, index_bytes, account_proof, account_exists]
+            Ok(vec![
+                index_proof,
+                index_bytes,
+                account_proof,
+                account_exists,
+            ])
         } else {
             let index_exists = Bytes::from("n");
 
-            vec![index_proof, index_exists]
+            Ok(vec![index_proof, index_exists])
         }
     }
 
@@ -235,7 +239,7 @@ where
         key: JsonStorageKey,
         version: u64,
         working_set: &mut WorkingSet<C::Storage>,
-    ) -> EIP1186StorageProof
+    ) -> anyhow::Result<EIP1186StorageProof>
     where
         C: sov_modules_api::Context,
         C::Storage: NativeStorage,
@@ -248,7 +252,7 @@ where
             evm.storage.codec().key_codec(),
         );
         let value = evm.storage_get(account, &key_b, working_set);
-        let proof = working_set.get_with_proof(storage_key, version);
+        let proof = working_set.get_with_proof(storage_key, version)?;
         let value_exists = if proof.value.is_some() {
             Bytes::from("y")
         } else {
@@ -256,22 +260,22 @@ where
         };
         let value_proof = borsh::to_vec(&proof.proof).expect("Serialization shouldn't fail");
         let value_proof = Bytes::from(value_proof);
-        EIP1186StorageProof {
+        Ok(EIP1186StorageProof {
             key,
             value: value.unwrap_or_default(),
             proof: vec![value_proof, value_exists],
-        }
+        })
     }
 
-    let account_proof = generate_account_proof(evm, &address, version, working_set);
+    let account_proof = generate_account_proof(evm, &address, version, working_set)?;
 
     let mut storage_proof = vec![];
     for key in keys {
-        let proof = generate_storage_proof(evm, &address, key, version, working_set);
+        let proof = generate_storage_proof(evm, &address, key, version, working_set)?;
         storage_proof.push(proof);
     }
 
-    EIP1186AccountProofResponse {
+    Ok(EIP1186AccountProofResponse {
         address,
         balance,
         nonce,
@@ -279,5 +283,5 @@ where
         storage_hash: root_hash.into(),
         account_proof,
         storage_proof,
-    }
+    })
 }

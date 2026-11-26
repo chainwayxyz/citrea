@@ -90,7 +90,7 @@ async fn assert_pruned_block_requests(client: &HttpClient, number: u64, hash: B2
         client
             .request("eth_getLogs", rpc_params![json!({ "blockHash": hash })])
             .await,
-        "does not exist",
+        "block not found",
     );
 }
 
@@ -491,8 +491,8 @@ async fn test_pending_rpc_with_pruning_distance_one() -> anyhow::Result<()> {
     })
     .await;
 
-    sequencer.spam_publish_batch_request().await?;
-    sequencer.spam_publish_batch_request().await?;
+    sequencer.send_publish_batch_request().await;
+    sequencer.send_publish_batch_request().await;
     wait_for_l2_block(&full_node, 2, None).await;
 
     let parent_hash = sequencer

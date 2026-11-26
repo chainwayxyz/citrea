@@ -451,26 +451,30 @@ where
 
         let evm = Evm::<C>::default();
 
-        let block_id_internal =
-            evm.block_number_from_state(block_id, &mut working_set, &self.ethereum.ledger_db)?;
-
-        evm.set_state_to_end_of_evm_block_by_block_id(
+        let historical_block = evm.set_state_to_end_of_evm_block_by_block_id(
             block_id,
             &mut working_set,
             &self.ethereum.ledger_db,
         )?;
-
+        let block_number = match historical_block {
+            Some(number) => number,
+            None => {
+                evm.block_number_from_state(block_id, &mut working_set, &self.ethereum.ledger_db)?
+            }
+        };
         let version = if block_id == Some(BlockId::Number(BlockNumberOrTag::Pending)) {
-            // if pending it will already be last block + 1
-            block_id_internal
+            // Pending uses the state at the end of the latest sealed block.
+            block_number
         } else {
-            block_id_internal
-                .checked_add(1) // We need to set block_id to the end
+            block_number
+                .checked_add(1)
                 .ok_or_else(|| EthApiError::EvmCustom("Block id overflow".into()))?
         };
 
         let proof = generate_eth_proof(&evm, address, keys, version, &mut working_set);
-        Ok(proof)
+        evm.check_if_l2_block_pruned(version.saturating_sub(1), &mut working_set)
+            .map_err(EthApiError::from)?;
+        proof.map_err(|error| EthApiError::EvmCustom(error.to_string().into()).into())
     }
 
     async fn debug_trace_block_by_hash(

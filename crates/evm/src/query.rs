@@ -380,15 +380,13 @@ impl<C: sov_modules_api::Context> Evm<C> {
         working_set: &mut WorkingSet<C::Storage>,
         ledger_db: &crate::LedgerDB,
     ) -> RpcResult<U256> {
-        self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)?;
-
-        // Specs from https://ethereum.org/en/developers/docs/apis/json-rpc
-        let balance = self
-            .account_info(&address, working_set)
-            .unwrap_or_default()
-            .balance;
-
-        Ok(balance)
+        Ok(
+            self.with_state_at_evm_block(block_id, working_set, ledger_db, |state| {
+                self.account_info(&address, state)
+                    .unwrap_or_default()
+                    .balance
+            })?,
+        )
     }
 
     /// Handler for: `eth_getStorageAt`
@@ -401,15 +399,13 @@ impl<C: sov_modules_api::Context> Evm<C> {
         working_set: &mut WorkingSet<C::Storage>,
         ledger_db: &crate::LedgerDB,
     ) -> RpcResult<B256> {
-        // Specs from https://ethereum.org/en/developers/docs/apis/json-rpc
-
-        self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)?;
-
-        let storage_slot = self
-            .storage_get(&address, &index, working_set)
-            .unwrap_or_default();
-
-        Ok(storage_slot.into())
+        Ok(
+            self.with_state_at_evm_block(block_id, working_set, ledger_db, |state| {
+                self.storage_get(&address, &index, state)
+                    .unwrap_or_default()
+                    .into()
+            })?,
+        )
     }
 
     /// Handler for: `eth_getTransactionCount`
@@ -421,16 +417,14 @@ impl<C: sov_modules_api::Context> Evm<C> {
         working_set: &mut WorkingSet<C::Storage>,
         ledger_db: &crate::LedgerDB,
     ) -> RpcResult<U64> {
-        // Specs from https://ethereum.org/en/developers/docs/apis/json-rpc
-
-        self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)?;
-
-        let nonce = self
-            .account_info(&address, working_set)
-            .map(|account| account.nonce)
-            .unwrap_or_default();
-
-        Ok(U64::from(nonce))
+        Ok(
+            self.with_state_at_evm_block(block_id, working_set, ledger_db, |state| {
+                let nonce = self
+                    .account_info(&address, state)
+                    .map(|account| account.nonce);
+                U64::from(nonce.unwrap_or_default())
+            })?,
+        )
     }
 
     /// Handler for: `eth_getCode`
@@ -442,18 +436,19 @@ impl<C: sov_modules_api::Context> Evm<C> {
         working_set: &mut WorkingSet<C::Storage>,
         ledger_db: &crate::LedgerDB,
     ) -> RpcResult<Bytes> {
-        self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)?;
-
-        let account = self.account_info(&address, working_set).unwrap_or_default();
-        let code = if let Some(code_hash) = account.code_hash {
-            self.offchain_code
-                .get(&code_hash, &mut working_set.offchain_state())
-                .expect("for a given code hash code should exist")
-        } else {
-            Default::default()
-        };
-
-        Ok(code.original_bytes())
+        Ok(
+            self.with_state_at_evm_block(block_id, working_set, ledger_db, |state| {
+                let account = self.account_info(&address, state).unwrap_or_default();
+                let code = if let Some(code_hash) = account.code_hash {
+                    self.offchain_code
+                        .get(&code_hash, &mut state.offchain_state())
+                        .expect("for a given code hash code should exist")
+                } else {
+                    Default::default()
+                };
+                code.original_bytes()
+            })?,
+        )
     }
 
     /// Handler for: `eth_getTransactionByBlockHashAndIndex`
@@ -2115,34 +2110,42 @@ impl<C: sov_modules_api::Context> Evm<C> {
         block_number
     }
 
-    /// Rewind working_set to the given block_id
+    fn with_state_at_evm_block<T>(
+        &self,
+        block_id: Option<BlockId>,
+        working_set: &mut WorkingSet<C::Storage>,
+        ledger_db: &crate::LedgerDB,
+        read: impl FnOnce(&mut WorkingSet<C::Storage>) -> T,
+    ) -> EthResult<T> {
+        let historical_block =
+            self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)?;
+        let result = read(working_set);
+        // A pruning run may have started while reading historical state.
+        if let Some(block_number) = historical_block {
+            self.check_if_l2_block_pruned(block_number, working_set)?;
+        }
+        Ok(result)
+    }
+
+    /// Rewind the working set and return the resolved historical block, if requested.
     pub fn set_state_to_end_of_evm_block_by_block_id(
         &self,
         block_id: Option<BlockId>,
         working_set: &mut WorkingSet<C::Storage>,
         ledger_db: &crate::LedgerDB,
-    ) -> Result<(), EthApiError> {
+    ) -> EthResult<Option<u64>> {
         let block_num = match block_id {
-            // latest state
-            None => {
-                return Ok(());
+            None | Some(BlockId::Number(BlockNumberOrTag::Latest | BlockNumberOrTag::Pending)) => {
+                return Ok(None);
             }
-            Some(BlockId::Number(block_num)) => {
-                match block_num {
-                    // Working state here is already at the latest state, so no need to anything
-                    BlockNumberOrTag::Latest | BlockNumberOrTag::Pending => {
-                        return Ok(());
-                    }
-                    _ => self.block_number_for_id(&block_num, working_set, ledger_db)?,
-                }
-            }
+            Some(BlockId::Number(tag)) => self.block_number_for_id(&tag, working_set, ledger_db)?,
             Some(BlockId::Hash(block_hash)) => self
                 .get_block_number_by_block_hash(block_hash.block_hash, working_set)
                 .ok_or_else(|| EthApiError::UnknownBlockOrTxIndex)?,
         };
         self.check_if_l2_block_pruned(block_num, working_set)?;
         set_state_to_end_of_evm_block::<C>(block_num, working_set);
-        Ok(())
+        Ok(Some(block_num))
     }
 
     /// Returns `ProviderError::StateAtBlockPruned` if the state at the given block number is pruned
