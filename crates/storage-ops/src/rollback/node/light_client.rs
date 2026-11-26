@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use sov_db::schema::tables::{LightClientProofBySlotNumber, ProverLastScannedSlot};
 use sov_db::schema::types::SlotNumber;
-use sov_schema_db::{ScanDirection, SchemaBatch, DB};
+use sov_schema_db::{SchemaBatch, DB};
 
+use super::slots_above;
 use crate::increment_table_counter;
 use crate::rollback::types::{LedgerNodeRollback, Result, RollbackContext, RollbackResult};
 
@@ -22,26 +23,9 @@ impl LightClientLedgerRollback {
         mut rollback_result: RollbackResult,
     ) -> Result {
         let mut batch = SchemaBatch::new();
-        let mut proof_by_slot_number = self
-            .ledger_db
-            .iter_with_direction::<LightClientProofBySlotNumber>(
-                Default::default(),
-                ScanDirection::Backward,
-            )?;
-        proof_by_slot_number.seek_to_last();
 
-        for record in proof_by_slot_number {
-            let Ok(record) = record else {
-                continue;
-            };
-
-            let slot_height = record.key;
-
-            if slot_height <= SlotNumber(l1_target) {
-                break;
-            }
-
-            batch.delete::<LightClientProofBySlotNumber>(&slot_height)?;
+        for slot in slots_above::<LightClientProofBySlotNumber>(&self.ledger_db, l1_target)? {
+            batch.delete::<LightClientProofBySlotNumber>(&slot)?;
             increment_table_counter!("LightClientProofBySlotNumber", rollback_result);
         }
 

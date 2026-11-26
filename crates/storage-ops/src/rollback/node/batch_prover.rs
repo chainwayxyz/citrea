@@ -10,6 +10,7 @@ use sov_db::schema::tables::{
 use sov_db::schema::types::{L2BlockNumber, SlotNumber};
 use sov_schema_db::{ScanDirection, SchemaBatch, DB};
 
+use super::slots_above;
 use crate::increment_table_counter;
 use crate::rollback::types::{LedgerNodeRollback, Result, RollbackContext, RollbackResult};
 
@@ -134,37 +135,18 @@ impl BatchProverLedgerRollback {
     fn rollback_slots(&self, l1_target: u64, mut rollback_result: RollbackResult) -> Result {
         let mut batch = SchemaBatch::new();
 
+        for slot in slots_above::<CommitmentIndicesByL1>(&self.ledger_db, l1_target)? {
+            batch.delete::<CommitmentIndicesByL1>(&slot)?;
+            increment_table_counter!("CommitmentIndicesByl1", rollback_result);
+        }
+
+        // Every scanned L1 block is indexed, not only the ones carrying commitments.
         let l1_cache = self.construct_l1_cache()?;
-
-        let mut commitment_indices_by_l1 = self
-            .ledger_db
-            .iter_with_direction::<CommitmentIndicesByL1>(
-                Default::default(),
-                ScanDirection::Backward,
-            )?;
-        commitment_indices_by_l1.seek_to_last();
-
-        let mut last_deleted_slot = None;
-        for record in commitment_indices_by_l1 {
-            let l1_height = record?.key;
-
-            if l1_height <= SlotNumber(l1_target) {
-                break;
-            }
-
-            let iter_end = last_deleted_slot.unwrap_or(l1_height.0);
-            for i in l1_height.0..=iter_end {
-                batch.delete::<CommitmentIndicesByL1>(&SlotNumber(i))?;
-                increment_table_counter!("CommitmentIndicesByl1", rollback_result);
-
-                if let Some(slot_hash) = l1_cache.get(&i) {
-                    batch.delete::<ShortHeaderProofBySlotHash>(slot_hash)?;
-                    increment_table_counter!("ShortHeaderProofBySlotHash", rollback_result);
-                    batch.delete::<SlotByHash>(slot_hash)?;
-                    increment_table_counter!("SlotByHash", rollback_result);
-                }
-            }
-            last_deleted_slot = Some(l1_height.0);
+        for (_, slot_hash) in l1_cache.iter().filter(|(slot, _)| **slot > l1_target) {
+            batch.delete::<ShortHeaderProofBySlotHash>(slot_hash)?;
+            increment_table_counter!("ShortHeaderProofBySlotHash", rollback_result);
+            batch.delete::<SlotByHash>(slot_hash)?;
+            increment_table_counter!("SlotByHash", rollback_result);
         }
 
         self.ledger_db.write_schemas(batch)?;

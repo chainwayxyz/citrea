@@ -1,3 +1,4 @@
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use citrea_common::NodeType;
@@ -6,10 +7,17 @@ use jmt::KeyHash;
 use sov_db::ledger_db::{LedgerDB, SharedLedgerOps};
 use sov_db::native_db::NativeDB;
 use sov_db::rocks_db_config::RocksdbConfig;
-use sov_db::schema::tables::{LastPrunedBlock, ProverLastScannedSlot};
-use sov_db::schema::types::SlotNumber;
+use sov_db::schema::tables::{
+    CommitmentIndicesByL1, CommitmentsByNumber, L2RangeByL1Height, LastPrunedBlock,
+    LightClientProofBySlotNumber, ProverLastScannedSlot, ShortHeaderProofBySlotHash, SlotByHash,
+};
+use sov_db::schema::types::light_client_proof::{
+    StoredLatestDaState, StoredLightClientProof, StoredLightClientProofOutput,
+};
+use sov_db::schema::types::{L2BlockNumber, SlotNumber};
 use sov_db::state_db::StateDB;
-use sov_schema_db::DB;
+use sov_schema_db::schema::KeyCodec;
+use sov_schema_db::{Schema, DB};
 use tempfile::TempDir;
 
 use super::Rollback;
@@ -180,4 +188,158 @@ async fn test_light_client_prover_rollback_maps_l1_target_to_state_version() {
             "initial DA height {initial_da_height}"
         );
     }
+}
+
+/// Slots on both sides of 256, where the little-endian key order of the slot-keyed ledger tables
+/// stops matching the numeric order.
+const SLOTS: RangeInclusive<u64> = 1..=300;
+const L1_TARGET: u64 = 100;
+
+fn slot_hash(slot: u64) -> [u8; 32] {
+    let mut hash = [0; 32];
+    hash[..8].copy_from_slice(&slot.to_be_bytes());
+    hash
+}
+
+fn light_client_proof(slot: u64) -> StoredLightClientProof {
+    StoredLightClientProof {
+        proof: vec![1; 32],
+        light_client_proof_output: StoredLightClientProofOutput {
+            l2_state_root: [0; 32],
+            light_client_proof_method_id: [1; 8],
+            latest_da_state: StoredLatestDaState {
+                block_hash: slot_hash(slot),
+                block_height: slot,
+                total_work: [0; 32],
+                current_target_bits: 0,
+                epoch_start_time: 0,
+                prev_11_timestamps: [0; 11],
+            },
+            last_l2_height: slot,
+            lcp_state_root: [0; 32],
+            last_sequencer_commitment_index: 1,
+        },
+    }
+}
+
+/// Asserts that `T` keeps the slots up to `L1_TARGET` and nothing above it.
+fn assert_slots_rolled_back<T>(ledger: &DB)
+where
+    T: Schema<Key = SlotNumber>,
+    SlotNumber: KeyCodec<T>,
+{
+    for slot in SLOTS {
+        assert_eq!(
+            ledger.get::<T>(&SlotNumber(slot)).unwrap().is_some(),
+            slot <= L1_TARGET,
+            "{} slot {slot}",
+            T::COLUMN_FAMILY_NAME
+        );
+    }
+}
+
+fn assert_slot_hashes_rolled_back(ledger: &DB) {
+    for slot in SLOTS {
+        let hash = slot_hash(slot);
+        let kept = slot <= L1_TARGET;
+        assert_eq!(
+            ledger.get::<SlotByHash>(&hash).unwrap().is_some(),
+            kept,
+            "SlotByHash slot {slot}"
+        );
+        assert_eq!(
+            ledger
+                .get::<ShortHeaderProofBySlotHash>(&hash)
+                .unwrap()
+                .is_some(),
+            kept,
+            "ShortHeaderProofBySlotHash slot {slot}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_sequencer_rollback_deletes_every_slot_above_target() {
+    let dbs = TestDbs::open();
+    for slot in SLOTS {
+        dbs.ledger
+            .put::<CommitmentsByNumber>(&SlotNumber(slot), &vec![])
+            .unwrap();
+        dbs.ledger
+            .put::<L2RangeByL1Height>(
+                &SlotNumber(slot),
+                &(L2BlockNumber(slot), L2BlockNumber(slot)),
+            )
+            .unwrap();
+    }
+    dbs.ledger
+        .put::<ProverLastScannedSlot>(&(), &SlotNumber(*SLOTS.end()))
+        .unwrap();
+
+    dbs.rollback()
+        .execute(NodeType::Sequencer, None, Some(L1_TARGET), None)
+        .await
+        .unwrap();
+
+    assert_slots_rolled_back::<CommitmentsByNumber>(&dbs.ledger);
+    assert_slots_rolled_back::<L2RangeByL1Height>(&dbs.ledger);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_batch_prover_rollback_deletes_every_slot_above_target() {
+    let dbs = TestDbs::open();
+    for slot in SLOTS {
+        // Only some L1 blocks carry sequencer commitments, but every scanned block is indexed.
+        if slot % 50 == 0 {
+            dbs.ledger
+                .put::<CommitmentIndicesByL1>(&SlotNumber(slot), &vec![slot as u32])
+                .unwrap();
+        }
+        dbs.ledger
+            .put::<SlotByHash>(&slot_hash(slot), &SlotNumber(slot))
+            .unwrap();
+        dbs.ledger
+            .put::<ShortHeaderProofBySlotHash>(&slot_hash(slot), &vec![1])
+            .unwrap();
+    }
+    dbs.ledger
+        .put::<ProverLastScannedSlot>(&(), &SlotNumber(*SLOTS.end()))
+        .unwrap();
+
+    dbs.rollback()
+        .execute(NodeType::BatchProver, None, Some(L1_TARGET), None)
+        .await
+        .unwrap();
+
+    for slot in SLOTS.filter(|slot| slot % 50 == 0) {
+        assert_eq!(
+            dbs.ledger
+                .get::<CommitmentIndicesByL1>(&SlotNumber(slot))
+                .unwrap()
+                .is_some(),
+            slot <= L1_TARGET,
+            "CommitmentIndicesByL1 slot {slot}"
+        );
+    }
+    assert_slot_hashes_rolled_back(&dbs.ledger);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_light_client_prover_rollback_deletes_every_proof_above_target() {
+    let dbs = TestDbs::open();
+    for slot in SLOTS {
+        dbs.ledger
+            .put::<LightClientProofBySlotNumber>(&SlotNumber(slot), &light_client_proof(slot))
+            .unwrap();
+    }
+    dbs.ledger
+        .put::<ProverLastScannedSlot>(&(), &SlotNumber(*SLOTS.end()))
+        .unwrap();
+
+    dbs.rollback()
+        .execute(NodeType::LightClientProver, None, Some(L1_TARGET), None)
+        .await
+        .unwrap();
+
+    assert_slots_rolled_back::<LightClientProofBySlotNumber>(&dbs.ledger);
 }

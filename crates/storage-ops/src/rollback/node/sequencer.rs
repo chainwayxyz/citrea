@@ -7,6 +7,7 @@ use sov_db::schema::tables::{
 use sov_db::schema::types::{L2BlockNumber, SlotNumber};
 use sov_schema_db::{ScanDirection, SchemaBatch, DB};
 
+use super::slots_above;
 use crate::increment_table_counter;
 use crate::rollback::types::{LedgerNodeRollback, Result, RollbackContext, RollbackResult};
 
@@ -80,33 +81,15 @@ impl SequencerLedgerRollback {
 
     fn rollback_slots(&self, l1_target: u64, mut rollback_result: RollbackResult) -> Result {
         let mut batch = SchemaBatch::new();
-        let mut commitments_by_number = self.ledger_db.iter_with_direction::<CommitmentsByNumber>(
-            Default::default(),
-            ScanDirection::Backward,
-        )?;
-        commitments_by_number.seek_to_last();
 
-        let mut last_deleted_slot = None;
-        for record in commitments_by_number {
-            let Ok(record) = record else {
-                continue;
-            };
+        for slot in slots_above::<CommitmentsByNumber>(&self.ledger_db, l1_target)? {
+            batch.delete::<CommitmentsByNumber>(&slot)?;
+            increment_table_counter!("CommitmentsByNumber", rollback_result);
+        }
 
-            let slot_height = record.key;
-
-            if slot_height <= SlotNumber(l1_target) {
-                break;
-            }
-
-            let iter_end = last_deleted_slot.unwrap_or(slot_height.0);
-            for i in slot_height.0..=iter_end {
-                batch.delete::<L2RangeByL1Height>(&SlotNumber(i))?;
-                increment_table_counter!("L2RangeByL1Height", rollback_result);
-
-                batch.delete::<CommitmentsByNumber>(&SlotNumber(i))?;
-                increment_table_counter!("CommitmentsByNumber", rollback_result);
-            }
-            last_deleted_slot = Some(slot_height.0);
+        for slot in slots_above::<L2RangeByL1Height>(&self.ledger_db, l1_target)? {
+            batch.delete::<L2RangeByL1Height>(&slot)?;
+            increment_table_counter!("L2RangeByL1Height", rollback_result);
         }
 
         self.ledger_db.write_schemas(batch)?;
