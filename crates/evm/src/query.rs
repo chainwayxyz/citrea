@@ -245,15 +245,18 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 None => return Ok(None), // if block doesn't exist return null
             };
         // Collect transactions with ids from db
-        let transactions: Vec<TransactionSignedAndRecovered> = sealed_block
+        let transactions = sealed_block
             .transactions
             .clone()
             .map(|id| {
                 self.transactions
                     .get(id as usize, &mut working_set.accessory_state())
-                    .expect("Transaction must be set")
+                    .ok_or(ProviderError::BlockBodyIndicesNotFound(
+                        sealed_block.header.number,
+                    ))
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(EthApiError::from)?;
 
         let block_body: BlockBody<TransactionSignedAndRecovered, AlloyConsensusHeader> =
             BlockBody {
@@ -331,10 +334,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     None => return Ok(None), // if hash is unknown, return None
                 };
 
-                // if hash is known, but we don't have the block, fail
-                self.blocks
-                    .get(block_number as usize, &mut working_set.accessory_state())
-                    .expect("Block must be set")
+                match self.get_sealed_block_by_height(block_number, working_set)? {
+                    Some(block) => block,
+                    None => return Ok(None),
+                }
             }
             BlockId::Number(block_number) => {
                 match self.get_sealed_block_by_number(Some(block_number), working_set, ledger_db)? {
@@ -344,25 +347,28 @@ impl<C: sov_modules_api::Context> Evm<C> {
             }
         };
 
-        let receipts = &block
+        let mut accessory_state = working_set.accessory_state();
+        let receipts = block
             .transactions
             .clone()
             .map(|id| {
+                let missing_body = || {
+                    EthApiError::from(ProviderError::BlockBodyIndicesNotFound(block.header.number))
+                };
                 let tx = self
                     .transactions
-                    .get(id as usize, &mut working_set.accessory_state())
-                    .expect("Transaction must be set");
-
+                    .get(id as usize, &mut accessory_state)
+                    .ok_or_else(missing_body)?;
                 let receipt = self
                     .receipts
-                    .get(id as usize, &mut working_set.accessory_state())
-                    .expect("Receipt for known transaction must be set");
+                    .get(id as usize, &mut accessory_state)
+                    .ok_or_else(missing_body)?;
 
-                build_rpc_receipt(&block, tx, id, receipt)
+                Ok(build_rpc_receipt(&block, tx, id, receipt))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, EthApiError>>()?;
 
-        Ok(Some(receipts.clone()))
+        Ok(Some(receipts))
     }
 
     /// Handler for: `eth_getBalance`
@@ -458,17 +464,13 @@ impl<C: sov_modules_api::Context> Evm<C> {
         index: U64,
         working_set: &mut WorkingSet<C::Storage>,
     ) -> RpcResult<Option<Transaction>> {
-        let mut accessory_state = working_set.accessory_state();
-
-        let block_number = match self.block_hashes.get(&block_hash, &mut accessory_state) {
-            Some(block_number) => block_number,
-            None => return Ok(None),
+        let Some(block_number) = self.get_block_number_by_block_hash(block_hash, working_set)
+        else {
+            return Ok(None);
         };
-
-        let block = self
-            .blocks
-            .get(block_number as usize, &mut accessory_state)
-            .expect("Block must be set");
+        let Some(block) = self.get_sealed_block_by_height(block_number, working_set)? else {
+            return Ok(None);
+        };
 
         match check_tx_range(&block.transactions, index) {
             Some(_) => (),
@@ -477,15 +479,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let tx_number = block.transactions.start + index.to::<u64>();
 
-        let tx = self
+        let Some(tx) = self
             .transactions
-            .get(tx_number as usize, &mut accessory_state)
-            .expect("Transaction must be set");
-
-        let block = self
-            .blocks
-            .get(tx.block_number as usize, &mut accessory_state)
-            .expect("Block number for known transaction must be set");
+            .get(tx_number as usize, &mut working_set.accessory_state())
+        else {
+            return Ok(None);
+        };
 
         let tx_info = TransactionInfo {
             hash: Some(*tx.signed_transaction.hash()),
@@ -510,17 +509,13 @@ impl<C: sov_modules_api::Context> Evm<C> {
         index: U64,
         working_set: &mut WorkingSet<C::Storage>,
     ) -> RpcResult<Option<Bytes>> {
-        let mut accessory_state = working_set.accessory_state();
-
-        let block_number = match self.block_hashes.get(&block_hash, &mut accessory_state) {
-            Some(block_number) => block_number,
-            None => return Ok(None),
+        let Some(block_number) = self.get_block_number_by_block_hash(block_hash, working_set)
+        else {
+            return Ok(None);
         };
-
-        let block = self
-            .blocks
-            .get(block_number as usize, &mut accessory_state)
-            .expect("Block must be set");
+        let Some(block) = self.get_sealed_block_by_height(block_number, working_set)? else {
+            return Ok(None);
+        };
 
         match check_tx_range(&block.transactions, index) {
             Some(_) => (),
@@ -529,10 +524,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let tx_number = block.transactions.start + index.to::<u64>();
 
-        let tx = self
+        let Some(tx) = self
             .transactions
-            .get(tx_number as usize, &mut accessory_state)
-            .expect("Transaction must be set");
+            .get(tx_number as usize, &mut working_set.accessory_state())
+        else {
+            return Ok(None);
+        };
 
         Ok(Some(tx.signed_transaction.encoded_2718().into()))
     }
@@ -560,15 +557,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let tx_number = block.transactions.start + index.to::<u64>();
 
-        let tx = self
+        let Some(tx) = self
             .transactions
             .get(tx_number as usize, &mut working_set.accessory_state())
-            .expect("Transaction must be set");
-
-        let block = self
-            .blocks
-            .get(tx.block_number as usize, &mut working_set.accessory_state())
-            .expect("Block number for known transaction must be set");
+        else {
+            return Ok(None);
+        };
 
         let tx_info = TransactionInfo {
             hash: Some(*tx.signed_transaction.hash()),
@@ -608,10 +602,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let tx_number = block.transactions.start + index.to::<u64>();
 
-        let tx = self
+        let Some(tx) = self
             .transactions
             .get(tx_number as usize, &mut working_set.accessory_state())
-            .expect("Transaction must be set");
+        else {
+            return Ok(None);
+        };
 
         Ok(Some(tx.signed_transaction.encoded_2718().into()))
     }
@@ -623,29 +619,14 @@ impl<C: sov_modules_api::Context> Evm<C> {
         hash: B256,
         working_set: &mut WorkingSet<C::Storage>,
     ) -> RpcResult<Option<AnyTransactionReceipt>> {
-        let mut accessory_state = working_set.accessory_state();
-
-        let tx_number = self.transaction_hashes.get(&hash, &mut accessory_state);
-
-        let receipt = tx_number.map(|number| {
-            let tx = self
-                .transactions
-                .get(number as usize, &mut accessory_state)
-                .expect("Transaction with known hash must be set");
-            let block = self
-                .blocks
-                .get(tx.block_number as usize, &mut accessory_state)
-                .expect("Block number for known transaction must be set");
-
-            let receipt = self
-                .receipts
-                .get(number as usize, &mut accessory_state)
-                .expect("Receipt for known transaction must be set");
-
-            build_rpc_receipt(&block, tx, number, receipt)
-        });
-
-        Ok(receipt)
+        let Some((number, tx, block)) = self.transaction_with_block_by_hash(hash, working_set)?
+        else {
+            return Ok(None);
+        };
+        let receipt = self
+            .receipts
+            .get(number as usize, &mut working_set.accessory_state());
+        Ok(receipt.map(|receipt| build_rpc_receipt(&block, tx, number, receipt)))
     }
 
     /// Handler for: `eth_call`, bounded by the server's RPC gas cap.
@@ -1491,41 +1472,39 @@ impl<C: sov_modules_api::Context> Evm<C> {
         hash: B256,
         working_set: &mut WorkingSet<C::Storage>,
     ) -> RpcResult<Option<Transaction>> {
+        let Some((number, tx, block)) = self.transaction_with_block_by_hash(hash, working_set)?
+        else {
+            return Ok(None);
+        };
+        let tx_info = TransactionInfo {
+            hash: Some(hash),
+            block_hash: Some(block.header.hash()),
+            block_number: Some(block.header.number),
+            base_fee: block.header.base_fee_per_gas,
+            index: Some(number - block.transactions.start),
+        };
+
+        let transaction = EthTxBuilder::default()
+            .fill(tx.into(), tx_info)
+            .expect("EthTxBuilder fill can't fail");
+        Ok(Some(transaction))
+    }
+
+    fn transaction_with_block_by_hash(
+        &self,
+        hash: B256,
+        working_set: &mut WorkingSet<C::Storage>,
+    ) -> EthResult<Option<(u64, TransactionSignedAndRecovered, SealedBlock)>> {
         let mut accessory_state = working_set.accessory_state();
-
-        let tx_number = self.transaction_hashes.get(&hash, &mut accessory_state);
-
-        let transaction = tx_number.map(|number| {
-            let tx = self
-                .transactions
-                .get(number as usize, &mut accessory_state)
-                .unwrap_or_else(|| panic!("Transaction with known hash {} and number {} must be set in all {} transaction",
-                hash,
-                number,
-                self.transactions.len(&mut accessory_state)));
-
-            let block = self
-                .blocks
-                .get(tx.block_number as usize, &mut accessory_state)
-                .unwrap_or_else(|| panic!("Block with number {} for known transaction {} must be set",
-                    tx.block_number,
-                    tx.signed_transaction.hash()));
-
-                    let tx_info = TransactionInfo {
-                        hash: Some(*tx.signed_transaction.hash()),
-                        block_hash: Some(block.header.hash()),
-                        block_number: Some(block.header.number),
-                        base_fee: block.header.base_fee_per_gas,
-                        index: Some(number - block.transactions.start),
-                    };
-
-
-            EthTxBuilder::default()
-                .fill(tx.into(), tx_info)
-                .expect("EthTxBuilder fill can't fail")
-        });
-
-        Ok(transaction)
+        let Some(number) = self.transaction_hashes.get(&hash, &mut accessory_state) else {
+            return Ok(None);
+        };
+        // Older pruning runs may have left an index without its transaction.
+        let Some(tx) = self.transactions.get(number as usize, &mut accessory_state) else {
+            return Ok(None);
+        };
+        let block = self.get_sealed_block_by_height(tx.block_number, working_set)?;
+        Ok(block.map(|block| (number, tx, block)))
     }
 
     /// Traces the entire block txs and returns the traces
@@ -1801,16 +1780,14 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     }
                 };
 
-                // if we know the hash, but can't find the block, fail
                 let block = self
-                    .blocks
-                    .get(block_number as usize, &mut working_set.accessory_state())
-                    .expect("Block must be set");
+                    .get_sealed_block_by_height(block_number, working_set)?
+                    .ok_or(ProviderError::BlockHashNotFound(block_hash))?;
 
                 // all of the logs we have in the block
                 let mut all_logs: Vec<Log> = Vec::new();
 
-                self.append_matching_block_logs(working_set, &mut all_logs, filter.clone(), block);
+                self.append_matching_block_logs(working_set, &mut all_logs, filter.clone(), block)?;
 
                 Ok(all_logs)
             }
@@ -1874,6 +1851,11 @@ impl<C: sov_modules_api::Context> Evm<C> {
         if to_block_number - from_block_number >= max_blocks_per_filter {
             return Err(EthFilterError::QueryExceedsMaxBlocks(max_blocks_per_filter));
         }
+        let first_non_genesis = from_block_number.max(1);
+        if first_non_genesis <= to_block_number {
+            self.check_if_l2_block_pruned(first_non_genesis, working_set)?;
+        }
+
         // all of the logs we have in the block
         let mut all_logs: Vec<Log> = Vec::new();
 
@@ -1883,25 +1865,19 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         // Loop over the range of blocks and check logs if the filter matches the block bloom.
         for idx in from_block_number..=to_block_number {
-            let block = match self
+            let Some(block) = self
                 .blocks
-                .get((idx) as usize, &mut working_set.accessory_state())
-            {
-                Some(block) => block,
-                None => {
-                    return Err(EthFilterError::EthAPIError(
-                        // from and to are checked against last block
-                        // so this should never happen ideally
-                        ProviderError::BlockBodyIndicesNotFound(idx).into(),
-                    ));
-                }
+                .get(idx as usize, &mut working_set.accessory_state())
+            else {
+                self.check_if_l2_block_pruned(idx, working_set)?;
+                return Err(ProviderError::BlockBodyIndicesNotFound(idx).into());
             };
 
             let logs_bloom = block.header.logs_bloom;
             if FilteredParams::matches_address(logs_bloom, &address_filter)
                 && FilteredParams::matches_topics(logs_bloom, &topics_filter)
             {
-                self.append_matching_block_logs(working_set, &mut all_logs, filter.clone(), block);
+                self.append_matching_block_logs(working_set, &mut all_logs, filter.clone(), block)?;
                 // size check but only if range is multiple blocks, so we always return all
                 // logs of a single block
                 let is_multi_block_range = from_block_number != to_block_number;
@@ -1924,7 +1900,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         all_logs: &mut Vec<Log>,
         filter: Filter,
         block: SealedBlock,
-    ) {
+    ) -> Result<(), ProviderError> {
         // tracks the index of a log in the entire block
         let mut log_index: u64 = 0;
 
@@ -1936,14 +1912,15 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let first_tx = tx_range.start;
         let filter = FilteredParams::new(Some(filter));
         for i in tx_range {
+            let missing_body = || ProviderError::BlockBodyIndicesNotFound(block.header.number);
             let receipt = self
                 .receipts
                 .get(i as usize, &mut working_set.accessory_state())
-                .expect("Transaction must be set");
+                .ok_or_else(missing_body)?;
             let tx = self
                 .transactions
                 .get(i as usize, &mut working_set.accessory_state())
-                .unwrap();
+                .ok_or_else(missing_body)?;
 
             for log in receipt.receipt.logs() {
                 let num_hash = BlockNumHash::new(block.header.number, block.header.hash());
@@ -1963,6 +1940,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 log_index += 1;
             }
         }
+        Ok(())
     }
 
     /// Helper function to get chain config
@@ -2077,57 +2055,46 @@ impl<C: sov_modules_api::Context> Evm<C> {
         working_set: &mut WorkingSet<C::Storage>,
         ledger_db: &crate::LedgerDB,
     ) -> Result<Option<SealedBlock>, EthApiError> {
-        // pending is not supported
         match block_number {
-            Some(BlockNumberOrTag::Number(block_number)) => {
-                self.check_if_l2_block_pruned(block_number, working_set)?;
-
-                Ok(self
-                    .blocks
-                    .get(block_number as usize, &mut working_set.accessory_state()))
+            Some(BlockNumberOrTag::Number(number)) => {
+                self.get_sealed_block_by_height(number, working_set)
             }
-            Some(BlockNumberOrTag::Earliest) => {
-                self.check_if_l2_block_pruned(0, working_set)?;
-                Ok(Some(
-                    self.blocks
-                        .get(0, &mut working_set.accessory_state())
-                        .expect("Genesis block must be set"),
-                ))
-            }
-            Some(BlockNumberOrTag::Latest) => Ok(Some(
-                self.blocks
-                    .last(&mut working_set.accessory_state())
-                    .expect("Head block must be set"),
-            )),
-            Some(BlockNumberOrTag::Safe) => {
-                let block_number = ledger_db
-                    .get_highest_l2_height_for_status(L2HeightStatus::Committed, None)
-                    .expect("Failed to get highest L2 height for status Committed");
-                let block_number = block_number.map(|b| b.height).unwrap_or_default(); // use 0 if no block is committed
-
-                Ok(self
-                    .blocks
-                    .get(block_number as usize, &mut working_set.accessory_state()))
-            }
-            Some(BlockNumberOrTag::Finalized) => {
-                let block_number = ledger_db
-                    .get_highest_l2_height_for_status(L2HeightStatus::Proven, None)
-                    .expect("Failed to get highest L2 height for status Proven");
-                let block_number = block_number.map(|b| b.height).unwrap_or_default(); // use 0 if no block is proven
-
-                Ok(self
-                    .blocks
-                    .get(block_number as usize, &mut working_set.accessory_state()))
+            Some(BlockNumberOrTag::Earliest) => self.get_sealed_block_by_height(0, working_set),
+            Some(tag @ (BlockNumberOrTag::Safe | BlockNumberOrTag::Finalized)) => {
+                let number = self.block_number_for_id(&tag, working_set, ledger_db)?;
+                self.get_sealed_block_by_height(number, working_set)
             }
             Some(BlockNumberOrTag::Pending) => Err(EthApiError::InvalidParams(
                 "pending block not supported".to_string(),
             )),
-            None => Ok(Some(
+            Some(BlockNumberOrTag::Latest) | None => Ok(Some(
                 self.blocks
                     .last(&mut working_set.accessory_state())
                     .expect("Head block must be set"),
             )),
         }
+    }
+
+    fn get_sealed_block_by_height(
+        &self,
+        block_number: u64,
+        working_set: &mut WorkingSet<C::Storage>,
+    ) -> EthResult<Option<SealedBlock>> {
+        self.check_if_l2_block_pruned(block_number, working_set)?;
+        let block = self
+            .blocks
+            .get(block_number as usize, &mut working_set.accessory_state());
+        if block_number == 0
+            && block.is_none()
+            && working_set
+                .get_last_pruned_l2_height()
+                .map_err(|error| ProviderError::other(std::io::Error::other(error)))?
+                .is_some_and(|height| height > 0)
+        {
+            // Older pruning runs deleted the genesis block but kept its state.
+            return Err(ProviderError::StateAtBlockPruned(0).into());
+        }
+        Ok(block)
     }
 
     /// Returns the block number given block hash
@@ -2161,37 +2128,31 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     BlockNumberOrTag::Latest | BlockNumberOrTag::Pending => {
                         return Ok(());
                     }
-                    _ => {
-                        let num = self.block_number_for_id(&block_num, working_set, ledger_db)?;
-                        self.check_if_l2_block_pruned(num, working_set)?;
-                        num
-                    }
+                    _ => self.block_number_for_id(&block_num, working_set, ledger_db)?,
                 }
             }
             Some(BlockId::Hash(block_hash)) => self
                 .get_block_number_by_block_hash(block_hash.block_hash, working_set)
                 .ok_or_else(|| EthApiError::UnknownBlockOrTxIndex)?,
         };
+        self.check_if_l2_block_pruned(block_num, working_set)?;
         set_state_to_end_of_evm_block::<C>(block_num, working_set);
         Ok(())
     }
 
     /// Returns `ProviderError::StateAtBlockPruned` if the state at the given block number is pruned
-    fn check_if_l2_block_pruned(
+    pub fn check_if_l2_block_pruned(
         &self,
         block_number: u64,
         working_set: &mut WorkingSet<C::Storage>,
     ) -> Result<(), ProviderError> {
-        if let Some(last_pruned_l2_height) = working_set
-            .get_last_pruned_l2_height()
-            .expect("Failed to get last pruned l2 height")
+        if block_number != 0
+            && working_set
+                .get_last_pruned_l2_height()
+                .map_err(|error| ProviderError::other(std::io::Error::other(error)))?
+                .is_some_and(|height| block_number <= height)
         {
-            if block_number == 0 {
-                // Genesis block is never pruned
-                return Ok(());
-            } else if block_number <= last_pruned_l2_height {
-                return Err(ProviderError::StateAtBlockPruned(block_number));
-            }
+            return Err(ProviderError::StateAtBlockPruned(block_number));
         }
         Ok(())
     }

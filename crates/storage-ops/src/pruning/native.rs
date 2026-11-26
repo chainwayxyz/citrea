@@ -29,7 +29,9 @@ pub(crate) fn prune_native_db(
     let mut seen_keys = HashSet::new();
     let mut keys_to_delete = vec![];
 
-    while let Some(Ok(entry)) = iter.next() {
+    let cutoff_version = up_to_block + 1;
+    for entry in iter {
+        let entry = entry?;
         if shutdown_signal.is_some_and(shutdown_requested) {
             anyhow::bail!("Shutting down pruner");
         }
@@ -42,27 +44,24 @@ pub(crate) fn prune_native_db(
             continue;
         }
 
-        // AccessoryStateVec entries (blocks, transactions, receipts) need special handling:
-        // - Each entry has a UNIQUE key (example: E/blocks/e\x14 for block 20, E/blocks/e\x15 for block 21)
-        // - Since keys never repeat, seen_keys logic won't work,
-        // - We must delete directly based on version, without checking seen_keys
-        // This is different from versioned state where the SAME key appears with multiple versions.
-        let patterns = [
-            b"E/blocks/e".as_slice(),
-            b"E/receipts/e".as_slice(),
+        // These entries and their hash indexes are written at block_number + 1.
+        let block_entry = key.starts_with(b"E/blocks/e") || key.starts_with(b"E/block_hashes/");
+        let transaction_entry = [
             b"E/transactions/e".as_slice(),
-        ];
-
-        if patterns.iter().any(|prefix| key.starts_with(prefix)) {
-            // All entries are stored with version = block_number + 1
-            if version <= up_to_block + 1 {
-                keys_to_delete.push(entry.key.clone());
+            b"E/receipts/e",
+            b"E/transaction_hashes/",
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix));
+        if block_entry || transaction_entry {
+            if version <= cutoff_version && !(block_entry && version == 1) {
+                keys_to_delete.push(entry.key);
             }
             continue;
         }
 
         // Handle other versioned entries.
-        if version <= up_to_block + 1 {
+        if version <= cutoff_version {
             // Delete only after preserving a newer (or first-seen) version for this key.
             if seen_keys.contains(key) {
                 keys_to_delete.push(entry.key.clone());
