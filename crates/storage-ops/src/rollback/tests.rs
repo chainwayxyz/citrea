@@ -4,7 +4,7 @@ use citrea_common::NodeType;
 use sov_db::ledger_db::{LedgerDB, SharedLedgerOps};
 use sov_db::native_db::NativeDB;
 use sov_db::rocks_db_config::RocksdbConfig;
-use sov_db::schema::tables::{ProverLastScannedSlot, LIGHT_CLIENT_PROVER_LEDGER_TABLES};
+use sov_db::schema::tables::{LastPrunedBlock, ProverLastScannedSlot};
 use sov_db::schema::types::SlotNumber;
 use sov_db::state_db::StateDB;
 use sov_schema_db::DB;
@@ -45,9 +45,11 @@ impl TestDbs {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rollback_reports_ledger_failure() {
-    // A full node ledger rollback reads `L2BlockByNumber`, which a light client prover ledger
-    // does not have, so the ledger rollback fails.
-    let dbs = TestDbs::open_with_ledger_tables(Some(LIGHT_CLIENT_PROVER_LEDGER_TABLES));
+    // The full node ledger rollback reads `L2BlockByNumber`, which this ledger does not have.
+    let dbs = TestDbs::open_with_ledger_tables(Some(&[
+        LastPrunedBlock::table_name(),
+        ProverLastScannedSlot::table_name(),
+    ]));
 
     let err = dbs
         .rollback()
@@ -87,5 +89,28 @@ async fn test_rollback_rejects_l1_target_above_last_scanned_slot() {
             Some(SlotNumber(10)),
             "{node_type:?}"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rollback_rejects_l2_target_below_last_pruned_block() {
+    for node_type in [
+        NodeType::Sequencer,
+        NodeType::FullNode,
+        NodeType::BatchProver,
+    ] {
+        let dbs = TestDbs::open();
+        dbs.ledger.put::<LastPrunedBlock>(&(), &10).unwrap();
+
+        // Pruning up to L2 block 10 keeps the state of block 10 and later intact only.
+        dbs.rollback()
+            .execute(node_type, Some(9), None, None)
+            .await
+            .expect_err("rolling back into pruned state must fail");
+
+        dbs.rollback()
+            .execute(node_type, Some(10), None, None)
+            .await
+            .unwrap();
     }
 }

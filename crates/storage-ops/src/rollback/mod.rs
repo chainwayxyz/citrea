@@ -4,7 +4,7 @@ use citrea_common::NodeType;
 use futures::future;
 use ledger::rollback_ledger;
 use native::rollback_native_db;
-use sov_db::schema::tables::ProverLastScannedSlot;
+use sov_db::schema::tables::{LastPrunedBlock, ProverLastScannedSlot};
 use sov_db::schema::types::SlotNumber;
 use sov_db::state_db::StateDB;
 use state::rollback_state_db;
@@ -86,6 +86,19 @@ impl Rollback {
                 l1_target <= last_scanned_l1_height,
                 "Cannot roll back to L1 height {l1_target} as the last scanned L1 height is {last_scanned_l1_height}"
             );
+        }
+
+        if let (Some(l2_target), NodeType::FullNode | NodeType::BatchProver | NodeType::Sequencer) =
+            (l2_target, node_type)
+        {
+            // Pruning up to an L2 height deletes the JMT nodes that only the state below that
+            // height references, so that state cannot be rolled back to.
+            if let Some(last_pruned_l2_height) = self.ledger_db.get::<LastPrunedBlock>(&())? {
+                anyhow::ensure!(
+                    l2_target >= last_pruned_l2_height,
+                    "Cannot roll back to L2 height {l2_target} as the state below L2 height {last_pruned_l2_height} has been pruned"
+                );
+            }
         }
 
         // If node is light client, the target version is the L1 height
