@@ -945,6 +945,47 @@ pub fn test_pruning_state_db() {
         .is_some());
 }
 
+#[test]
+fn test_pruning_keeps_values_read_by_retained_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = RocksdbConfig::new(dir.path(), None, None);
+    let db = Arc::new(StateDB::setup_schema_db(&config).unwrap());
+    let state = StateDB::new(db.clone());
+    let tree = jmt::Sha256Jmt::new(&state);
+    let a = KeyHash([1; 32]);
+    let b = KeyHash([2; 32]);
+    state
+        .put_preimages([(a, &b"a"[..]), (b, &b"b"[..])])
+        .unwrap();
+
+    for (version, key, value) in [
+        (0, a, None),
+        (1, a, None),
+        (2, a, Some(vec![2])),
+        (3, b, Some(vec![3])),
+        (4, b, Some(vec![4])),
+        (5, a, Some(vec![5])),
+    ] {
+        let (_, update) = tree.put_value_set([(key, value)], version).unwrap();
+        state.write_node_batch(&update.node_batch).unwrap();
+        state
+            .set_stale_nodes(&update.stale_node_index_batch)
+            .unwrap();
+    }
+    db.write_schemas(state.freeze().unwrap()).unwrap();
+
+    // Inserting B moved A's leaf, but version 4 still uses A's value from version 2.
+    prune_state_db(db.clone(), 2, None).unwrap();
+    let state = StateDB::new(db.clone());
+    let tree = jmt::Sha256Jmt::new(&state);
+    assert_eq!(tree.get_with_proof(a, 4).unwrap().0, Some(vec![2]));
+
+    // Once the replacement is inside the cutoff, the old value can be removed.
+    prune_state_db(db.clone(), 4, None).unwrap();
+    assert_eq!(db.get::<JmtValues>(&(b"a".to_vec(), 2)).unwrap(), None);
+    assert_eq!(tree.get_with_proof(a, 5).unwrap().0, Some(vec![5]));
+}
+
 fn prepare_native_data(native_db: &NativeDB) {
     for version in 1u64..=20 {
         native_db

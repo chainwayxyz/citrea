@@ -6,7 +6,7 @@ use jmt::storage::Node;
 use reth_tasks::shutdown::GracefulShutdown;
 use sov_db::schema::tables::{JmtNodes, JmtValues, KeyHashToKey, StaleNodes};
 use sov_schema_db::SchemaBatch;
-use tracing::{error, info};
+use tracing::info;
 
 /// Prune state DB
 pub(crate) fn prune_state_db(
@@ -19,9 +19,7 @@ pub(crate) fn prune_state_db(
 
     let to_version = to_block + 1;
 
-    let mut indices = state_db.iter::<StaleNodes>().map_err(|e| {
-        anyhow::anyhow!("Tried to prune state DB but could not obtain an iterator: {e:?}")
-    })?;
+    let mut indices = state_db.iter::<StaleNodes>()?;
 
     indices.seek_to_first();
 
@@ -33,128 +31,51 @@ pub(crate) fn prune_state_db(
             anyhow::bail!("Shutting down pruner");
         }
 
-        let Ok(index) = index else {
-            continue;
-        };
-
-        let index = index.key;
-
-        // TODO: We currently have this check to prevent pruning index nodes
-        // for the genesis block. However, since this is reported as stale
-        // we need to double check if these keys are prunable as well or not.
-        if index.node_key.version() == 1 {
-            continue;
-        }
-
+        let index = index?.key;
         if index.stale_since_version > to_version {
-            // if we started to get bigger versions than target block
-            // break out of the loop
             break;
         }
 
-        // Based on the `NodeKey` for the stale node, we'd like to find the actual key
-        // to identify the values saved for that specific key.
-        let node = match state_db.get::<JmtNodes>(&index.node_key) {
-            Ok(Some(node)) => node,
-            _ => {
-                panic!("Failed to get Jmt node even though it was found in stale nodes");
-            }
-        };
+        let node_version = index.node_key.version();
+        if node_version == 1 {
+            // Keep the nodes referenced by genesis.
+            continue;
+        }
 
-        let key_hash = match node {
-            Node::Null => continue,
-            Node::Internal(_) => {
-                if let Err(e) = batch.delete::<JmtNodes>(&index.node_key) {
-                    error!(
-                        "Could not add JMT node deletion to schema batch operation: {:?}",
-                        e
-                    );
+        let node = state_db
+            .get::<JmtNodes>(&index.node_key)?
+            .ok_or_else(|| anyhow::anyhow!("Missing JMT node for stale index {index:?}"))?;
+        if let Node::Leaf(leaf) = node {
+            let key = state_db
+                .get::<KeyHashToKey>(&leaf.key_hash().0)?
+                .ok_or_else(|| anyhow::anyhow!("Missing key preimage for stale index {index:?}"))?;
+            let value_key = (key, node_version);
+            let mut values = state_db.iter::<JmtValues>()?;
+            values.seek(&value_key)?;
+
+            // A leaf can move to a new node without writing the value again.
+            // Only prune a value written at this node's version once a replacement
+            // is visible at the cutoff, including replacement by a tombstone.
+            if values
+                .next()
+                .transpose()?
+                .is_some_and(|entry| entry.key == value_key)
+            {
+                let replaced = values
+                    .next()
+                    .transpose()?
+                    .is_some_and(|entry| entry.key.0 == value_key.0 && entry.key.1 <= to_version);
+                if !replaced {
+                    continue;
                 }
-
-                if let Err(e) = batch.delete::<StaleNodes>(&index) {
-                    error!(
-                        "Could not add stale node deletion to schema batch operation: {:?}",
-                        e
-                    );
-                }
-
+                batch.delete::<JmtValues>(&value_key)?;
                 deletions += 1;
-                continue;
             }
-            Node::Leaf(leaf) => leaf.key_hash(),
-        };
-
-        let key_preimage = match state_db.get::<KeyHashToKey>(&key_hash.0) {
-            Ok(Some(key)) => key,
-            _ => {
-                error!("Could not read key from key hash");
-                continue;
-            }
-        };
-
-        let mut values_iter = match state_db.iter::<JmtValues>() {
-            Ok(iter) => iter,
-            Err(e) => {
-                error!("Could not iterate JmtValues: {:?}", e);
-                continue;
-            }
-        };
-
-        if let Err(e) = values_iter.seek(&(key_preimage.clone(), index.node_key.version())) {
-            error!("Could not seek on JmtValues iterator: {:?}", e);
-            continue;
         }
 
-        if values_iter.next().is_none() {
-            panic!("The JmtValue key does not exist in DB");
-        }
-
-        // Check if a value that has a larger key version exists
-        let Ok(next_larger_version_value) = values_iter.next().transpose() else {
-            continue;
-        };
-
-        let Some(iterator_output) = next_larger_version_value else {
-            continue;
-        };
-
-        let (key, _version) = iterator_output.key;
-
-        if *key != key_preimage {
-            // TODO
-            // This means there was no bigger version for that key
-            // This is probably a bug in the JMT crate
-            if let Err(e) = batch.delete::<StaleNodes>(&index) {
-                error!(
-                    "Could not add stale node deletion to schema batch operation: {:?}",
-                    e
-                );
-            }
-            continue;
-        }
-
-        if let Err(e) = batch.delete::<JmtValues>(&(key_preimage, index.node_key.version())) {
-            error!(
-                "Could not add JMT value deletion to schema batch operation: {:?}",
-                e
-            );
-        }
-
-        if let Err(e) = batch.delete::<JmtNodes>(&index.node_key) {
-            error!(
-                "Could not add JMT node deletion to schema batch operation: {:?}",
-                e
-            );
-        }
-
-        if let Err(e) = batch.delete::<StaleNodes>(&index) {
-            error!(
-                "Could not add stale node deletion to schema batch operation: {:?}",
-                e
-            );
-        }
-
-        deletions += 2;
+        batch.delete::<JmtNodes>(&index.node_key)?;
+        batch.delete::<StaleNodes>(&index)?;
+        deletions += 1;
     }
 
     state_db
