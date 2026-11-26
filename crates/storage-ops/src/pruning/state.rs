@@ -8,6 +8,9 @@ use sov_db::schema::tables::{JmtNodes, JmtValues, KeyHashToKey, StaleNodes};
 use sov_schema_db::SchemaBatch;
 use tracing::info;
 
+/// The JMT version of the genesis state. Its nodes and values are never pruned.
+const GENESIS_VERSION: u64 = 1;
+
 /// Prune state DB
 pub(crate) fn prune_state_db(
     state_db: Arc<sov_schema_db::DB>,
@@ -37,7 +40,7 @@ pub(crate) fn prune_state_db(
         }
 
         let node_version = index.node_key.version();
-        if node_version == 1 {
+        if node_version == GENESIS_VERSION {
             // Keep the nodes referenced by genesis.
             continue;
         }
@@ -49,27 +52,24 @@ pub(crate) fn prune_state_db(
             let key = state_db
                 .get::<KeyHashToKey>(&leaf.key_hash().0)?
                 .ok_or_else(|| anyhow::anyhow!("Missing key preimage for stale index {index:?}"))?;
-            let value_key = (key, node_version);
-            let mut values = state_db.iter::<JmtValues>()?;
-            values.seek(&value_key)?;
 
-            // A leaf can move to a new node without writing the value again.
-            // Only prune a value written at this node's version once a replacement
-            // is visible at the cutoff, including replacement by a tombstone.
-            if values
-                .next()
-                .transpose()?
-                .is_some_and(|entry| entry.key == value_key)
-            {
+            // A leaf that moves to a new node keeps the value it was written with, so this
+            // leaf holds the newest value written at or before its version. When the key is
+            // written again, the newest leaf holding the old value goes stale at that version.
+            // Remove the old value once a newer one, or a tombstone, is visible at the cutoff.
+            // Until then the value stays for the leaf that replaced this one.
+            let mut values = state_db.iter::<JmtValues>()?;
+            values.seek_for_prev(&(&key, node_version))?;
+            if let Some(value) = values.next().transpose()? {
+                let (value_key, value_version) = value.key;
                 let replaced = values
                     .next()
                     .transpose()?
-                    .is_some_and(|entry| entry.key.0 == value_key.0 && entry.key.1 <= to_version);
-                if !replaced {
-                    continue;
+                    .is_some_and(|next| next.key.0 == value_key && next.key.1 <= to_version);
+                if value_key == key && value_version != GENESIS_VERSION && replaced {
+                    batch.delete::<JmtValues>(&(value_key, value_version))?;
+                    deletions += 1;
                 }
-                batch.delete::<JmtValues>(&value_key)?;
-                deletions += 1;
             }
         }
 

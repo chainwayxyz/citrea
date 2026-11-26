@@ -14,7 +14,7 @@ use sov_db::schema::tables::{
     CommitmentsByNumber, JmtValues, L2BlockByHash, L2BlockByNumber, L2RangeByL1Height, L2Witness,
     LastPrunedL2Height, LightClientProofBySlotNumber, ModuleAccessoryState, ProofsBySlotNumber,
     ProofsBySlotNumberV2, ProverStateDiffs, PruningHeightKey, ShortHeaderProofBySlotHash,
-    SlotByHash, VerifiedBatchProofsBySlotNumber,
+    SlotByHash, StaleNodes, VerifiedBatchProofsBySlotNumber,
 };
 use sov_db::schema::types::l2_block::{StoredL2Block, StoredTransaction};
 use sov_db::schema::types::light_client_proof::{
@@ -1033,11 +1033,110 @@ fn test_pruning_keeps_values_read_by_retained_versions() {
     let state = StateDB::new(db.clone());
     let tree = jmt::Sha256Jmt::new(&state);
     assert_eq!(tree.get_with_proof(a, 4).unwrap().0, Some(vec![2]));
+    // The stale leaf goes even though its value stays, so later runs do not scan it again.
+    assert!(stale_since_versions(&db).iter().all(|&version| version > 3));
 
     // Once the replacement is inside the cutoff, the old value can be removed.
     prune_state_db(db.clone(), 4, None).unwrap();
     assert_eq!(db.get::<JmtValues>(&(b"a".to_vec(), 2)).unwrap(), None);
     assert_eq!(tree.get_with_proof(a, 5).unwrap().0, Some(vec![5]));
+    assert_eq!(stale_since_versions(&db), Vec::<u64>::new());
+}
+
+#[test]
+fn test_pruning_state_keeps_retained_versions_readable() {
+    const LAST_VERSION: u64 = 40;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = RocksdbConfig::new(dir.path(), None, None);
+    let db = Arc::new(StateDB::setup_schema_db(&config).unwrap());
+    let state = StateDB::new(db.clone());
+    let tree = jmt::Sha256Jmt::new(&state);
+    // Shared hash prefixes make leaves move down and back up as keys come and go.
+    let keys: Vec<_> = [0x10, 0x11, 0x11, 0x20, 0x21, 0x90]
+        .into_iter()
+        .zip([0x00, 0x00, 0x10, 0x00, 0x00, 0x00])
+        .zip(0u8..)
+        .map(|((first, second), i)| {
+            let mut hash = [i; 32];
+            hash[..2].copy_from_slice(&[first, second]);
+            (KeyHash(hash), vec![b'k', i])
+        })
+        .collect();
+    state
+        .put_preimages(keys.iter().map(|(hash, key)| (*hash, key.as_slice())))
+        .unwrap();
+
+    // A fixed xorshift sequence, so a failure can be replayed.
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // The value of every key at every version.
+    let mut history = vec![];
+    let mut current = vec![None; keys.len()];
+    for version in 0..=LAST_VERSION {
+        let mut updated: Vec<_> = (0..keys.len()).filter(|_| random() % 5 == 0).collect();
+        if updated.is_empty() {
+            updated.push(random() as usize % keys.len());
+        }
+        let mut updates = vec![];
+        for i in updated {
+            // Delete about one key in three.
+            let value = (random() % 3 != 0).then(|| version.to_be_bytes().to_vec());
+            current[i] = value.clone();
+            updates.push((keys[i].0, value));
+        }
+        let (_, update) = tree.put_value_set(updates, version).unwrap();
+        state.write_node_batch(&update.node_batch).unwrap();
+        state
+            .set_stale_nodes(&update.stale_node_index_batch)
+            .unwrap();
+        history.push(current.clone());
+    }
+    db.write_schemas(state.freeze().unwrap()).unwrap();
+
+    let state = StateDB::new(db.clone());
+    let tree = jmt::Sha256Jmt::new(&state);
+    for to_block in [2, 5, 6, 13, 21, 34] {
+        prune_state_db(db.clone(), to_block, None).unwrap();
+        for version in to_block + 1..=LAST_VERSION {
+            for (i, (hash, _)) in keys.iter().enumerate() {
+                assert_eq!(
+                    tree.get_with_proof(*hash, version).unwrap().0,
+                    history[version as usize][i],
+                    "key {i} at version {version} after pruning to block {to_block}"
+                );
+            }
+        }
+    }
+
+    // Values replaced at or before the last cutoff are gone, apart from genesis values.
+    // Tombstones are kept, since no leaf refers to them.
+    let mut values = db.iter::<JmtValues>().unwrap();
+    values.seek_to_first();
+    let values: Vec<_> = values.map(|value| value.unwrap().into_tuple()).collect();
+    for pair in values.windows(2) {
+        let (((key, version), value), ((next_key, next_version), _)) = (&pair[0], &pair[1]);
+        assert!(
+            key != next_key || value.is_none() || *version <= 1 || *next_version > 35,
+            "value of {key:?} at version {version} was replaced at {next_version}"
+        );
+    }
+}
+
+/// Returns the versions since which the remaining non-genesis nodes are stale.
+fn stale_since_versions(db: &DB) -> Vec<u64> {
+    let mut indices = db.iter::<StaleNodes>().unwrap();
+    indices.seek_to_first();
+    indices
+        .map(|index| index.unwrap().key)
+        .filter(|index| index.node_key.version() != 1)
+        .map(|index| index.stale_since_version)
+        .collect()
 }
 
 fn prepare_native_data(native_db: &NativeDB) {
