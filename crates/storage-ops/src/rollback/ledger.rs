@@ -6,7 +6,7 @@ use sov_db::schema::tables::{
     SEQUENCER_LEDGER_TABLES,
 };
 use sov_schema_db::DB;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use super::types::RollbackContext;
 use crate::rollback::node::batch_prover::BatchProverLedgerRollback;
@@ -15,7 +15,11 @@ use crate::rollback::node::light_client::LightClientLedgerRollback;
 use crate::rollback::node::sequencer::SequencerLedgerRollback;
 use crate::rollback::types::LedgerNodeRollback;
 
-pub fn rollback_ledger(node_type: NodeType, ledger_db: Arc<DB>, context: RollbackContext) {
+pub fn rollback_ledger(
+    node_type: NodeType,
+    ledger_db: Arc<DB>,
+    context: RollbackContext,
+) -> anyhow::Result<()> {
     debug!(
         "Rolling back {}, down to L2 block {:?}, L1 block {:?}",
         node_type, context.l2_target, context.l1_target
@@ -45,13 +49,7 @@ pub fn rollback_ledger(node_type: NodeType, ledger_db: Arc<DB>, context: Rollbac
         }
     };
 
-    let rollback_result = match rollback_result {
-        Ok(result) => result,
-        Err(e) => {
-            error!("Rollback failure: {:?}", e);
-            return;
-        }
-    };
+    let rollback_result = rollback_result?;
 
     for table in tables {
         if let Some(table_result) = rollback_result.processed_tables.get(table) {
@@ -63,4 +61,6 @@ pub fn rollback_ledger(node_type: NodeType, ledger_db: Arc<DB>, context: Rollbac
             );
         }
     }
+
+    Ok(())
 }

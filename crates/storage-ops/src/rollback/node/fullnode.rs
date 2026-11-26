@@ -211,11 +211,10 @@ impl LedgerNodeRollback for FullNodeLedgerRollback {
             rollback_result =
                 self.clear_pending_sequencer_commitments(l1_target, rollback_result)?;
 
-            let _ = self
-                .ledger_db
-                .put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target));
+            self.ledger_db
+                .put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target))?;
         }
-        let _ = self.ledger_db.flush();
+        self.ledger_db.flush()?;
         Ok(rollback_result)
     }
 }

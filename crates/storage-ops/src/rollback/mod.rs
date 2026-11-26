@@ -16,7 +16,24 @@ mod native;
 mod node;
 pub mod service;
 mod state;
+#[cfg(test)]
+mod tests;
 mod types;
+
+fn check_rollback_result(
+    result: Result<anyhow::Result<()>, tokio::task::JoinError>,
+    db_name: &str,
+) -> anyhow::Result<()> {
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(anyhow::anyhow!(
+            "Failed to roll back {db_name} database: {e:?}"
+        )),
+        Err(e) => Err(anyhow::anyhow!(
+            "Rollback task for {db_name} database panicked: {e:?}"
+        )),
+    }
+}
 
 pub struct Rollback {
     /// Access to ledger tables.
@@ -54,6 +71,7 @@ impl Rollback {
             node_type, l2_target, l1_target
         );
 
+        let mut db_names = Vec::with_capacity(3);
         let mut futures = Vec::with_capacity(3);
 
         let ledger_db = self.ledger_db.clone();
@@ -66,8 +84,9 @@ impl Rollback {
                 l1_target,
                 last_sequencer_commitment_index,
             };
-            rollback_ledger(node_type, ledger_db.clone(), context);
+            rollback_ledger(node_type, ledger_db, context)
         });
+        db_names.push("ledger");
         futures.push(ledger_rollback_handle);
 
         let ledger_db = self.ledger_db.clone();
@@ -124,15 +143,20 @@ impl Rollback {
             let state_db_rollback_handle =
                 tokio::task::spawn_blocking(move || rollback_state_db(state_db, target_version));
 
+            db_names.push("state");
             futures.push(state_db_rollback_handle);
 
             let native_db_rollback_handle =
                 tokio::task::spawn_blocking(move || rollback_native_db(native_db, target_version));
 
+            db_names.push("native");
             futures.push(native_db_rollback_handle);
         };
 
-        future::join_all(futures).await;
+        let results = future::join_all(futures).await;
+        for (db_name, result) in db_names.into_iter().zip(results) {
+            check_rollback_result(result, db_name)?;
+        }
 
         Ok(())
     }

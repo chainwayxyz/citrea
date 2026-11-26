@@ -208,12 +208,11 @@ impl LedgerNodeRollback for BatchProverLedgerRollback {
         if let Some(l1_target) = context.l1_target {
             rollback_result = self.rollback_slots(l1_target, rollback_result)?;
 
-            let _ = self
-                .ledger_db
-                .put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target));
+            self.ledger_db
+                .put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target))?;
         }
 
-        let _ = self.ledger_db.flush();
+        self.ledger_db.flush()?;
         Ok(rollback_result)
     }
 }
