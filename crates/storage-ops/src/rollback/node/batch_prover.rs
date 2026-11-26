@@ -3,8 +3,8 @@ use std::sync::Arc;
 use sov_db::schema::tables::{
     CommitmentIndicesByJobId, CommitmentIndicesByL1, JobIdOfCommitment, L2BlockByHash,
     L2BlockByNumber, PendingL1SubmissionJobs, ProofByJobId, ProverLastScannedSlot,
-    ProverPendingCommitments, ProverStateDiffs, SequencerCommitmentByIndex,
-    ShortHeaderProofBySlotHash, SlotByHash,
+    ProverPendingCommitments, ProverStateDiffs, ProvingSessionInfoByJobId,
+    SequencerCommitmentByIndex, ShortHeaderProofBySlotHash, SlotByHash,
 };
 use sov_db::schema::types::{L2BlockNumber, SlotNumber};
 use sov_schema_db::{ScanDirection, SchemaBatch, DB};
@@ -88,7 +88,9 @@ impl BatchProverLedgerRollback {
             increment_table_counter!("ProverPendingCommitments", rollback_result);
         }
 
-        // Now handle jobs that might contain commitments we're rolling back
+        // Now handle jobs that contain commitments we're rolling back. A job whose proof covers
+        // any rolled back commitment is dropped as a whole: resuming or submitting it would prove
+        // deleted commitments. Its remaining commitments go back to pending to be proven again.
         let mut jobs_iter = self
             .ledger_db
             .iter_with_direction::<CommitmentIndicesByJobId>(
@@ -97,23 +99,35 @@ impl BatchProverLedgerRollback {
             )?;
         jobs_iter.seek_to_last();
 
-        // Collect jobs that have any indices above our rollback point
         for job_record in jobs_iter {
             let job_record = job_record?;
             let job_id = job_record.key;
             let commitment_indices = job_record.value;
 
-            if !commitment_indices
+            if commitment_indices
                 .iter()
-                .all(|&idx| idx > last_sequencer_commitment_index)
+                .all(|&idx| idx <= last_sequencer_commitment_index)
             {
-                tracing::warn!(
-                    "Preserving job {}. Job indices: {:?}, rollback target: {}",
-                    job_id,
-                    commitment_indices,
-                    last_sequencer_commitment_index
-                );
                 continue;
+            }
+
+            let rescheduled_indices: Vec<u32> = commitment_indices
+                .iter()
+                .copied()
+                .filter(|&idx| idx <= last_sequencer_commitment_index)
+                .collect();
+            tracing::warn!(
+                "Dropping job {} with rolled back commitments. Job indices: {:?}, rescheduling for proving: {:?}",
+                job_id,
+                commitment_indices,
+                rescheduled_indices
+            );
+
+            for idx in rescheduled_indices {
+                batch.delete::<JobIdOfCommitment>(&idx)?;
+                increment_table_counter!("JobIdOfCommitments", rollback_result);
+
+                batch.put::<ProverPendingCommitments>(&idx, &())?;
             }
 
             batch.delete::<CommitmentIndicesByJobId>(&job_id)?;
@@ -124,6 +138,9 @@ impl BatchProverLedgerRollback {
 
             batch.delete::<ProofByJobId>(&job_id)?;
             increment_table_counter!("ProofByJobId", rollback_result);
+
+            batch.delete::<ProvingSessionInfoByJobId>(&job_id)?;
+            increment_table_counter!("ProvingSessionInfoByJobId", rollback_result);
         }
 
         self.ledger_db.write_schemas(batch)?;

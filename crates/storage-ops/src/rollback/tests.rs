@@ -4,7 +4,7 @@ use std::sync::Arc;
 use citrea_common::NodeType;
 use jmt::storage::TreeWriter;
 use jmt::KeyHash;
-use sov_db::ledger_db::{LedgerDB, SharedLedgerOps};
+use sov_db::ledger_db::{BatchProverLedgerOps, LedgerDB, SharedLedgerOps};
 use sov_db::native_db::NativeDB;
 use sov_db::rocks_db_config::RocksdbConfig;
 use sov_db::schema::tables::{
@@ -12,15 +12,19 @@ use sov_db::schema::tables::{
     LightClientProofBySlotNumber, ProverLastScannedSlot, ProvingSessionInfoBySlotNumber,
     ShortHeaderProofBySlotHash, SlotByHash,
 };
+use sov_db::schema::types::batch_proof::StoredBatchProofOutput;
 use sov_db::schema::types::light_client_proof::{
     StoredLatestDaState, StoredLightClientProof, StoredLightClientProofOutput,
 };
 use sov_db::schema::types::{L2BlockNumber, SlotNumber};
 use sov_db::state_db::StateDB;
+use sov_rollup_interface::da::SequencerCommitment;
+use sov_rollup_interface::zk::batch_proof::output::v3::BatchProofCircuitOutputV3;
 use sov_rollup_interface::zk::{ProvingSessionInfo, Sp1ExecutionStats};
 use sov_schema_db::schema::KeyCodec;
 use sov_schema_db::{Schema, DB};
 use tempfile::TempDir;
+use uuid::Uuid;
 
 use super::Rollback;
 
@@ -29,6 +33,7 @@ type StateWrite<'a> = (KeyHash, &'a [u8], Option<&'a [u8]>);
 
 struct TestDbs {
     _dir: TempDir,
+    ledger_db: LedgerDB,
     ledger: Arc<DB>,
     state: Arc<DB>,
     native: Arc<DB>,
@@ -45,8 +50,10 @@ impl TestDbs {
             ledger_tables.map(|tables| tables.iter().map(|t| t.to_string()).collect());
         let config = RocksdbConfig::new(dir.path(), None, ledger_tables);
 
+        let ledger_db = LedgerDB::with_config(&config).unwrap();
         Self {
-            ledger: LedgerDB::with_config(&config).unwrap().inner(),
+            ledger: ledger_db.inner(),
+            ledger_db,
             state: Arc::new(StateDB::setup_schema_db(&config).unwrap()),
             native: Arc::new(NativeDB::setup_schema_db(&config).unwrap()),
             _dir: dir,
@@ -438,5 +445,116 @@ async fn test_light_client_prover_rollback_deletes_slot_hashes_and_sessions() {
             slot <= L1_TARGET,
             "SlotByHash slot {slot}"
         );
+    }
+}
+
+fn session_info() -> ProvingSessionInfo {
+    ProvingSessionInfo::LocalExecution(Sp1ExecutionStats {
+        instruction_count: 0,
+        syscall_count: 0,
+        gas: 0,
+    })
+}
+
+fn batch_proof_output() -> StoredBatchProofOutput {
+    StoredBatchProofOutput::V3(BatchProofCircuitOutputV3 {
+        state_roots: vec![],
+        final_l2_block_hash: [0; 32],
+        state_diff: Default::default(),
+        last_l2_height: 0,
+        sequencer_commitment_hashes: vec![],
+        sequencer_commitment_index_range: (0, 0),
+        last_l1_hash_on_bitcoin_light_client_contract: [0; 32],
+        previous_commitment_index: None,
+        previous_commitment_hash: None,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_batch_prover_rollback_drops_jobs_with_rolled_back_commitments() {
+    let finished_job = Uuid::from_u128(1);
+    let mixed_job = Uuid::from_u128(2);
+    let rolled_back_job = Uuid::from_u128(3);
+
+    for mixed_job_has_proof in [true, false] {
+        let dbs = TestDbs::open();
+        let ledger_db = &dbs.ledger_db;
+        for index in 1..=6 {
+            ledger_db
+                .put_commitment_by_index(&SequencerCommitment {
+                    merkle_root: [index as u8; 32],
+                    index,
+                    l2_end_block_number: u64::from(index) * 10,
+                })
+                .unwrap();
+        }
+
+        ledger_db
+            .insert_new_proving_job(finished_job, &vec![1, 2])
+            .unwrap();
+        ledger_db
+            .put_proof_by_job_id(finished_job, vec![], batch_proof_output(), session_info())
+            .unwrap();
+        ledger_db
+            .finalize_proving_job(finished_job, [1; 32])
+            .unwrap();
+
+        // The mixed job proves commitment 3, which stays, and commitments 4 and 5, which are
+        // rolled back. Its proof either waits for DA submission or is still being generated.
+        ledger_db
+            .insert_new_proving_job(mixed_job, &vec![3, 4, 5])
+            .unwrap();
+        if mixed_job_has_proof {
+            ledger_db
+                .put_proof_by_job_id(mixed_job, vec![], batch_proof_output(), session_info())
+                .unwrap();
+        }
+
+        ledger_db
+            .insert_new_proving_job(rolled_back_job, &vec![6])
+            .unwrap();
+
+        dbs.rollback()
+            .execute(NodeType::BatchProver, None, None, Some(3))
+            .await
+            .unwrap();
+
+        // No proof covering rolled-back commitments is resubmitted to DA.
+        assert!(
+            ledger_db
+                .get_pending_l1_submission_jobs()
+                .unwrap()
+                .is_empty(),
+            "mixed job has proof: {mixed_job_has_proof}"
+        );
+        assert_eq!(
+            ledger_db
+                .get_commitment_indices_by_job_id(finished_job)
+                .unwrap(),
+            Some(vec![1, 2])
+        );
+        for job in [mixed_job, rolled_back_job] {
+            assert_eq!(
+                ledger_db.get_commitment_indices_by_job_id(job).unwrap(),
+                None
+            );
+            assert!(ledger_db.get_proof_by_job_id(job).unwrap().is_none());
+        }
+
+        // On restart, the prover reschedules in-flight jobs and proves the pending commitments:
+        // only commitment 3 is left to prove again.
+        assert_eq!(ledger_db.reschedule_in_flight_proving_jobs().unwrap(), 0);
+        let pending: Vec<u32> = ledger_db
+            .get_prover_pending_commitments()
+            .unwrap()
+            .iter()
+            .map(|commitment| commitment.index)
+            .collect();
+        assert_eq!(
+            pending,
+            vec![3],
+            "mixed job has proof: {mixed_job_has_proof}"
+        );
+        assert_eq!(ledger_db.get_job_id_by_commitment_index(3).unwrap(), None);
     }
 }

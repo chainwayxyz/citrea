@@ -32,3 +32,4 @@ sov-prover-storage-manager = { path = "../sovereign-sdk/full-node/sov-prover-sto
 sov-rollup-interface = { path = "../../crates/sovereign-sdk/rollup-interface", features = ["testing"] }
 sov-state = { path = "../sovereign-sdk/module-system/sov-state", features = ["native"] }
 tempfile = { workspace = true }
+uuid = { workspace = true }
