@@ -927,7 +927,11 @@ impl<C: sov_modules_api::Context> Evm<C> {
             citrea_spec_id,
             state_overrides.clone(),
             working_set,
-        )?;
+        );
+        // The estimate simulates again, so the block may have been pruned in the meantime.
+        self.check_if_l2_block_pruned(block_num, working_set)
+            .map_err(EthApiError::from)?;
+        let estimated = estimated?;
 
         Ok(AccessListWithGasUsed {
             access_list,
