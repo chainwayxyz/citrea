@@ -213,6 +213,11 @@ impl<C: sov_modules_api::Context> GasPriceOracle<C> {
         // otherwise `newest_block - 2
         // SAFETY: We ensured that block count is capped
         let start_block = end_block_plus_one - block_count;
+        let first_non_genesis = start_block.max(1);
+        if first_non_genesis <= end_block {
+            self.provider
+                .check_if_l2_block_pruned(first_non_genesis, working_set)?;
+        }
 
         // Collect base fees, gas usage ratios and (optionally) reward percentile data
         let mut base_fee_per_gas: Vec<u128> = Vec::new();
@@ -223,14 +228,10 @@ impl<C: sov_modules_api::Context> GasPriceOracle<C> {
             let mut fee_history_cache = self.fee_history_cache.lock();
 
             (
-                fee_history_cache.get_history(start_block, end_block, working_set),
+                fee_history_cache.get_history(start_block, end_block, working_set)?,
                 fee_history_cache.resolution(),
             )
         };
-
-        if fee_entries.len() != block_count as usize {
-            return Err(EthApiError::InvalidBlockRange);
-        }
 
         for entry in &fee_entries {
             base_fee_per_gas.push(entry.base_fee_per_gas as u128);
@@ -292,14 +293,15 @@ impl<C: sov_modules_api::Context> GasPriceOracle<C> {
         let mut results = Vec::new();
         let mut populated_blocks = 0;
 
-        let header_number = header.number;
-
-        // we only check a maximum of 2 * max_block_history, or the number of blocks in the chain
-        let max_blocks = if self.oracle_config.max_block_history * 2 > header_number {
-            header_number
-        } else {
-            self.oracle_config.max_block_history * 2
-        };
+        let last_pruned = working_set
+            .get_last_pruned_l2_height()
+            .map_err(|error| EthApiError::EvmCustom(error.to_string().into()))?
+            .unwrap_or_default();
+        let max_blocks = self
+            .oracle_config
+            .max_block_history
+            .saturating_mul(2)
+            .min(header.number.saturating_sub(last_pruned));
 
         for _ in 0..max_blocks {
             let (parent_hash, block_values) = self
