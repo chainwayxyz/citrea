@@ -2,12 +2,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use citrea_common::backup::BackupManager;
+use citrea_common::utils::shutdown_requested;
 use citrea_common::NodeType;
 use reth_tasks::shutdown::GracefulShutdown;
 use tokio::select;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::broadcast::{self};
-use tracing::{debug, error, instrument};
+use tracing::{debug, error, info, instrument};
 
 use super::Pruner;
 
@@ -94,6 +95,10 @@ impl PrunerService {
                 self.last_pruned_block = cutoff;
                 self.pending_target = None;
                 self.backoff.reset();
+            }
+            Err(_) if shutdown_requested(shutdown) => {
+                // The run resumes from its pending target on the next start.
+                info!("Pruning up to block {} interrupted by shutdown", target);
             }
             Err(e) => {
                 let delay = self.backoff.record_failure(Instant::now());
