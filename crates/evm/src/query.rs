@@ -712,66 +712,66 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let block_num: u64 = block_env.number;
 
-        // Set evm state to block if needed
-        match block_number {
-            BlockNumberOrTag::Pending | BlockNumberOrTag::Latest => {}
-            _ => set_state_to_end_of_evm_block::<C>(block_num, working_set),
-        };
+        self.recheck_pruning(block_num, working_set, |working_set| {
+            // Set evm state to block if needed
+            match block_number {
+                BlockNumberOrTag::Pending | BlockNumberOrTag::Latest => {}
+                _ => set_state_to_end_of_evm_block::<C>(block_num, working_set),
+            };
 
-        let cfg = self
-            .cfg
-            .get(working_set)
-            .expect("EVM chain config should be set");
+            let cfg = self
+                .cfg
+                .get(working_set)
+                .expect("EVM chain config should be set");
 
-        let citrea_spec_id = fork_fn(block_num).spec_id;
-        let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
+            let citrea_spec_id = fork_fn(block_num).spec_id;
+            let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
 
-        let mut cfg_env = get_cfg_env(cfg, evm_spec_id);
+            let mut cfg_env = get_cfg_env(cfg, evm_spec_id);
 
-        let mut evm_db = self.get_db(working_set, citrea_spec_id);
+            let mut evm_db = self.get_db(working_set, citrea_spec_id);
 
-        // The RPC gas cap bounds the transaction gas (in `create_txn_env`), letting a read-only
-        // call run above the real block gas limit up to the cap. `block_env.gas_limit` is left as
-        // the real block gas limit so the `GASLIMIT` opcode still reports the chain's value.
-        let gas_cap = gas_cap.get();
+            // The RPC gas cap bounds the transaction gas (in `create_txn_env`), letting a read-only
+            // call run above the real block gas limit up to the cap. `block_env.gas_limit` is left as
+            // the real block gas limit so the `GASLIMIT` opcode still reports the chain's value.
+            let gas_cap = gas_cap.get();
 
-        if let Some(mut block_overrides) = block_overrides {
-            apply_block_overrides(&mut block_env, &mut block_overrides, &mut evm_db);
-        }
-
-        if let Some(state_overrides) = state_overrides {
-            apply_state_overrides(state_overrides, &mut evm_db)?;
-        }
-        let account = evm_db
-            .basic(request.from.unwrap_or_default())
-            .map_err(EthApiError::from)?
-            .unwrap_or_default();
-        let cap_to_balance = account.balance;
-        let nonce = account.nonce;
-        let chain_id = cfg_env.chain_id();
-
-        let tx_env = prepare_call_env(
-            &block_env,
-            &mut cfg_env,
-            request,
-            cap_to_balance,
-            nonce,
-            chain_id,
-            gas_cap,
-        )?;
-
-        let result = match execute_with_citrea_handler(
-            evm_db, cfg_env, block_env, tx_env, /* l1_fee_rate */ 0,
-        ) {
-            Ok((result, _)) => result.result,
-            Err(err) => {
-                return Err(EthApiError::from(err).into());
+            if let Some(mut block_overrides) = block_overrides {
+                apply_block_overrides(&mut block_env, &mut block_overrides, &mut evm_db);
             }
-        };
 
-        self.check_if_l2_block_pruned(block_num, working_set)
-            .map_err(EthApiError::from)?;
-        Ok(ensure_success::<_, EthApiError>(result)?)
+            if let Some(state_overrides) = state_overrides {
+                apply_state_overrides(state_overrides, &mut evm_db)?;
+            }
+            let account = evm_db
+                .basic(request.from.unwrap_or_default())
+                .map_err(EthApiError::from)?
+                .unwrap_or_default();
+            let cap_to_balance = account.balance;
+            let nonce = account.nonce;
+            let chain_id = cfg_env.chain_id();
+
+            let tx_env = prepare_call_env(
+                &block_env,
+                &mut cfg_env,
+                request,
+                cap_to_balance,
+                nonce,
+                chain_id,
+                gas_cap,
+            )?;
+
+            let result = match execute_with_citrea_handler(
+                evm_db, cfg_env, block_env, tx_env, /* l1_fee_rate */ 0,
+            ) {
+                Ok((result, _)) => result.result,
+                Err(err) => {
+                    return Err(EthApiError::from(err).into());
+                }
+            };
+
+            Ok(ensure_success::<_, EthApiError>(result)?)
+        })
     }
 
     /// Handler for: `eth_blockNumber`
@@ -838,104 +838,100 @@ impl<C: sov_modules_api::Context> Evm<C> {
         };
         let block_num: u64 = block_env.number;
 
-        match block_number {
-            None | Some(BlockNumberOrTag::Pending | BlockNumberOrTag::Latest) => {}
-            _ => set_state_to_end_of_evm_block::<C>(block_num, working_set),
-        };
+        self.recheck_pruning(block_num, working_set, |working_set| {
+            match block_number {
+                None | Some(BlockNumberOrTag::Pending | BlockNumberOrTag::Latest) => {}
+                _ => set_state_to_end_of_evm_block::<C>(block_num, working_set),
+            };
 
-        let cfg = self
-            .cfg
-            .get(working_set)
-            .expect("EVM chain config should be set");
+            let cfg = self
+                .cfg
+                .get(working_set)
+                .expect("EVM chain config should be set");
 
-        let citrea_spec_id = fork_fn(block_num).spec_id;
-        let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
+            let citrea_spec_id = fork_fn(block_num).spec_id;
+            let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
 
-        let mut cfg_env = get_cfg_env(cfg, evm_spec_id);
+            let mut cfg_env = get_cfg_env(cfg, evm_spec_id);
 
-        // we want to disable this in eth_createAccessList, since this is common practice used by
-        // other node impls and providers <https://github.com/foundry-rs/foundry/issues/4388>
-        cfg_env.disable_block_gas_limit = true;
+            // we want to disable this in eth_createAccessList, since this is common practice used by
+            // other node impls and providers <https://github.com/foundry-rs/foundry/issues/4388>
+            cfg_env.disable_block_gas_limit = true;
 
-        // The basefee should be ignored for eth_createAccessList
-        // See:
-        // <https://github.com/ethereum/go-ethereum/blob/8990c92aea01ca07801597b00c0d83d4e2d9b811/internal/ethapi/api.go#L1476-L1476>
-        cfg_env.disable_base_fee = true;
+            // The basefee should be ignored for eth_createAccessList
+            // See:
+            // <https://github.com/ethereum/go-ethereum/blob/8990c92aea01ca07801597b00c0d83d4e2d9b811/internal/ethapi/api.go#L1476-L1476>
+            cfg_env.disable_base_fee = true;
 
-        let mut evm_db = self.get_db(working_set, citrea_spec_id);
+            let mut evm_db = self.get_db(working_set, citrea_spec_id);
 
-        if let Some(ref state_overrides) = state_overrides {
-            apply_state_overrides(state_overrides.clone(), &mut evm_db)?;
-        }
-
-        let from = request.from.unwrap_or_default();
-        let account = evm_db
-            .basic(from)
-            .map_err(EthApiError::from)?
-            .unwrap_or_default();
-
-        let nonce = request.nonce.unwrap_or(account.nonce);
-        let chain_id = cfg_env.chain_id();
-
-        let tx_env = create_txn_env(
-            &block_env,
-            request.clone(),
-            Some(account.balance),
-            nonce,
-            chain_id,
-            // eth_createAccessList stays bounded by the block gas limit, not the RPC gas cap
-            0,
-        )?;
-
-        // can consume the list since we're not using the request anymore
-        let access_list = request.access_list.take().unwrap_or_default();
-
-        let mut inspector = AccessListInspector::new(access_list);
-
-        let (result, _) = inspect_with_citrea_handler(
-            evm_db,
-            cfg_env.clone(),
-            block_env.clone(),
-            tx_env,
-            /* l1_fee_rate */ 0,
-            &mut inspector,
-        )
-        .map_err(EthApiError::from)?;
-
-        self.check_if_l2_block_pruned(block_num, working_set)
-            .map_err(EthApiError::from)?;
-        match result.result {
-            ExecutionResult::Halt { reason, .. } => Err(match reason {
-                HaltReason::NonceOverflow => RpcInvalidTransactionError::NonceMaxValue,
-                halt => RpcInvalidTransactionError::EvmHalt(halt),
-            }),
-            ExecutionResult::Revert { output, .. } => {
-                Err(RpcInvalidTransactionError::Revert(RevertError::new(output)))
+            if let Some(ref state_overrides) = state_overrides {
+                apply_state_overrides(state_overrides.clone(), &mut evm_db)?;
             }
-            ExecutionResult::Success { .. } => Ok(()),
-        }?;
 
-        let access_list = inspector.into_access_list();
+            let from = request.from.unwrap_or_default();
+            let account = evm_db
+                .basic(from)
+                .map_err(EthApiError::from)?
+                .unwrap_or_default();
 
-        request.access_list = Some(access_list.clone());
+            let nonce = request.nonce.unwrap_or(account.nonce);
+            let chain_id = cfg_env.chain_id();
 
-        let estimated = self.estimate_gas_with_env(
-            request,
-            l1_fee_rate,
-            block_env.clone(),
-            cfg_env,
-            citrea_spec_id,
-            state_overrides.clone(),
-            working_set,
-        );
-        // The estimate simulates again, so the block may have been pruned in the meantime.
-        self.check_if_l2_block_pruned(block_num, working_set)
+            let tx_env = create_txn_env(
+                &block_env,
+                request.clone(),
+                Some(account.balance),
+                nonce,
+                chain_id,
+                // eth_createAccessList stays bounded by the block gas limit, not the RPC gas cap
+                0,
+            )?;
+
+            // can consume the list since we're not using the request anymore
+            let access_list = request.access_list.take().unwrap_or_default();
+
+            let mut inspector = AccessListInspector::new(access_list);
+
+            let (result, _) = inspect_with_citrea_handler(
+                evm_db,
+                cfg_env.clone(),
+                block_env.clone(),
+                tx_env,
+                /* l1_fee_rate */ 0,
+                &mut inspector,
+            )
             .map_err(EthApiError::from)?;
-        let estimated = estimated?;
 
-        Ok(AccessListWithGasUsed {
-            access_list,
-            gas_used: gas_limit_to_return(estimated),
+            match result.result {
+                ExecutionResult::Halt { reason, .. } => Err(match reason {
+                    HaltReason::NonceOverflow => RpcInvalidTransactionError::NonceMaxValue,
+                    halt => RpcInvalidTransactionError::EvmHalt(halt),
+                }),
+                ExecutionResult::Revert { output, .. } => {
+                    Err(RpcInvalidTransactionError::Revert(RevertError::new(output)))
+                }
+                ExecutionResult::Success { .. } => Ok(()),
+            }?;
+
+            let access_list = inspector.into_access_list();
+
+            request.access_list = Some(access_list.clone());
+
+            let estimated = self.estimate_gas_with_env(
+                request,
+                l1_fee_rate,
+                block_env.clone(),
+                cfg_env,
+                citrea_spec_id,
+                state_overrides.clone(),
+                working_set,
+            )?;
+
+            Ok(AccessListWithGasUsed {
+                access_list,
+                gas_used: gas_limit_to_return(estimated),
+            })
         })
     }
 
@@ -972,35 +968,34 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 )
             }
         };
-        // Set evm state to block if needed
         let block_num = block_env.number;
-        match block_number {
-            None | Some(BlockNumberOrTag::Pending | BlockNumberOrTag::Latest) => {}
-            _ => set_state_to_end_of_evm_block::<C>(block_num, working_set),
-        };
+        self.recheck_pruning(block_num, working_set, |working_set| {
+            // Set evm state to block if needed
+            match block_number {
+                None | Some(BlockNumberOrTag::Pending | BlockNumberOrTag::Latest) => {}
+                _ => set_state_to_end_of_evm_block::<C>(block_num, working_set),
+            };
 
-        let cfg = self
-            .cfg
-            .get(working_set)
-            .expect("EVM chain config should be set");
+            let cfg = self
+                .cfg
+                .get(working_set)
+                .expect("EVM chain config should be set");
 
-        let citrea_spec_id = fork_fn(block_num).spec_id;
-        let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
+            let citrea_spec_id = fork_fn(block_num).spec_id;
+            let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
 
-        let cfg_env = get_cfg_env(cfg, evm_spec_id);
+            let cfg_env = get_cfg_env(cfg, evm_spec_id);
 
-        let result = self.estimate_gas_with_env(
-            request,
-            l1_fee_rate,
-            block_env,
-            cfg_env,
-            citrea_spec_id,
-            state_overrides,
-            working_set,
-        );
-        self.check_if_l2_block_pruned(block_num, working_set)
-            .map_err(EthApiError::from)?;
-        result
+            self.estimate_gas_with_env(
+                request,
+                l1_fee_rate,
+                block_env,
+                cfg_env,
+                citrea_spec_id,
+                state_overrides,
+                working_set,
+            )
+        })
     }
 
     /// Handler for: `eth_estimateGas`
@@ -1551,83 +1546,83 @@ impl<C: sov_modules_api::Context> Evm<C> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(EthApiError::from)?;
 
-        // set state to end of the previous block
-        set_state_to_end_of_evm_block::<C>(parent_block_number, working_set);
-        // the begin hook of this block sets the parent hash, which the end-of-previous-block state lacks
-        let parent_block_hash = &sealed_block.header.parent_hash;
-        self.blockhash_set(parent_block_number, parent_block_hash, working_set);
+        self.recheck_pruning(parent_block_number, working_set, |working_set| {
+            // set state to end of the previous block
+            set_state_to_end_of_evm_block::<C>(parent_block_number, working_set);
+            // the begin hook of this block sets the parent hash, which the end-of-previous-block state lacks
+            let parent_block_hash = &sealed_block.header.parent_hash;
+            self.blockhash_set(parent_block_number, parent_block_hash, working_set);
 
-        let citrea_spec_id = fork_fn(block_number).spec_id;
-        let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
+            let citrea_spec_id = fork_fn(block_number).spec_id;
+            let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
 
-        let block_env = sealed_block_to_block_env(&sealed_block.header);
-        let cfg = self
-            .cfg
-            .get(working_set)
-            .expect("EVM chain config should be set");
+            let block_env = sealed_block_to_block_env(&sealed_block.header);
+            let cfg = self
+                .cfg
+                .get(working_set)
+                .expect("EVM chain config should be set");
 
-        let cfg_env = get_cfg_env(cfg, evm_spec_id);
-        let l1_fee_rate = sealed_block.l1_fee_rate;
+            let cfg_env = get_cfg_env(cfg, evm_spec_id);
+            let l1_fee_rate = sealed_block.l1_fee_rate;
 
-        // One budget for the whole request. When the request wants the whole block (`stop_at` is
-        // `None`) every transaction is traced and the traces are retained together until the
-        // response is built, so the budget is shared across them. When the request wants a single
-        // transaction (`stop_at` is `Some`) only that transaction is traced; the transactions
-        // before it are executed to advance state, not traced, so they cost nothing against the
-        // budget. Tracing the prefix would charge the target's budget for traces that are thrown
-        // away, and could make a late transaction in a busy block permanently untraceable.
-        let usage = TraceMemoryUsage::new(memory_limit_mb);
+            // One budget for the whole request. When the request wants the whole block (`stop_at` is
+            // `None`) every transaction is traced and the traces are retained together until the
+            // response is built, so the budget is shared across them. When the request wants a single
+            // transaction (`stop_at` is `Some`) only that transaction is traced; the transactions
+            // before it are executed to advance state, not traced, so they cost nothing against the
+            // budget. Tracing the prefix would charge the target's budget for traces that are thrown
+            // away, and could make a late transaction in a busy block permanently untraceable.
+            let usage = TraceMemoryUsage::new(memory_limit_mb);
 
-        // TODO: Convert below steps to blocking task like in reth after implementing the semaphores
-        let mut traces = Vec::new();
-        let mut transactions = block_txs.into_iter().enumerate().peekable();
-        let target = stop_at.unwrap_or(usize::MAX);
-        while let Some((index, tx)) = transactions.next() {
-            // Trace every transaction for a whole-block request, otherwise only the requested one.
-            let trace_this = stop_at.is_none() || index == target;
+            // TODO: Convert below steps to blocking task like in reth after implementing the semaphores
+            let mut traces = Vec::new();
+            let mut transactions = block_txs.into_iter().enumerate().peekable();
+            let target = stop_at.unwrap_or(usize::MAX);
+            while let Some((index, tx)) = transactions.next() {
+                // Trace every transaction for a whole-block request, otherwise only the requested one.
+                let trace_this = stop_at.is_none() || index == target;
 
-            let state_changes = if trace_this {
-                let mut evm_db = self.get_db(working_set, citrea_spec_id);
-                let (trace, state_changes) = trace_transaction(
-                    opts.clone().unwrap_or_default(),
-                    cfg_env.clone(),
-                    block_env.clone(),
-                    create_tx_env(&tx),
-                    tx.hash(),
-                    &mut evm_db,
-                    l1_fee_rate,
-                    &usage,
-                )?;
-                traces.push(TraceResult::new_success(trace, Some(*tx.hash())));
-                state_changes
-            } else {
-                // Execute without an inspector: this transaction is only a step toward the state
-                // the requested transaction runs against, and its trace is never returned.
-                let evm_db = self.get_db(working_set, citrea_spec_id);
-                let (result_and_state, _tx_info) = execute_with_citrea_handler(
-                    evm_db,
-                    cfg_env.clone(),
-                    block_env.clone(),
-                    create_tx_env(&tx),
-                    l1_fee_rate,
-                )
-                .map_err(EthApiError::from)?;
-                result_and_state.state
-            };
+                let state_changes = if trace_this {
+                    let mut evm_db = self.get_db(working_set, citrea_spec_id);
+                    let (trace, state_changes) = trace_transaction(
+                        opts.clone().unwrap_or_default(),
+                        cfg_env.clone(),
+                        block_env.clone(),
+                        create_tx_env(&tx),
+                        tx.hash(),
+                        &mut evm_db,
+                        l1_fee_rate,
+                        &usage,
+                    )?;
+                    traces.push(TraceResult::new_success(trace, Some(*tx.hash())));
+                    state_changes
+                } else {
+                    // Execute without an inspector: this transaction is only a step toward the state
+                    // the requested transaction runs against, and its trace is never returned.
+                    let evm_db = self.get_db(working_set, citrea_spec_id);
+                    let (result_and_state, _tx_info) = execute_with_citrea_handler(
+                        evm_db,
+                        cfg_env.clone(),
+                        block_env.clone(),
+                        create_tx_env(&tx),
+                        l1_fee_rate,
+                    )
+                    .map_err(EthApiError::from)?;
+                    result_and_state.state
+                };
 
-            if index == target {
-                break;
+                if index == target {
+                    break;
+                }
+
+                if transactions.peek().is_some() {
+                    // apply this transaction's state changes before running the next one
+                    let mut evm_db = self.get_db(working_set, citrea_spec_id);
+                    evm_db.commit(state_changes);
+                }
             }
-
-            if transactions.peek().is_some() {
-                // apply this transaction's state changes before running the next one
-                let mut evm_db = self.get_db(working_set, citrea_spec_id);
-                evm_db.commit(state_changes);
-            }
-        }
-        self.check_if_l2_block_pruned(parent_block_number, working_set)
-            .map_err(EthApiError::from)?;
-        Ok(traces)
+            Ok(traces)
+        })
     }
 
     /// [`Self::debug_trace_call_with_gas_cap`] with the default gas cap. Test-only, so production
@@ -1691,86 +1686,86 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let block_num = block_env.number;
 
-        // Set evm state to block if needed
-        match block_number {
-            BlockNumberOrTag::Pending | BlockNumberOrTag::Latest => {}
-            _ => set_state_to_end_of_evm_block::<C>(block_num, working_set),
-        };
+        self.recheck_pruning(block_num, working_set, |working_set| {
+            // Set evm state to block if needed
+            match block_number {
+                BlockNumberOrTag::Pending | BlockNumberOrTag::Latest => {}
+                _ => set_state_to_end_of_evm_block::<C>(block_num, working_set),
+            };
 
-        let citrea_spec_id = fork_from_block_number(block_num).spec_id;
-        let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
+            let citrea_spec_id = fork_from_block_number(block_num).spec_id;
+            let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
 
-        let cfg = self
-            .cfg
-            .get(working_set)
-            .expect("EVM chain config should be set");
+            let cfg = self
+                .cfg
+                .get(working_set)
+                .expect("EVM chain config should be set");
 
-        let mut cfg_env = get_cfg_env(cfg, evm_spec_id);
+            let mut cfg_env = get_cfg_env(cfg, evm_spec_id);
 
-        let l1_fee_block_num = match block_number {
-            // use l1 fee rate of latest block for pending block
-            BlockNumberOrTag::Pending => BlockNumberOrTag::Latest,
-            _ => block_number,
-        };
-        let l1_fee_block = self
-            .get_sealed_block_by_number(Some(l1_fee_block_num), working_set, ledger_db)?
-            .ok_or_else(|| EthApiError::HeaderNotFound(block_id.unwrap()))?;
-        let l1_fee_rate = l1_fee_block.l1_fee_rate;
+            let l1_fee_block_num = match block_number {
+                // use l1 fee rate of latest block for pending block
+                BlockNumberOrTag::Pending => BlockNumberOrTag::Latest,
+                _ => block_number,
+            };
+            let l1_fee_block = self
+                .get_sealed_block_by_number(Some(l1_fee_block_num), working_set, ledger_db)?
+                .ok_or_else(|| EthApiError::HeaderNotFound(block_id.unwrap()))?;
+            let l1_fee_rate = l1_fee_block.l1_fee_rate;
 
-        let mut evm_db = self.get_db(working_set, citrea_spec_id);
+            let mut evm_db = self.get_db(working_set, citrea_spec_id);
 
-        let GethDebugTracingCallOptions {
-            tracing_options,
-            state_overrides,
-            block_overrides,
-        } = opts.unwrap_or_default();
+            let GethDebugTracingCallOptions {
+                tracing_options,
+                state_overrides,
+                block_overrides,
+            } = opts.unwrap_or_default();
 
-        // Apply state overrides before create_txn_env so that balance overrides
-        // are reflected in gas allowance calculation (issue #3135).
-        if let Some(state_overrides) = state_overrides {
-            apply_state_overrides(state_overrides, &mut evm_db)?;
-        }
+            // Apply state overrides before create_txn_env so that balance overrides
+            // are reflected in gas allowance calculation (issue #3135).
+            if let Some(state_overrides) = state_overrides {
+                apply_state_overrides(state_overrides, &mut evm_db)?;
+            }
 
-        // The RPC gas cap bounds the transaction gas (in `create_txn_env`), letting a read-only
-        // call run above the real block gas limit up to the cap. `block_env.gas_limit` is left as
-        // the real block gas limit so the `GASLIMIT` opcode still reports the chain's value.
-        let gas_cap = gas_cap.get();
+            // The RPC gas cap bounds the transaction gas (in `create_txn_env`), letting a read-only
+            // call run above the real block gas limit up to the cap. `block_env.gas_limit` is left as
+            // the real block gas limit so the `GASLIMIT` opcode still reports the chain's value.
+            let gas_cap = gas_cap.get();
 
-        if let Some(mut block_overrides) = block_overrides {
-            apply_block_overrides(&mut block_env, &mut block_overrides, &mut evm_db);
-        }
+            if let Some(mut block_overrides) = block_overrides {
+                apply_block_overrides(&mut block_env, &mut block_overrides, &mut evm_db);
+            }
 
-        let from = request.from.unwrap_or_default();
-        let account = evm_db
-            .basic(from)
-            .map_err(EthApiError::from)?
-            .unwrap_or_default();
+            let from = request.from.unwrap_or_default();
+            let account = evm_db
+                .basic(from)
+                .map_err(EthApiError::from)?
+                .unwrap_or_default();
 
-        let nonce = request.nonce.unwrap_or(account.nonce);
-        let chain_id = cfg_env.chain_id();
+            let nonce = request.nonce.unwrap_or(account.nonce);
+            let chain_id = cfg_env.chain_id();
 
-        // create tx env
-        let tx_env = prepare_call_env(
-            &block_env,
-            &mut cfg_env,
-            request,
-            account.balance,
-            nonce,
-            chain_id,
-            gas_cap,
-        )?;
-        let trace = trace_call(
-            tracing_options,
-            cfg_env,
-            block_env,
-            tx_env,
-            &mut evm_db,
-            l1_fee_rate,
-            &TraceMemoryUsage::new(memory_limit_mb),
-        )?;
-        self.check_if_l2_block_pruned(block_num, working_set)
-            .map_err(EthApiError::from)?;
-        Ok(trace)
+            // create tx env
+            let tx_env = prepare_call_env(
+                &block_env,
+                &mut cfg_env,
+                request,
+                account.balance,
+                nonce,
+                chain_id,
+                gas_cap,
+            )?;
+            let trace = trace_call(
+                tracing_options,
+                cfg_env,
+                block_env,
+                tx_env,
+                &mut evm_db,
+                l1_fee_rate,
+                &TraceMemoryUsage::new(memory_limit_mb),
+            )?;
+            Ok(trace)
+        })
     }
 
     /// https://github.com/paradigmxyz/reth/blob/8892d04a88365ba507f28c3314d99a6b54735d3f/crates/rpc/rpc/src/eth/filter.rs#L349
@@ -2159,6 +2154,21 @@ impl<C: sov_modules_api::Context> Evm<C> {
         self.check_if_l2_block_pruned(block_num, working_set)?;
         set_state_to_end_of_evm_block::<C>(block_num, working_set);
         Ok(Some(block_num))
+    }
+
+    /// Runs `read` on the state at `block_number`, then returns `StateAtBlockPruned` instead of
+    /// its result if pruning reached the block in the meantime. A read of half-pruned state can
+    /// succeed with wrong data or fail in a misleading way, such as an account without balance.
+    fn recheck_pruning<T>(
+        &self,
+        block_number: u64,
+        working_set: &mut WorkingSet<C::Storage>,
+        read: impl FnOnce(&mut WorkingSet<C::Storage>) -> RpcResult<T>,
+    ) -> RpcResult<T> {
+        let result = read(working_set);
+        self.check_if_l2_block_pruned(block_number, working_set)
+            .map_err(EthApiError::from)?;
+        result
     }
 
     /// Returns `ProviderError::StateAtBlockPruned` if the state at the given block number is pruned
