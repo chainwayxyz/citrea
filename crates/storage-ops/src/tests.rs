@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::Duration;
 
+use citrea_common::backup::BackupManager;
 use citrea_common::{NodeType, PruningConfig};
 use jmt::storage::TreeWriter;
 use jmt::KeyHash;
@@ -51,7 +52,8 @@ async fn test_pruning_simple_run() {
             Arc::new(state_db),
             Arc::new(native_db),
         );
-        let pruner_service = PrunerService::new(pruner, 0, receiver).unwrap();
+        let backup_manager = Arc::new(BackupManager::new(NodeType::Sequencer, None, None));
+        let pruner_service = PrunerService::new(pruner, 0, receiver, backup_manager).unwrap();
 
         task_executor.spawn_with_graceful_shutdown_signal(|shutdown| {
             pruner_service.run(NodeType::Sequencer, shutdown)
@@ -123,7 +125,8 @@ async fn test_pruning_resumes_after_a_database_fails() {
         native_db.clone(),
     );
     let (_sender, receiver) = broadcast::channel(1);
-    let service = PrunerService::new(pruner, 5, receiver).unwrap();
+    let backup_manager = Arc::new(BackupManager::new(NodeType::FullNode, None, None));
+    let service = PrunerService::new(pruner, 5, receiver, backup_manager).unwrap();
     let task_manager = TaskManager::current();
     task_manager
         .executor()

@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use citrea_common::backup::BackupManager;
 use citrea_common::NodeType;
 use reth_tasks::shutdown::GracefulShutdown;
 use tokio::select;
@@ -12,6 +15,7 @@ pub struct PrunerService {
     /// The persisted pruning cutoff.
     last_pruned_block: u64,
     pending_target: Option<u64>,
+    backup_manager: Arc<BackupManager>,
     /// A channel receiver which gets notified of new L2 blocks.
     l2_receiver: broadcast::Receiver<u64>,
 }
@@ -21,6 +25,7 @@ impl PrunerService {
         pruner: Pruner,
         last_pruned_block: u64,
         l2_receiver: broadcast::Receiver<u64>,
+        backup_manager: Arc<BackupManager>,
     ) -> anyhow::Result<Self> {
         let pending_target = pruner.pending_target()?;
         Ok(Self {
@@ -28,10 +33,17 @@ impl PrunerService {
             last_pruned_block,
             pending_target,
             l2_receiver,
+            backup_manager,
         })
     }
 
     async fn prune_to(&mut self, node_type: NodeType, target: u64, shutdown: &GracefulShutdown) {
+        let _permit = select! {
+            biased;
+            _ = shutdown.clone() => return,
+            permit = self.backup_manager.start_pruning() => permit,
+        };
+
         self.pending_target = Some(target);
         match self
             .pruner

@@ -258,7 +258,12 @@ where
                 storage_manager.get_native_db_handle(),
             );
 
-            PrunerService::new(pruner, last_pruned_block, l2_block_tx.subscribe())
+            PrunerService::new(
+                pruner,
+                last_pruned_block,
+                l2_block_tx.subscribe(),
+                backup_manager.clone(),
+            )
         })
         .transpose()?;
 
