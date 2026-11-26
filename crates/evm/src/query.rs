@@ -1531,17 +1531,20 @@ impl<C: sov_modules_api::Context> Evm<C> {
         if tx_range.is_empty() {
             return Ok(Vec::new());
         }
-        let block_txs: Vec<Recovered<TransactionSigned>> = tx_range
+        let parent_block_number = block_number - 1;
+        self.check_if_l2_block_pruned(parent_block_number, working_set)
+            .map_err(EthApiError::from)?;
+        let block_txs = tx_range
             .clone()
             .map(|id| {
                 self.transactions
                     .get(id as usize, &mut working_set.accessory_state())
-                    .expect("Transaction must be set")
-                    .into()
+                    .map(Recovered::<TransactionSigned>::from)
+                    .ok_or(ProviderError::BlockBodyIndicesNotFound(block_number))
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(EthApiError::from)?;
 
-        let parent_block_number = block_number - 1;
         // set state to end of the previous block
         set_state_to_end_of_evm_block::<C>(parent_block_number, working_set);
         // the begin hook of this block sets the parent hash, which the end-of-previous-block state lacks
@@ -1616,6 +1619,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 evm_db.commit(state_changes);
             }
         }
+        self.check_if_l2_block_pruned(parent_block_number, working_set)
+            .map_err(EthApiError::from)?;
         Ok(traces)
     }
 

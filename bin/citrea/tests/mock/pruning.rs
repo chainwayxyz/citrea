@@ -276,6 +276,8 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     let addr = Address::from_str("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92265").unwrap();
     let mut transactions = BTreeMap::new();
     let mut block_hashes = BTreeMap::new();
+    let rpc =
+        HttpClientBuilder::default().build(format!("http://{}", full_node_test_client.rpc_addr))?;
 
     for i in 1..=50 {
         // send one ether to some address
@@ -300,6 +302,19 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
                 .hash;
             block_hashes.insert(i, block_hash);
 
+            if i == 20 {
+                wait_for_l2_block(&full_node_test_client, i, None).await;
+                rpc.request::<Value, _>("eth_feeHistory", rpc_params!["0x1", "0x14"])
+                    .await
+                    .unwrap();
+                rpc.request::<Value, _>(
+                    "debug_traceBlockByNumber",
+                    rpc_params!["0x14", json!({ "tracer": "noopTracer" })],
+                )
+                .await
+                .unwrap();
+            }
+
             da_service.publish_test_block().await.unwrap();
 
             wait_for_l1_block(&da_service, 3 + (i / 5), None).await;
@@ -312,11 +327,26 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     // Wait for pruning to complete
     tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
 
-    let rpc =
-        HttpClientBuilder::default().build(format!("http://{}", full_node_test_client.rpc_addr))?;
     for number in [5, 20] {
         assert_pruned_block_requests(&rpc, number, block_hashes[&number], transactions[&number])
             .await;
+    }
+
+    for (count, end) in [("0x1", "0x14"), ("0x2", "0x15")] {
+        assert_rpc_error(
+            rpc.request("eth_feeHistory", rpc_params![count, end]).await,
+            "state at block #20 is pruned",
+        );
+    }
+    for number in ["0x14", "0x15"] {
+        assert_rpc_error(
+            rpc.request(
+                "debug_traceBlockByNumber",
+                rpc_params![number, json!({ "tracer": "noopTracer" })],
+            )
+            .await,
+            "state at block #20 is pruned",
+        );
     }
 
     let genesis = seq_test_client
