@@ -12,7 +12,7 @@ use sov_db::rocks_db_config::RocksdbConfig;
 use sov_db::schema::tables::{
     CommitmentsByNumber, JmtValues, L2BlockByHash, L2BlockByNumber, L2RangeByL1Height, L2Witness,
     LightClientProofBySlotNumber, ModuleAccessoryState, ProofsBySlotNumber, ProofsBySlotNumberV2,
-    ProverStateDiffs, SlotByHash, VerifiedBatchProofsBySlotNumber,
+    ProverStateDiffs, ShortHeaderProofBySlotHash, SlotByHash, VerifiedBatchProofsBySlotNumber,
 };
 use sov_db::schema::types::l2_block::{StoredL2Block, StoredTransaction};
 use sov_db::schema::types::light_client_proof::{
@@ -595,6 +595,41 @@ pub fn test_pruning_ledger_db_fullnode_slots() {
         .is_none());
     assert!(ledger_db
         .get::<VerifiedBatchProofsBySlotNumber>(&SlotNumber(20))
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn test_pruning_ledger_slots_with_unordered_hashes() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let rocksdb_config = RocksdbConfig::new(tmpdir.path(), None, None);
+    let ledger_db = LedgerDB::with_config(&rocksdb_config).unwrap().inner();
+    prepare_slots_data(&ledger_db);
+
+    let recent_hash = [0; 32];
+    let old_hash = [255; 32];
+    for (hash, slot) in [(recent_hash, SlotNumber(20)), (old_hash, SlotNumber(2))] {
+        ledger_db.put::<SlotByHash>(&hash, &slot).unwrap();
+        ledger_db
+            .put::<ShortHeaderProofBySlotHash>(&hash, &vec![1])
+            .unwrap();
+    }
+
+    prune_ledger_db(NodeType::FullNode, ledger_db.clone(), 10, None).unwrap();
+
+    assert_eq!(ledger_db.get::<SlotByHash>(&old_hash).unwrap(), None);
+    assert_eq!(
+        ledger_db
+            .get::<ShortHeaderProofBySlotHash>(&old_hash)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        ledger_db.get::<SlotByHash>(&recent_hash).unwrap(),
+        Some(SlotNumber(20))
+    );
+    assert!(ledger_db
+        .get::<ShortHeaderProofBySlotHash>(&recent_hash)
         .unwrap()
         .is_some());
 }

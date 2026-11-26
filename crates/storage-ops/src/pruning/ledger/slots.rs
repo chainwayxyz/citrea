@@ -20,14 +20,13 @@ pub(crate) fn prune_slots(
 
     let mut batch = SchemaBatch::new();
     let mut deleted = 0;
+    let mut last_pruned_slot = None;
     for record in slots_to_l2_range {
         if shutdown_signal.is_some_and(shutdown_requested) {
             anyhow::bail!("Shutting down pruner");
         }
 
-        let Ok(record) = record else {
-            continue;
-        };
+        let record = record?;
 
         let slot_height = record.key;
         let slot_range = record.value;
@@ -48,6 +47,11 @@ pub(crate) fn prune_slots(
             batch.delete::<LightClientProofBySlotNumber>(&slot_height)?;
         }
 
+        last_pruned_slot = Some(slot_height);
+        deleted += 1;
+    }
+
+    if let Some(slot_height) = last_pruned_slot {
         if !matches!(node_type, NodeType::Sequencer) {
             prune_slot_by_hash(
                 node_type,
@@ -66,8 +70,6 @@ pub(crate) fn prune_slots(
                 shutdown_signal,
             )?;
         }
-
-        deleted += 1;
     }
 
     ledger_db.write_schemas(batch)?;
@@ -91,12 +93,11 @@ fn prune_slot_by_hash(
             anyhow::bail!("Shutting down pruner");
         }
 
-        let Ok(record) = record else {
-            continue;
-        };
+        let record = record?;
 
+        // SlotByHash is ordered by hash, so later entries can still refer to older slots.
         if record.value > slot_number {
-            break;
+            continue;
         }
 
         if !matches!(node_type, NodeType::LightClientProver) {
@@ -127,9 +128,7 @@ fn prune_verified_proofs_by_slot_number(
             anyhow::bail!("Shutting down pruner");
         }
 
-        let Ok(record) = record else {
-            continue;
-        };
+        let record = record?;
 
         if record.key > slot_number {
             break;
