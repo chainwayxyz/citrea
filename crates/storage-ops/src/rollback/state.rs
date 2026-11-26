@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use jmt::storage::Node;
@@ -14,12 +15,12 @@ pub(crate) fn rollback_state_db(
         target_version
     );
 
-    let mut indices =
+    let mut nodes =
         state_db.iter_with_direction::<JmtNodes>(Default::default(), ScanDirection::Backward)?;
 
-    indices.seek_to_last();
+    nodes.seek_to_last();
 
-    let mut iter = indices.peekable();
+    let mut iter = nodes.peekable();
 
     let last_version = match iter.peek() {
         Some(Ok(node)) => node.key.version() + 1,
@@ -30,34 +31,63 @@ pub(crate) fn rollback_state_db(
         }
     };
 
-    let mut deletions = 0;
-
-    let mut batch = SchemaBatch::new();
+    // Collect every key written after the target version. Inserts and updates create a leaf at
+    // the version they happen, and updates and deletions mark the key's previous leaf stale. A
+    // deletion creates no leaf but still stores an empty value, which would shadow the key's value
+    // once the replayed branch reaches that version.
+    let mut key_hashes = BTreeSet::new();
     for node in iter {
         let node = node?;
 
-        let node_key = node.key;
-        let node_value = node.value;
-
         // Exit loop if we go down below the target block
-        if node_key.version() <= target_version {
+        if node.key.version() <= target_version {
             break;
         }
 
-        let key_hash = match node_value {
-            Node::Null | Node::Internal(_) => {
-                continue;
-            }
-            Node::Leaf(leaf) => leaf.key_hash(),
-        };
+        if let Node::Leaf(leaf) = node.value {
+            key_hashes.insert(leaf.key_hash().0);
+        }
+    }
 
+    let mut stale_indices =
+        state_db.iter_with_direction::<StaleNodes>(Default::default(), ScanDirection::Backward)?;
+    stale_indices.seek_to_last();
+
+    for index in stale_indices {
+        let index = index?.key;
+
+        if index.stale_since_version <= target_version {
+            break;
+        }
+
+        let node = state_db
+            .get::<JmtNodes>(&index.node_key)?
+            .ok_or_else(|| anyhow::anyhow!("Missing stale JMT node {:?}", index.node_key))?;
+        if let Node::Leaf(leaf) = node {
+            key_hashes.insert(leaf.key_hash().0);
+        }
+    }
+
+    let mut deletions = 0;
+
+    let mut batch = SchemaBatch::new();
+    for key_hash in key_hashes {
         let key_preimage = state_db
-            .get::<KeyHashToKey>(&key_hash.0)?
+            .get::<KeyHashToKey>(&key_hash)?
             .ok_or_else(|| anyhow::anyhow!("Missing preimage for JMT key hash {key_hash:?}"))?;
 
-        batch.delete::<JmtValues>(&(key_preimage, node_key.version()))?;
+        let mut values = state_db.iter::<JmtValues>()?;
+        values.seek(&(key_preimage.as_slice(), target_version + 1))?;
 
-        deletions += 2;
+        for value in values {
+            let (key, version) = value?.key;
+            if key != key_preimage {
+                break;
+            }
+
+            batch.delete::<JmtValues>(&(key, version))?;
+            deletions += 1;
+        }
     }
 
     state_db.write_schemas(batch)?;
@@ -88,7 +118,7 @@ pub(crate) fn rollback_state_db(
 
     state_db.flush()?;
 
-    info!("Rolled back {} records from state DB", deletions);
+    info!("Rolled back {} JMT values from state DB", deletions);
 
     Ok(())
 }

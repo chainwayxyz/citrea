@@ -600,3 +600,43 @@ async fn test_pruning_after_state_rollback_keeps_canonical_nodes() {
         .expect("B2 must still be reachable after pruning");
     assert_eq!(value, Some(b"2".to_vec()));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_state_rollback_removes_values_of_deleted_keys() {
+    let k = KeyHash([0x10; 32]);
+    let a = KeyHash([0x20; 32]);
+
+    let dbs = TestDbs::open();
+    dbs.commit_state_version(0, &[]);
+    dbs.commit_state_version(1, &[(k, b"k", Some(b"1"))]);
+    for version in 2..=10u64 {
+        let value = version.to_be_bytes();
+        dbs.commit_state_version(version, &[(a, b"a", Some(&value))]);
+    }
+
+    // The abandoned branch deletes K, then deletes it again while it is already absent. Neither
+    // deletion creates a JMT leaf, but both store an empty value for K.
+    dbs.commit_state_version(11, &[(k, b"k", None)]);
+    dbs.commit_state_version(12, &[(k, b"k", None)]);
+
+    // Roll back to L2 block 9, i.e. state version 10.
+    dbs.rollback()
+        .execute(NodeType::FullNode, Some(9), None, None)
+        .await
+        .unwrap();
+
+    // The canonical branch does not touch K.
+    for version in 11..=13u64 {
+        let value = version.to_be_bytes();
+        dbs.commit_state_version(version, &[(a, b"a", Some(&value))]);
+    }
+
+    let state = StateDB::new(dbs.state.clone());
+    for version in 10..=13 {
+        assert_eq!(
+            state.get_value_option_by_key(version, b"k").unwrap(),
+            Some(b"1".to_vec()),
+            "version {version}"
+        );
+    }
+}
