@@ -472,6 +472,67 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pending_rpc_with_pruning_distance_one() -> anyhow::Result<()> {
+    citrea::initialize_logging(tracing::Level::INFO);
+    let dir = tempdir_with_children(&["DA", "sequencer", "full-node"]);
+    let da_path = dir.path().join("DA");
+    let da_service = MockDaService::new(MockAddress::default(), &da_path);
+    for _ in 0..3 {
+        da_service.publish_test_block().await?;
+    }
+
+    let (sequencer, full_node, seq_task, full_node_task, _) = initialize_test(TestConfig {
+        da_path,
+        sequencer_path: dir.path().join("sequencer"),
+        fullnode_path: dir.path().join("full-node"),
+        pruning_config: Some(PruningConfig { distance: 1 }),
+        ..Default::default()
+    })
+    .await;
+
+    sequencer.spam_publish_batch_request().await?;
+    sequencer.spam_publish_batch_request().await?;
+    wait_for_l2_block(&full_node, 2, None).await;
+
+    let parent_hash = sequencer
+        .eth_get_block_by_number(Some(BlockNumberOrTag::Number(1)))
+        .await
+        .header
+        .hash;
+    let rpc = HttpClientBuilder::default().build(format!("http://{}", full_node.rpc_addr))?;
+    tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+        loop {
+            let result = rpc
+                .request::<Value, _>("eth_getBlockByHash", rpc_params![parent_hash, false])
+                .await;
+            match result {
+                Ok(Value::Null) => break,
+                Ok(_) | Err(Error::Call(_)) => {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(20)).await
+                }
+                Err(error) => panic!("could not query parent: {error}"),
+            }
+        }
+    })
+    .await?;
+
+    let head = full_node
+        .eth_get_block_by_number(Some(BlockNumberOrTag::Latest))
+        .await;
+    let pending = full_node
+        .eth_get_block_by_number(Some(BlockNumberOrTag::Pending))
+        .await;
+    assert_eq!(pending.header.number, head.header.number + 1);
+    assert_eq!(pending.header.timestamp, head.header.timestamp + 2);
+    rpc.request::<U256, _>("eth_gasPrice", rpc_params![])
+        .await?;
+
+    seq_task.graceful_shutdown();
+    full_node_task.graceful_shutdown();
+    Ok(())
+}
+
 /// Test that delayed commitment verification works after pruning.
 ///
 /// This ensures that pruning doesn't break commitment verification for blocks

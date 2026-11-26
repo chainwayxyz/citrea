@@ -2465,23 +2465,21 @@ fn get_pending_block_env<C: sov_modules_api::Context>(
         .last(&mut working_set.accessory_state())
         .expect("Head block must be set");
 
-    let time_diff = if latest_block.header.number == 0 {
-        // if the first block hasn't been processed yet, just assume 2 secs
-        2
-    } else {
-        let block_before_latest_block = evm
-            .blocks
-            .get(
-                (latest_block.header.number - 1) as usize,
-                &mut working_set.accessory_state(),
-            )
-            .expect("block must exist");
-
-        latest_block
-            .header
-            .timestamp
-            .saturating_sub(block_before_latest_block.header.timestamp)
-    };
+    // Use the default interval at genesis or when pruning removed the parent.
+    let time_diff = latest_block
+        .header
+        .number
+        .checked_sub(1)
+        .and_then(|parent| {
+            evm.blocks
+                .get(parent as usize, &mut working_set.accessory_state())
+        })
+        .map_or(2, |parent| {
+            latest_block
+                .header
+                .timestamp
+                .saturating_sub(parent.header.timestamp)
+        });
 
     evm.blockhash_set(
         latest_block.header.number,
