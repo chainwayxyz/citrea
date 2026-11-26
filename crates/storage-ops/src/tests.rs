@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use citrea_common::backup::BackupManager;
 use citrea_common::{NodeType, PruningConfig};
@@ -11,10 +11,11 @@ use sov_db::ledger_db::{LedgerDB, SharedLedgerOps};
 use sov_db::native_db::NativeDB;
 use sov_db::rocks_db_config::RocksdbConfig;
 use sov_db::schema::tables::{
-    CommitmentsByNumber, JmtValues, L2BlockByHash, L2BlockByNumber, L2RangeByL1Height, L2Witness,
-    LastPrunedL2Height, LightClientProofBySlotNumber, ModuleAccessoryState, ProofsBySlotNumber,
-    ProofsBySlotNumberV2, ProverStateDiffs, PruningHeightKey, ShortHeaderProofBySlotHash,
-    SlotByHash, StaleNodes, VerifiedBatchProofsBySlotNumber,
+    CommitmentsByNumber, JmtNodes, JmtValues, KeyHashToKey, L2BlockByHash, L2BlockByNumber,
+    L2RangeByL1Height, L2Witness, LastPrunedL2Height, LightClientProofBySlotNumber,
+    ModuleAccessoryState, ProofsBySlotNumber, ProofsBySlotNumberV2, ProverStateDiffs,
+    PruningHeightKey, ShortHeaderProofBySlotHash, SlotByHash, StaleNodes,
+    VerifiedBatchProofsBySlotNumber,
 };
 use sov_db::schema::types::l2_block::{StoredL2Block, StoredTransaction};
 use sov_db::schema::types::light_client_proof::{
@@ -29,6 +30,7 @@ use tokio::sync::broadcast;
 use crate::pruning::criteria::{Criteria, DistanceCriteria};
 use crate::pruning::ledger::prune_ledger_db;
 use crate::pruning::native::prune_native_db;
+use crate::pruning::service::RetryBackoff;
 use crate::pruning::state::prune_state_db;
 use crate::pruning::{Pruner, PrunerService};
 
@@ -198,6 +200,25 @@ async fn test_pruning_below_head_in_steps() {
             .unwrap();
         assert_eq!(block.txs[0].body.is_none(), height <= 17, "block {height}");
     }
+}
+
+#[test]
+fn test_pruning_retry_backoff() {
+    let mut backoff = RetryBackoff::default();
+    let start = Instant::now();
+    assert!(backoff.is_ready(start));
+
+    let delays: Vec<_> = (0..9)
+        .map(|_| backoff.record_failure(start).as_secs())
+        .collect();
+    assert_eq!(delays, [60, 120, 240, 480, 960, 1920, 3600, 3600, 3600]);
+    assert_eq!(backoff.failures(), 9);
+    assert!(!backoff.is_ready(start + Duration::from_secs(3599)));
+    assert!(backoff.is_ready(start + Duration::from_secs(3600)));
+
+    backoff.reset();
+    assert!(backoff.is_ready(start));
+    assert_eq!(backoff.record_failure(start), Duration::from_secs(60));
 }
 
 #[test]
@@ -995,6 +1016,38 @@ pub fn test_pruning_state_db() {
         .is_some());
     assert!(state_db
         .get::<JmtValues>(&(key_preimage.clone(), 20))
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn test_pruning_state_db_skips_missing_nodes_and_preimages() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let rocksdb_config = RocksdbConfig::new(tmpdir.path(), None, None);
+    let state_db = Arc::new(StateDB::setup_schema_db(&rocksdb_config).unwrap());
+    let state_writer = StateDB::new(state_db.clone());
+    prepare_state_data(&state_writer);
+    state_db
+        .write_schemas(state_writer.freeze().unwrap())
+        .unwrap();
+
+    let mut indices = state_db.iter::<StaleNodes>().unwrap();
+    indices.seek_to_first();
+    let stale_node = indices
+        .map(|index| index.unwrap().key.node_key)
+        .find(|node_key| node_key.version() == 5)
+        .unwrap();
+    state_db.delete::<JmtNodes>(&stale_node).unwrap();
+    state_db.delete::<KeyHashToKey>(&[9; 32]).unwrap();
+
+    prune_state_db(state_db.clone(), 10, None).unwrap();
+
+    assert!(stale_since_versions(&state_db)
+        .iter()
+        .all(|&version| version > 11));
+    // The values cannot be found without the preimage, so they stay.
+    assert!(state_db
+        .get::<JmtValues>(&(b"state-key".to_vec(), 10))
         .unwrap()
         .is_some());
 }

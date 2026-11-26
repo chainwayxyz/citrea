@@ -6,7 +6,7 @@ use jmt::storage::Node;
 use reth_tasks::shutdown::GracefulShutdown;
 use sov_db::schema::tables::{JmtNodes, JmtValues, KeyHashToKey, StaleNodes};
 use sov_schema_db::SchemaBatch;
-use tracing::info;
+use tracing::{info, warn};
 
 /// The JMT version of the genesis state. Its nodes and values are never pruned.
 const GENESIS_VERSION: u64 = 1;
@@ -45,32 +45,30 @@ pub(crate) fn prune_state_db(
             continue;
         }
 
-        let node = state_db
-            .get::<JmtNodes>(&index.node_key)?
-            .ok_or_else(|| anyhow::anyhow!("Missing JMT node for stale index {index:?}"))?;
-        if let Node::Leaf(leaf) = node {
-            let key = state_db
-                .get::<KeyHashToKey>(&leaf.key_hash().0)?
-                .ok_or_else(|| anyhow::anyhow!("Missing key preimage for stale index {index:?}"))?;
-
-            // A leaf that moves to a new node keeps the value it was written with, so this
-            // leaf holds the newest value written at or before its version. When the key is
-            // written again, the newest leaf holding the old value goes stale at that version.
-            // Remove the old value once a newer one, or a tombstone, is visible at the cutoff.
-            // Until then the value stays for the leaf that replaced this one.
-            let mut values = state_db.iter::<JmtValues>()?;
-            values.seek_for_prev(&(&key, node_version))?;
-            if let Some(value) = values.next().transpose()? {
-                let (value_key, value_version) = value.key;
-                let replaced = values
-                    .next()
-                    .transpose()?
-                    .is_some_and(|next| next.key.0 == value_key && next.key.1 <= to_version);
-                if value_key == key && value_version != GENESIS_VERSION && replaced {
-                    batch.delete::<JmtValues>(&(value_key, value_version))?;
-                    deletions += 1;
+        // A missing node or preimage should not happen. It must not stop pruning either,
+        // since the stale node is unused at the cutoff. Without the preimage the leaf's
+        // value cannot be found, so it stays.
+        match state_db.get::<JmtNodes>(&index.node_key)? {
+            Some(Node::Leaf(leaf)) => match state_db.get::<KeyHashToKey>(&leaf.key_hash().0)? {
+                Some(key) => {
+                    deletions += prune_replaced_value(
+                        &state_db,
+                        &key,
+                        node_version,
+                        to_version,
+                        &mut batch,
+                    )?;
                 }
-            }
+                None => warn!(
+                    ?index,
+                    "Missing key preimage for a stale JMT leaf, keeping its value"
+                ),
+            },
+            Some(_) => {}
+            None => warn!(
+                ?index,
+                "Missing JMT node for a stale index, removing the index"
+            ),
         }
 
         batch.delete::<JmtNodes>(&index.node_key)?;
@@ -90,4 +88,35 @@ pub(crate) fn prune_state_db(
         duration.as_millis()
     );
     Ok(())
+}
+
+/// Deletes the value held by a stale leaf with `key` and `node_version` once it has been replaced
+/// at or before `to_version`. Returns the number of deleted values.
+fn prune_replaced_value(
+    state_db: &sov_schema_db::DB,
+    key: &[u8],
+    node_version: u64,
+    to_version: u64,
+    batch: &mut SchemaBatch,
+) -> anyhow::Result<usize> {
+    // A leaf that moves to a new node keeps the value it was written with, so this
+    // leaf holds the newest value written at or before its version. When the key is
+    // written again, the newest leaf holding the old value goes stale at that version.
+    // Remove the old value once a newer one, or a tombstone, is visible at the cutoff.
+    // Until then the value stays for the leaf that replaced this one.
+    let mut values = state_db.iter::<JmtValues>()?;
+    values.seek_for_prev(&(key, node_version))?;
+    let Some(value) = values.next().transpose()? else {
+        return Ok(0);
+    };
+    let (value_key, value_version) = value.key;
+    let replaced = values
+        .next()
+        .transpose()?
+        .is_some_and(|next| next.key.0 == value_key && next.key.1 <= to_version);
+    if value_key != key || value_version == GENESIS_VERSION || !replaced {
+        return Ok(0);
+    }
+    batch.delete::<JmtValues>(&(value_key, value_version))?;
+    Ok(1)
 }
