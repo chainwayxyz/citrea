@@ -153,7 +153,11 @@ async fn test_rollback_to_max_l2_heights_preserves_stale_indices() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rollback_rejects_l1_target_above_last_scanned_slot() {
-    for node_type in [NodeType::FullNode, NodeType::LightClientProver] {
+    for node_type in [
+        NodeType::FullNode,
+        NodeType::BatchProver,
+        NodeType::LightClientProver,
+    ] {
         let dbs = TestDbs::open();
         dbs.ledger
             .put::<ProverLastScannedSlot>(&(), &SlotNumber(10))
@@ -328,29 +332,34 @@ fn assert_slot_hashes_rolled_back(ledger: &DB) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sequencer_rollback_deletes_every_slot_above_target() {
-    let dbs = TestDbs::open();
-    for slot in SLOTS {
-        dbs.ledger
-            .put::<CommitmentsByNumber>(&SlotNumber(slot), &vec![])
+    // The sequencer can have committed L2 blocks even if the later marker write failed.
+    for last_scanned in [None, Some(SlotNumber(L1_TARGET - 1))] {
+        let dbs = TestDbs::open();
+        for slot in SLOTS {
+            dbs.ledger
+                .put::<CommitmentsByNumber>(&SlotNumber(slot), &vec![])
+                .unwrap();
+            dbs.ledger
+                .put::<L2RangeByL1Height>(
+                    &SlotNumber(slot),
+                    &(L2BlockNumber(slot), L2BlockNumber(slot)),
+                )
+                .unwrap();
+        }
+        if let Some(last_scanned) = last_scanned {
+            dbs.ledger
+                .put::<ProverLastScannedSlot>(&(), &last_scanned)
+                .unwrap();
+        }
+
+        dbs.rollback()
+            .execute(NodeType::Sequencer, None, Some(L1_TARGET), None)
+            .await
             .unwrap();
-        dbs.ledger
-            .put::<L2RangeByL1Height>(
-                &SlotNumber(slot),
-                &(L2BlockNumber(slot), L2BlockNumber(slot)),
-            )
-            .unwrap();
+
+        assert_slots_rolled_back::<CommitmentsByNumber>(&dbs.ledger);
+        assert_slots_rolled_back::<L2RangeByL1Height>(&dbs.ledger);
     }
-    dbs.ledger
-        .put::<ProverLastScannedSlot>(&(), &SlotNumber(*SLOTS.end()))
-        .unwrap();
-
-    dbs.rollback()
-        .execute(NodeType::Sequencer, None, Some(L1_TARGET), None)
-        .await
-        .unwrap();
-
-    assert_slots_rolled_back::<CommitmentsByNumber>(&dbs.ledger);
-    assert_slots_rolled_back::<L2RangeByL1Height>(&dbs.ledger);
 }
 
 #[tokio::test(flavor = "multi_thread")]

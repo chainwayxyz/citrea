@@ -120,7 +120,9 @@ impl Rollback {
 
         // Validate the targets before touching any database, so that an invalid target leaves
         // every database untouched.
-        if let (Some(l1_target), NodeType::FullNode | NodeType::BatchProver | NodeType::Sequencer) =
+        // The sequencer uses this marker for reporting and recovers its L1 position from
+        // the light-client contract.
+        if let (Some(l1_target), NodeType::FullNode | NodeType::BatchProver) =
             (l1_target, node_type)
         {
             let last_scanned_l1_height = self
