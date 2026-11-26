@@ -23,6 +23,7 @@ use sov_db::schema::types::light_client_proof::{
 };
 use sov_db::schema::types::{L2BlockNumber, SlotNumber};
 use sov_db::state_db::StateDB;
+use sov_schema_db::schema::{KeyDecoder, KeyEncoder, ValueCodec};
 use sov_schema_db::DB;
 use sov_state::Storage;
 use tokio::sync::broadcast;
@@ -349,6 +350,65 @@ pub fn test_pruning_ledger_db_l2_blocks() {
         "Non-pruned block should have tx body"
     );
     assert!(ledger_db.get::<L2BlockByHash>(&[20; 32]).unwrap().is_some());
+}
+
+// Writes raw bytes into the L2 block table.
+sov_schema_db::define_schema!(
+    RawL2BlockByNumber,
+    u64,
+    Vec<u8>,
+    L2BlockByNumber::COLUMN_FAMILY_NAME
+);
+
+impl KeyEncoder<RawL2BlockByNumber> for u64 {
+    fn encode_key(&self) -> sov_schema_db::schema::Result<Vec<u8>> {
+        Ok(self.to_be_bytes().to_vec())
+    }
+}
+
+impl KeyDecoder<RawL2BlockByNumber> for u64 {
+    fn decode_key(data: &[u8]) -> sov_schema_db::schema::Result<Self> {
+        Ok(u64::from_be_bytes(
+            data.try_into().map_err(anyhow::Error::from)?,
+        ))
+    }
+}
+
+impl ValueCodec<RawL2BlockByNumber> for Vec<u8> {
+    fn encode_value(&self) -> sov_schema_db::schema::Result<Vec<u8>> {
+        Ok(self.clone())
+    }
+
+    fn decode_value(data: &[u8]) -> sov_schema_db::schema::Result<Self> {
+        Ok(data.to_vec())
+    }
+}
+
+#[test]
+fn test_pruning_ledger_db_fails_on_an_undecodable_l2_block() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let rocksdb_config = RocksdbConfig::new(tmpdir.path(), None, None);
+    let ledger_db = LedgerDB::with_config(&rocksdb_config).unwrap().inner();
+    for height in [1, 3] {
+        ledger_db
+            .put::<L2BlockByNumber>(&L2BlockNumber(height), &l2_block_with_tx_body(height))
+            .unwrap();
+    }
+    ledger_db
+        .put::<RawL2BlockByNumber>(&2, &vec![0xff])
+        .unwrap();
+
+    // The iterator does not move past a record it cannot decode, so skipping it would never end.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        sender
+            .send(prune_ledger_db(NodeType::FullNode, ledger_db, 0, 3, None))
+            .unwrap()
+    });
+    let result = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("Pruning should stop at the undecodable block");
+    assert!(result.is_err());
 }
 
 #[test]

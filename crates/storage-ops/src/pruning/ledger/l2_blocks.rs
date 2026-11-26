@@ -26,9 +26,7 @@ pub(crate) fn prune_l2_blocks(
             anyhow::bail!("Shutting down pruner");
         }
 
-        let Ok(record) = record else {
-            continue;
-        };
+        let record = record?;
 
         let l2_block_number = record.key;
 
