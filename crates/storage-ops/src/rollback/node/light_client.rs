@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
-use sov_db::schema::tables::{LightClientProofBySlotNumber, ProverLastScannedSlot};
+use sov_db::schema::tables::{
+    LightClientProofBySlotNumber, ProverLastScannedSlot, ProvingSessionInfoBySlotNumber, SlotByHash,
+};
 use sov_db::schema::types::SlotNumber;
 use sov_schema_db::{SchemaBatch, DB};
 
-use super::slots_above;
+use super::{slot_hashes_above, slots_above};
 use crate::increment_table_counter;
 use crate::rollback::types::{LedgerNodeRollback, Result, RollbackContext, RollbackResult};
 
@@ -27,6 +29,16 @@ impl LightClientLedgerRollback {
         for slot in slots_above::<LightClientProofBySlotNumber>(&self.ledger_db, l1_target)? {
             batch.delete::<LightClientProofBySlotNumber>(&slot)?;
             increment_table_counter!("LightClientProofBySlotNumber", rollback_result);
+        }
+
+        for slot in slots_above::<ProvingSessionInfoBySlotNumber>(&self.ledger_db, l1_target)? {
+            batch.delete::<ProvingSessionInfoBySlotNumber>(&slot)?;
+            increment_table_counter!("ProvingSessionInfoBySlotNumber", rollback_result);
+        }
+
+        for slot_hash in slot_hashes_above(&self.ledger_db, l1_target)? {
+            batch.delete::<SlotByHash>(&slot_hash)?;
+            increment_table_counter!("SlotByHash", rollback_result);
         }
 
         self.ledger_db.write_schemas(batch)?;

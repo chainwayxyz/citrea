@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use sov_db::schema::tables::{
@@ -10,7 +9,7 @@ use sov_db::schema::tables::{
 use sov_db::schema::types::{L2BlockNumber, SlotNumber};
 use sov_schema_db::{ScanDirection, SchemaBatch, DB};
 
-use super::slots_above;
+use super::{slot_hashes_above, slots_above};
 use crate::increment_table_counter;
 use crate::rollback::types::{LedgerNodeRollback, Result, RollbackContext, RollbackResult};
 
@@ -141,36 +140,16 @@ impl BatchProverLedgerRollback {
         }
 
         // Every scanned L1 block is indexed, not only the ones carrying commitments.
-        let l1_cache = self.construct_l1_cache()?;
-        for (_, slot_hash) in l1_cache.iter().filter(|(slot, _)| **slot > l1_target) {
-            batch.delete::<ShortHeaderProofBySlotHash>(slot_hash)?;
+        for slot_hash in slot_hashes_above(&self.ledger_db, l1_target)? {
+            batch.delete::<ShortHeaderProofBySlotHash>(&slot_hash)?;
             increment_table_counter!("ShortHeaderProofBySlotHash", rollback_result);
-            batch.delete::<SlotByHash>(slot_hash)?;
+            batch.delete::<SlotByHash>(&slot_hash)?;
             increment_table_counter!("SlotByHash", rollback_result);
         }
 
         self.ledger_db.write_schemas(batch)?;
 
         Ok(rollback_result)
-    }
-
-    fn construct_l1_cache(&self) -> anyhow::Result<HashMap<u64, [u8; 32]>> {
-        let mut cache = HashMap::new();
-        let mut slots = self
-            .ledger_db
-            .iter_with_direction::<SlotByHash>(Default::default(), ScanDirection::Forward)?;
-        slots.seek_to_first();
-
-        // Cache L1 hash by L1 block number
-        for record in slots {
-            let Ok(record) = record else {
-                continue;
-            };
-
-            cache.insert(record.value.0, record.key);
-        }
-
-        Ok(cache)
     }
 }
 

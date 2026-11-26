@@ -9,13 +9,15 @@ use sov_db::native_db::NativeDB;
 use sov_db::rocks_db_config::RocksdbConfig;
 use sov_db::schema::tables::{
     CommitmentIndicesByL1, CommitmentsByNumber, L2RangeByL1Height, LastPrunedBlock,
-    LightClientProofBySlotNumber, ProverLastScannedSlot, ShortHeaderProofBySlotHash, SlotByHash,
+    LightClientProofBySlotNumber, ProverLastScannedSlot, ProvingSessionInfoBySlotNumber,
+    ShortHeaderProofBySlotHash, SlotByHash,
 };
 use sov_db::schema::types::light_client_proof::{
     StoredLatestDaState, StoredLightClientProof, StoredLightClientProofOutput,
 };
 use sov_db::schema::types::{L2BlockNumber, SlotNumber};
 use sov_db::state_db::StateDB;
+use sov_rollup_interface::zk::{ProvingSessionInfo, Sp1ExecutionStats};
 use sov_schema_db::schema::KeyCodec;
 use sov_schema_db::{Schema, DB};
 use tempfile::TempDir;
@@ -342,4 +344,99 @@ async fn test_light_client_prover_rollback_deletes_every_proof_above_target() {
         .unwrap();
 
     assert_slots_rolled_back::<LightClientProofBySlotNumber>(&dbs.ledger);
+}
+
+/// The hash of a block that was reorged out at `slot`.
+fn reorged_slot_hash(slot: u64) -> [u8; 32] {
+    let mut hash = slot_hash(slot);
+    hash[31] = 1;
+    hash
+}
+
+/// Indexes every slot in `SLOTS`, plus a block reorged out at slot 150.
+fn put_slot_hashes(ledger: &DB) {
+    for slot in SLOTS {
+        ledger
+            .put::<SlotByHash>(&slot_hash(slot), &SlotNumber(slot))
+            .unwrap();
+        ledger
+            .put::<ShortHeaderProofBySlotHash>(&slot_hash(slot), &vec![1])
+            .unwrap();
+    }
+    ledger
+        .put::<SlotByHash>(&reorged_slot_hash(150), &SlotNumber(150))
+        .unwrap();
+    ledger
+        .put::<ShortHeaderProofBySlotHash>(&reorged_slot_hash(150), &vec![1])
+        .unwrap();
+    ledger
+        .put::<ProverLastScannedSlot>(&(), &SlotNumber(*SLOTS.end()))
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rollback_deletes_slot_hashes_of_reorged_blocks() {
+    for node_type in [NodeType::FullNode, NodeType::BatchProver] {
+        let dbs = TestDbs::open();
+        put_slot_hashes(&dbs.ledger);
+
+        dbs.rollback()
+            .execute(node_type, None, Some(L1_TARGET), None)
+            .await
+            .unwrap();
+
+        assert_slot_hashes_rolled_back(&dbs.ledger);
+        let reorged = reorged_slot_hash(150);
+        assert!(
+            dbs.ledger.get::<SlotByHash>(&reorged).unwrap().is_none(),
+            "{node_type:?}"
+        );
+        assert!(
+            dbs.ledger
+                .get::<ShortHeaderProofBySlotHash>(&reorged)
+                .unwrap()
+                .is_none(),
+            "{node_type:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_light_client_prover_rollback_deletes_slot_hashes_and_sessions() {
+    let dbs = TestDbs::open();
+    for slot in SLOTS {
+        dbs.ledger
+            .put::<SlotByHash>(&slot_hash(slot), &SlotNumber(slot))
+            .unwrap();
+        dbs.ledger
+            .put::<ProvingSessionInfoBySlotNumber>(
+                &SlotNumber(slot),
+                &ProvingSessionInfo::LocalExecution(Sp1ExecutionStats {
+                    instruction_count: slot,
+                    syscall_count: 0,
+                    gas: 0,
+                }),
+            )
+            .unwrap();
+    }
+    dbs.ledger
+        .put::<ProverLastScannedSlot>(&(), &SlotNumber(*SLOTS.end()))
+        .unwrap();
+
+    dbs.rollback()
+        .execute(NodeType::LightClientProver, None, Some(L1_TARGET), None)
+        .await
+        .unwrap();
+
+    assert_slots_rolled_back::<ProvingSessionInfoBySlotNumber>(&dbs.ledger);
+    for slot in SLOTS {
+        assert_eq!(
+            dbs.ledger
+                .get::<SlotByHash>(&slot_hash(slot))
+                .unwrap()
+                .is_some(),
+            slot <= L1_TARGET,
+            "SlotByHash slot {slot}"
+        );
+    }
 }
