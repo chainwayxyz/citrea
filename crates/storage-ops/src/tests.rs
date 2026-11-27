@@ -24,7 +24,7 @@ use sov_db::schema::types::light_client_proof::{
 use sov_db::schema::types::{L2BlockNumber, SlotNumber};
 use sov_db::state_db::StateDB;
 use sov_schema_db::schema::{KeyDecoder, KeyEncoder, ValueCodec};
-use sov_schema_db::DB;
+use sov_schema_db::{Schema, DB};
 use sov_state::Storage;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
@@ -34,7 +34,7 @@ use crate::pruning::ledger::prune_ledger_db;
 use crate::pruning::native::prune_native_db;
 use crate::pruning::service::RetryBackoff;
 use crate::pruning::state::prune_state_db;
-use crate::pruning::{Pruner, PrunerService};
+use crate::pruning::{Pruner, PrunerService, ShutdownCheck};
 use crate::rollback::state::rollback_state_db;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -284,6 +284,37 @@ async fn test_pruning_below_head() {
             .unwrap();
         assert_eq!(block.txs[0].body.is_none(), height <= 17, "block {height}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pruning_loops_check_for_shutdown_on_the_first_record_and_periodically() {
+    /// Returns which of the first `INTERVAL + 1` checks fail.
+    fn failed_checks(mut check: ShutdownCheck<'_>) -> Vec<bool> {
+        (0..=ShutdownCheck::INTERVAL)
+            .map(|_| check.check().is_err())
+            .collect()
+    }
+    assert!(failed_checks(ShutdownCheck::new(None))
+        .iter()
+        .all(|failed| !failed));
+
+    let task_manager = TaskManager::current();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    task_manager
+        .executor()
+        .spawn_with_graceful_shutdown_signal(|shutdown| async move {
+            drop(shutdown.clone().await);
+            sender
+                .send(failed_checks(ShutdownCheck::new(Some(&shutdown))))
+                .unwrap();
+        });
+    task_manager.graceful_shutdown();
+
+    let failed = receiver.recv().unwrap();
+    let interval = ShutdownCheck::INTERVAL as usize;
+    assert!(failed[0]);
+    assert!(failed[1..interval].iter().all(|failed| !failed));
+    assert!(failed[interval]);
 }
 
 #[test]
@@ -1215,7 +1246,56 @@ pub fn test_pruning_state_db() {
 }
 
 #[test]
-fn test_pruning_state_db_skips_missing_nodes_and_preimages() {
+fn test_pruning_state_db_removes_values_replaced_by_the_cutoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = RocksdbConfig::new(dir.path(), None, None);
+    let db = Arc::new(StateDB::setup_schema_db(&config).unwrap());
+    // `None` is a tombstone. "a" is a prefix of "ab", but their values are not adjacent.
+    let values: [(&[u8], u64, Option<u8>); 11] = [
+        (b"a", 1, Some(1)),
+        (b"a", 3, Some(3)),
+        (b"a", 5, None),
+        (b"a", 8, Some(8)),
+        (b"ab", 2, None),
+        (b"ab", 4, Some(4)),
+        (b"ab", 6, Some(6)),
+        (b"b", 7, Some(7)),
+        (b"c", 1, Some(1)),
+        (b"d", 2, Some(2)),
+        (b"d", 9, None),
+    ];
+    for (key, version, value) in values {
+        db.put::<JmtValues>(&(key.to_vec(), version), &value.map(|v| vec![v]))
+            .unwrap();
+    }
+
+    // Reads at version 6 and later must keep working.
+    prune_state_db(db.clone(), 5, None).unwrap();
+
+    let mut remaining = db.iter::<JmtValues>().unwrap();
+    remaining.seek_to_first();
+    // Storage orders keys by their length prefix first, so compare sorted lists.
+    let mut remaining: Vec<_> = remaining.map(|value| value.unwrap().key).collect();
+    remaining.sort();
+    let expected: Vec<(Vec<u8>, u64)> = [
+        // Genesis stays. The tombstone at 5 is the newest at the cutoff and hides 1 and 3.
+        (&b"a"[..], 1),
+        (b"a", 5),
+        (b"a", 8),
+        (b"ab", 6),
+        (b"b", 7),
+        (b"c", 1),
+        (b"d", 2),
+        (b"d", 9),
+    ]
+    .into_iter()
+    .map(|(key, version)| (key.to_vec(), version))
+    .collect();
+    assert_eq!(remaining, expected);
+}
+
+#[test]
+fn test_pruning_state_db_needs_neither_stale_nodes_nor_preimages() {
     let tmpdir = tempfile::tempdir().unwrap();
     let rocksdb_config = RocksdbConfig::new(tmpdir.path(), None, None);
     let state_db = Arc::new(StateDB::setup_schema_db(&rocksdb_config).unwrap());
@@ -1239,11 +1319,15 @@ fn test_pruning_state_db_skips_missing_nodes_and_preimages() {
     assert!(stale_since_versions(&state_db)
         .iter()
         .all(|&version| version > 11));
-    // The values cannot be found without the preimage, so they stay.
-    assert!(state_db
-        .get::<JmtValues>(&(b"state-key".to_vec(), 10))
-        .unwrap()
-        .is_some());
+    // Values are pruned by key, so a missing node or preimage does not keep them.
+    let value = |version| {
+        state_db
+            .get::<JmtValues>(&(b"state-key".to_vec(), version))
+            .unwrap()
+    };
+    assert!(value(10).is_none());
+    assert!(value(11).is_some());
+    assert!(value(1).is_some());
 }
 
 #[test]
@@ -1429,6 +1513,88 @@ fn test_pruning_after_a_rollback_keeps_nodes_used_by_the_new_chain() {
             Some(vec![version as u8])
         );
     }
+}
+
+/// Opens a state DB with versions 0 to 4 of one key and, after its current stale indexes, a
+/// stale index as releases before v2.2.0 stored them. Returns the legacy index's key.
+fn state_db_with_a_legacy_stale_index() -> (tempfile::TempDir, Arc<DB>, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = RocksdbConfig::new(dir.path(), None, None);
+    let db = Arc::new(StateDB::setup_schema_db(&config).unwrap());
+    let key = KeyHash([1; 32]);
+    let state = StateDB::new(db.clone());
+    state.put_preimages([(key, &b"key"[..])]).unwrap();
+    db.write_schemas(state.freeze().unwrap()).unwrap();
+    for version in 0..=4 {
+        let state = StateDB::new(db.clone());
+        let tree = jmt::Sha256Jmt::new(&state);
+        let (_, update) = tree
+            .put_value_set([(key, Some(vec![version as u8]))], version)
+            .unwrap();
+        state.write_node_batch(&update.node_batch).unwrap();
+        state
+            .set_stale_nodes(&update.stale_node_index_batch)
+            .unwrap();
+        db.write_schemas(state.freeze().unwrap()).unwrap();
+    }
+
+    // Releases before v2.2.0 stored stale indexes with borsh, which encodes their versions
+    // little-endian. Such a key orders after every current one and does not decode as one.
+    let index = decode_stale_index(&stored_stale_keys(&db)[0]);
+    let legacy_key = borsh::to_vec(&index).unwrap();
+    let stale_nodes = db.get_cf_handle(StaleNodes::COLUMN_FAMILY_NAME).unwrap();
+    db.put_cf(stale_nodes, &legacy_key, &[]).unwrap();
+    assert_eq!(stored_stale_keys(&db).last(), Some(&legacy_key));
+    (dir, db, legacy_key)
+}
+
+fn stored_stale_keys(db: &DB) -> Vec<Vec<u8>> {
+    let stale_nodes = db.get_cf_handle(StaleNodes::COLUMN_FAMILY_NAME).unwrap();
+    db.iter_cf(stale_nodes, None)
+        .map(|record| record.unwrap().0.into_vec())
+        .collect()
+}
+
+fn decode_stale_index(key: &[u8]) -> jmt::storage::StaleNodeIndex {
+    <jmt::storage::StaleNodeIndex as KeyDecoder<StaleNodes>>::decode_key(key).unwrap()
+}
+
+#[test]
+fn test_rollback_with_stale_indexes_of_releases_before_v2_2_0() {
+    let (_dir, db, legacy_key) = state_db_with_a_legacy_stale_index();
+    let current = |db: &DB| -> Vec<_> {
+        stored_stale_keys(db)
+            .into_iter()
+            .filter(|key| *key != legacy_key)
+            .map(|key| decode_stale_index(&key))
+            .collect()
+    };
+    let retained: Vec<_> = current(&db)
+        .into_iter()
+        .filter(|index| index.stale_since_version <= 3)
+        .collect();
+    assert!(!retained.is_empty());
+
+    rollback_state_db(db.clone(), 3).unwrap();
+
+    assert_eq!(current(&db), retained);
+}
+
+#[test]
+fn test_pruning_stops_before_stale_indexes_of_releases_before_v2_2_0() {
+    let (_dir, db, legacy_key) = state_db_with_a_legacy_stale_index();
+    let is_genesis = |key: &Vec<u8>| decode_stale_index(key).node_key.version() == 1;
+    let keys = stored_stale_keys(&db);
+    assert!(keys[..keys.len() - 1].iter().any(|key| !is_genesis(key)));
+
+    // Every current index is stale at the cutoff, so nothing in them ends the scan.
+    prune_state_db(db.clone(), 10, None).unwrap();
+
+    // Only the indexes of genesis nodes, which pruning keeps, and the legacy index remain.
+    let keys = stored_stale_keys(&db);
+    let (last, current) = keys.split_last().unwrap();
+    assert_eq!(*last, legacy_key);
+    assert!(current.iter().all(is_genesis));
 }
 
 /// Returns the versions since which the remaining non-genesis nodes are stale.

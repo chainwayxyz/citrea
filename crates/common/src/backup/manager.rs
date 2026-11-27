@@ -63,10 +63,12 @@ struct BackupCheckpoint {
 }
 
 impl BackupCheckpoint {
+    const DIR_PREFIX: &'static str = ".backup-checkpoint-";
+
     fn create(db: &sov_schema_db::DB) -> anyhow::Result<Self> {
         let parent = db.path().parent().context("Database path has no parent")?;
         let dir = tempfile::Builder::new()
-            .prefix(".backup-checkpoint-")
+            .prefix(Self::DIR_PREFIX)
             .tempdir_in(parent)
             .context("Failed to create a backup checkpoint directory")?
             .keep();
@@ -77,6 +79,46 @@ impl BackupCheckpoint {
         info!("Creating backup checkpoint {}", checkpoint.path.display());
         db.create_checkpoint(&checkpoint.path)?;
         Ok(checkpoint)
+    }
+
+    /// Removes the checkpoints that interrupted backups left next to `db`.
+    ///
+    /// A process that dies during a backup never drops its checkpoints. They hard-link the db
+    /// files, so a leftover keeps files that the db has compacted away since, and can take as
+    /// much disk as the db itself. Call it only with `db` open and no backup of it running:
+    /// RocksDB's lock keeps other processes from opening the db, so they cannot be backing it up.
+    fn remove_interrupted(db: &sov_schema_db::DB) {
+        let Some(parent) = db.path().parent() else {
+            return;
+        };
+        let entries = match std::fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!(
+                    "Failed to look for interrupted backup checkpoints in {}: {e}",
+                    parent.display()
+                );
+                return;
+            }
+        };
+        for entry in entries.flatten() {
+            let is_checkpoint = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(Self::DIR_PREFIX));
+            // `file_type` does not follow symlinks, so a link is never followed and emptied.
+            if !is_checkpoint || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let dir = entry.path();
+            info!("Removing interrupted backup checkpoint {}", dir.display());
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                warn!(
+                    "Failed to remove interrupted backup checkpoint {}: {e}",
+                    dir.display()
+                );
+            }
+        }
     }
 }
 
@@ -156,6 +198,8 @@ impl BackupManager {
 
     /// Register a database with the backup manager.
     ///
+    /// Also removes the checkpoints that backups interrupted by a crash left next to the database.
+    ///
     /// # Arguments
     /// * `path` - Identifier/path for the database (e.g. "ledger", "state", "native-db")
     /// * `db` - Reference to the database instance
@@ -175,6 +219,11 @@ impl BackupManager {
             self.config.backup_dirs.contains(&path),
             "Unexpected database identifier"
         );
+        // A backup holds the permit for as long as its checkpoints exist, so holding it here
+        // keeps the cleanup away from the checkpoints of a backup in progress.
+        if let Ok(_permit) = self.backup_or_prune.try_acquire() {
+            BackupCheckpoint::remove_interrupted(&db);
+        }
         self.databases.write().unwrap().insert(path, db);
         Ok(())
     }
@@ -565,6 +614,29 @@ mod tests {
         assert!(!checkpoint_dir.exists());
         assert!(second.path.is_dir());
         assert_eq!(std::fs::read(unrelated.join("file")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn test_registering_a_db_removes_checkpoints_of_interrupted_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = RocksdbConfig::new(dir.path(), None, None);
+        let db = Arc::new(NativeDB::setup_schema_db(&config).unwrap());
+        // A process that dies during a backup never drops its checkpoint.
+        let interrupted = BackupCheckpoint::create(&db).unwrap();
+        let interrupted_dir = interrupted.dir.clone();
+        std::mem::forget(interrupted);
+        let unrelated = db.path().with_extension("backup-checkpoint");
+        std::fs::create_dir(&unrelated).unwrap();
+
+        let manager = BackupManager::new(NodeType::FullNode, None, None);
+        manager
+            .register_database(NativeDB::DB_PATH_SUFFIX.to_string(), db.clone())
+            .unwrap();
+
+        assert!(!interrupted_dir.exists());
+        assert!(unrelated.is_dir());
+        // Checkpoints still work once the leftover is gone.
+        assert!(BackupCheckpoint::create(&db).unwrap().path.is_dir());
     }
 
     #[test]

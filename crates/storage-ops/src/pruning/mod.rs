@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use citrea_common::config::PruningConfig;
+use citrea_common::utils::shutdown_requested;
 use citrea_common::NodeType;
 use futures::future;
 use native::prune_native_db;
@@ -71,6 +72,33 @@ impl<'a> BoundedBatch<'a> {
         if self.writes > 0 {
             self.db.write_schemas(std::mem::take(&mut self.batch))?;
             self.writes = 0;
+        }
+        Ok(())
+    }
+}
+
+/// Checks for a shutdown on the first record and then every few records of a pruning loop.
+///
+/// A check polls the shutdown future that every pruning task shares. Checking each record makes
+/// the tasks contend on it, which measurably slows down a run of all of them.
+pub(crate) struct ShutdownCheck<'a> {
+    signal: Option<&'a GracefulShutdown>,
+    records: u32,
+}
+
+impl<'a> ShutdownCheck<'a> {
+    pub(crate) const INTERVAL: u32 = 1024;
+
+    pub(crate) fn new(signal: Option<&'a GracefulShutdown>) -> Self {
+        Self { signal, records: 0 }
+    }
+
+    /// Fails if a shutdown was requested and the check is due.
+    pub(crate) fn check(&mut self) -> anyhow::Result<()> {
+        let due = self.records.is_multiple_of(Self::INTERVAL);
+        self.records = self.records.wrapping_add(1);
+        if due && self.signal.is_some_and(shutdown_requested) {
+            anyhow::bail!("Shutting down pruner");
         }
         Ok(())
     }

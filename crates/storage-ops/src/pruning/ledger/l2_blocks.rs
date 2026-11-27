@@ -1,11 +1,10 @@
-use citrea_common::utils::shutdown_requested;
 use citrea_common::NodeType;
 use reth_tasks::shutdown::GracefulShutdown;
 use sov_db::schema::tables::{L2BlockByNumber, ProverStateDiffs};
 use sov_db::schema::types::L2BlockNumber;
 use sov_schema_db::{ScanDirection, DB};
 
-use crate::pruning::BoundedBatch;
+use crate::pruning::{BoundedBatch, ShutdownCheck};
 
 /// Prunes L2 blocks by removing transaction bodies while keeping block headers.
 ///
@@ -23,10 +22,9 @@ pub(crate) fn prune_l2_blocks(
 
     let mut batch = BoundedBatch::new(ledger_db);
     let mut pruned = 0;
+    let mut shutdown = ShutdownCheck::new(shutdown_signal);
     for record in l2_blocks {
-        if shutdown_signal.is_some_and(shutdown_requested) {
-            anyhow::bail!("Shutting down pruner");
-        }
+        shutdown.check()?;
 
         let record = record?;
 

@@ -1,4 +1,3 @@
-use citrea_common::utils::shutdown_requested;
 use citrea_common::NodeType;
 use reth_tasks::shutdown::GracefulShutdown;
 use sov_db::schema::tables::{
@@ -8,7 +7,7 @@ use sov_db::schema::tables::{
 use sov_db::schema::types::{L2BlockNumber, SlotNumber};
 use sov_schema_db::{ScanDirection, DB};
 
-use crate::pruning::BoundedBatch;
+use crate::pruning::{BoundedBatch, ShutdownCheck};
 
 pub(crate) fn prune_slots(
     node_type: NodeType,
@@ -21,10 +20,9 @@ pub(crate) fn prune_slots(
     slots_to_l2_range.seek_to_first();
 
     let mut last_pruned_slot = None;
+    let mut shutdown = ShutdownCheck::new(shutdown_signal);
     for record in slots_to_l2_range.by_ref() {
-        if shutdown_signal.is_some_and(shutdown_requested) {
-            anyhow::bail!("Shutting down pruner");
-        }
+        shutdown.check()?;
 
         let record = record?;
         if record.value.1 > L2BlockNumber(up_to_block) {
@@ -60,10 +58,9 @@ pub(crate) fn prune_slots(
 
     slots_to_l2_range.seek_to_first();
     let mut deleted = 0;
+    let mut shutdown = ShutdownCheck::new(shutdown_signal);
     for record in slots_to_l2_range {
-        if shutdown_signal.is_some_and(shutdown_requested) {
-            anyhow::bail!("Shutting down pruner");
-        }
+        shutdown.check()?;
 
         let slot_height = record?.key;
         batch.delete::<L2RangeByL1Height>(&slot_height)?;
@@ -101,10 +98,9 @@ fn prune_slot_by_hash(
         ledger_db.iter_with_direction::<SlotByHash>(Default::default(), ScanDirection::Forward)?;
     slots.seek_to_first();
 
+    let mut shutdown = ShutdownCheck::new(shutdown_signal);
     for record in slots {
-        if shutdown_signal.is_some_and(shutdown_requested) {
-            anyhow::bail!("Shutting down pruner");
-        }
+        shutdown.check()?;
 
         let record = record?;
 
@@ -137,10 +133,9 @@ fn prune_verified_proofs_by_slot_number(
         )?;
     verified_proofs_by_number.seek_to_first();
 
+    let mut shutdown = ShutdownCheck::new(shutdown_signal);
     for record in verified_proofs_by_number {
-        if shutdown_signal.is_some_and(shutdown_requested) {
-            anyhow::bail!("Shutting down pruner");
-        }
+        shutdown.check()?;
 
         let record = record?;
 

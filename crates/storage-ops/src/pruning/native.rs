@@ -1,13 +1,11 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use citrea_common::utils::shutdown_requested;
 use reth_tasks::shutdown::GracefulShutdown;
 use sov_db::schema::tables::ModuleAccessoryState;
-use sov_schema_db::ScanDirection;
 use tracing::info;
 
-use super::BoundedBatch;
+use super::{BoundedBatch, ShutdownCheck};
 
 /// Prune native DB
 pub(crate) fn prune_native_db(
@@ -18,29 +16,27 @@ pub(crate) fn prune_native_db(
     info!("Pruning native DB, up to L2 block {}", up_to_block);
     let start = Instant::now();
 
-    // Entries are ordered by key, then by version, and iterated backwards. So the entries of a
-    // key are adjacent and come newest first.
+    // Entries are ordered by key, then by version, so the entries of a key are adjacent and come
+    // oldest first. Scan forward: RocksDB reads ahead only for forward scans.
     let mut iter = native_db
-        .iter_with_direction::<ModuleAccessoryState>(Default::default(), ScanDirection::Backward)
+        .iter::<ModuleAccessoryState>()
         .map_err(|e| anyhow::anyhow!("Failed to create iterator for native DB pruning: {e:?}"))?;
 
-    iter.seek_to_last();
+    iter.seek_to_first();
 
     // The iterator reads a snapshot, so writing deletions does not affect it.
     let mut batch = BoundedBatch::new(&native_db);
     let mut deletions_count = 0;
-    let mut current_key = None;
-    let mut kept_entry_at_cutoff = false;
+    // The newest entry seen so far of the current key at or before the cutoff version.
+    let mut newest_at_cutoff: Option<(Vec<u8>, u64)> = None;
 
     let cutoff_version = up_to_block + 1;
+    let mut shutdown = ShutdownCheck::new(shutdown_signal);
     for entry in iter {
         let entry = entry?;
-        if shutdown_signal.is_some_and(shutdown_requested) {
-            anyhow::bail!("Shutting down pruner");
-        }
+        shutdown.check()?;
 
-        let key = &entry.key.0;
-        let version = entry.key.1;
+        let (key, version) = entry.key;
 
         // Skip the offchain state records for evm.code
         if key.starts_with(b"E/c/".as_slice()) {
@@ -58,7 +54,7 @@ pub(crate) fn prune_native_db(
         .any(|prefix| key.starts_with(prefix));
         if block_entry || transaction_entry {
             if version <= cutoff_version && !(block_entry && version == 1) {
-                batch.delete::<ModuleAccessoryState>(&entry.key)?;
+                batch.delete::<ModuleAccessoryState>(&(key, version))?;
                 batch.write_if_full()?;
                 deletions_count += 1;
             }
@@ -67,19 +63,15 @@ pub(crate) fn prune_native_db(
 
         // Reads at the cutoff version and later use the newest entry at or before it.
         // Keep that entry and delete the older ones.
-        if current_key.as_ref() != Some(key) {
-            current_key = Some(key.clone());
-            kept_entry_at_cutoff = false;
+        if version > cutoff_version {
+            continue;
         }
-        if version <= cutoff_version {
-            if kept_entry_at_cutoff {
-                batch.delete::<ModuleAccessoryState>(&entry.key)?;
-                batch.write_if_full()?;
-                deletions_count += 1;
-            } else {
-                kept_entry_at_cutoff = true;
-            }
+        if let Some(replaced) = newest_at_cutoff.take_if(|(newest_key, _)| *newest_key == key) {
+            batch.delete::<ModuleAccessoryState>(&replaced)?;
+            batch.write_if_full()?;
+            deletions_count += 1;
         }
+        newest_at_cutoff = Some((key, version));
     }
 
     batch

@@ -3,8 +3,8 @@ use std::sync::Arc;
 use anyhow::Context;
 use jmt::storage::Node;
 use sov_db::schema::tables::{JmtNodes, JmtValues, KeyHashToKey, StaleNodes};
-use sov_schema_db::schema::KeyEncoder;
-use sov_schema_db::{ScanDirection, SchemaBatch};
+use sov_schema_db::rocksdb::IteratorMode;
+use sov_schema_db::{ScanDirection, Schema, SchemaBatch};
 use tracing::{error, info};
 
 pub(crate) fn rollback_state_db(
@@ -19,20 +19,27 @@ pub(crate) fn rollback_state_db(
     // The discarded versions may have marked nodes that are still live at the target as stale.
     // Clear their indexes before removing those versions so a failed deletion aborts the rollback
     // of the state DB.
-    let mut stale_nodes = state_db.iter::<StaleNodes>()?;
-    stale_nodes.seek_to_last();
-    if let Some(last) = stale_nodes.next().transpose()? {
-        if last.key.stale_since_version > target_version {
-            // Keys start with the big-endian stale-since version. Append a byte to include the
-            // last key in the half-open range.
-            let mut end = last.key.encode_key()?;
-            end.push(0);
-            state_db
-                .delete_range_raw::<StaleNodes>((target_version + 1).to_be_bytes().to_vec(), end)
-                .context("Could not delete stale JMT indexes from discarded versions")?;
-        }
+    //
+    // Keys start with the big-endian stale-since version, so the discarded indexes are the keys
+    // from the first discarded version on. Releases before v2.2.0 stored stale indexes with
+    // borsh, little-endian, which orders them after every current key and does not decode, so
+    // read the last key without decoding it. The range drops those legacy indexes too, which is
+    // harmless: pruning stops before it reaches them.
+    let first_discarded_key = target_version.saturating_add(1).to_be_bytes();
+    let stale_nodes = state_db.get_cf_handle(StaleNodes::COLUMN_FAMILY_NAME)?;
+    let last_key = state_db
+        .iter_cf(stale_nodes, Some(IteratorMode::End))
+        .next()
+        .transpose()?
+        .map(|(key, _)| key);
+    if let Some(last_key) = last_key.filter(|key| key[..] >= first_discarded_key[..]) {
+        // Append a byte to include the last key in the half-open range.
+        let mut end = last_key.into_vec();
+        end.push(0);
+        state_db
+            .delete_range_raw::<StaleNodes>(first_discarded_key.to_vec(), end)
+            .context("Could not delete stale JMT indexes from discarded versions")?;
     }
-    drop(stale_nodes);
 
     let mut indices = state_db
         .iter_with_direction::<JmtNodes>(Default::default(), ScanDirection::Backward)
