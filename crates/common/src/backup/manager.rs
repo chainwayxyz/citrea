@@ -539,6 +539,8 @@ impl BackupManager {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use sov_db::rocks_db_config::RocksdbConfig;
     use sov_db::schema::tables::ModuleAccessoryState;
 
@@ -600,6 +602,8 @@ mod tests {
             let (release, blocked) = std::sync::mpsc::channel::<()>();
             let blocker = tokio::task::spawn_blocking(move || blocked.recv());
             let backup_path = dir.path().join("backup");
+            // Holding the L2 lock keeps the backup from releasing the L1 lock before it is seen.
+            let l2_lock = manager.start_l2_processing().await;
             let backup = tokio::spawn({
                 let manager = manager.clone();
                 let ledger_db = ledger_db.clone();
@@ -607,16 +611,19 @@ mod tests {
                 async move { manager.create_backup(Some(backup_path), &ledger_db).await }
             });
 
-            // Wait for the backup to take the L1 lock, then process a block after it is released.
-            while manager.l1_processing_lock.try_lock().is_ok() {
-                tokio::task::yield_now().await;
-            }
-            {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                // Let the backup checkpoint after it takes the L1 lock, then process a block.
+                while manager.l1_processing_lock.try_lock().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+                drop(l2_lock);
                 let _lock = manager.start_l1_processing().await;
                 native_db
                     .put::<ModuleAccessoryState>(&key(b"after"), &Some(vec![2]))
                     .unwrap();
-            }
+            })
+            .await
+            .expect("The backup should acquire and release the L1 lock before copying");
             release.send(()).unwrap();
             blocker.await.unwrap().unwrap();
             let info = backup.await.unwrap().unwrap();
