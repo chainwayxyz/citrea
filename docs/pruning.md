@@ -97,7 +97,7 @@ You can manually prune an existing database using the CLI:
   --distance 259200
 ```
 
-The CLI prunes up to the current L2 head minus the requested distance. It works through the range in runs of at most `distance` blocks, like the background pruner, so a large backlog does not have to fit in memory at once.
+The CLI prunes up to the current L2 head minus the requested distance in a single run. Deletions are written in bounded batches as the run goes, so a large backlog does not have to fit in memory at once.
 
 This is useful for:
 - One-time cleanup of old data

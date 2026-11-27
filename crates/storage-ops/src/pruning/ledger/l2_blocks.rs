@@ -3,7 +3,9 @@ use citrea_common::NodeType;
 use reth_tasks::shutdown::GracefulShutdown;
 use sov_db::schema::tables::{L2BlockByNumber, ProverStateDiffs};
 use sov_db::schema::types::L2BlockNumber;
-use sov_schema_db::{ScanDirection, SchemaBatch, DB};
+use sov_schema_db::{ScanDirection, DB};
+
+use crate::pruning::BoundedBatch;
 
 /// Prunes L2 blocks by removing transaction bodies while keeping block headers.
 ///
@@ -19,7 +21,7 @@ pub(crate) fn prune_l2_blocks(
         .iter_with_direction::<L2BlockByNumber>(Default::default(), ScanDirection::Forward)?;
     l2_blocks.seek(&L2BlockNumber(first_block))?;
 
-    let mut batch = SchemaBatch::new();
+    let mut batch = BoundedBatch::new(ledger_db);
     let mut pruned = 0;
     for record in l2_blocks {
         if shutdown_signal.is_some_and(shutdown_requested) {
@@ -39,20 +41,17 @@ pub(crate) fn prune_l2_blocks(
         }
 
         let mut pruned_block = record.value;
-        if pruned_block.txs.iter().all(|tx| tx.body.is_none()) {
-            // Rewriting a block without bodies would only grow the batch.
-            continue;
+        if pruned_block.txs.iter().any(|tx| tx.body.is_some()) {
+            for tx in &mut pruned_block.txs {
+                tx.body = None;
+            }
+            batch.put::<L2BlockByNumber>(&l2_block_number, &pruned_block)?;
+            pruned += 1;
         }
-        for tx in &mut pruned_block.txs {
-            tx.body = None; // Clear tx body
-        }
-
-        batch.put::<L2BlockByNumber>(&l2_block_number, &pruned_block)?;
-
-        pruned += 1;
+        batch.write_if_full()?;
     }
 
-    ledger_db.write_schemas(batch)?;
+    batch.write()?;
 
     Ok(pruned)
 }

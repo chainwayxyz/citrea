@@ -250,7 +250,7 @@ fn l2_block_with_tx_body(height: u64) -> StoredL2Block {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_pruning_below_head_in_steps() {
+async fn test_pruning_below_head() {
     let tmpdir = tempfile::tempdir().unwrap();
     let config = RocksdbConfig::new(tmpdir.path(), None, None);
     let ledger_db = LedgerDB::with_config(&config).unwrap();
@@ -267,7 +267,7 @@ async fn test_pruning_below_head_in_steps() {
         Arc::new(NativeDB::setup_schema_db(&config).unwrap()),
     );
 
-    // Runs to 3, 6, ..., 15 and 17. Each run starts after the previous cutoff.
+    // One run, whose batches are written as they fill up.
     let cutoff = pruner
         .prune_below_head(NodeType::FullNode, 20)
         .await
@@ -907,6 +907,57 @@ fn test_pruning_ledger_slots_with_unordered_hashes() {
         .get::<ShortHeaderProofBySlotHash>(&recent_hash)
         .unwrap()
         .is_some());
+}
+
+#[test]
+fn test_pruning_keeps_slot_ranges_until_dependent_tables_are_pruned() {
+    use sov_db::schema::tables::LEDGER_TABLES;
+    use sov_schema_db::Schema;
+
+    let tmpdir = tempfile::tempdir().unwrap();
+    let column_families = LEDGER_TABLES
+        .iter()
+        .copied()
+        .filter(|&name| name != VerifiedBatchProofsBySlotNumber::COLUMN_FAMILY_NAME)
+        .map(str::to_owned)
+        .collect();
+    let config = RocksdbConfig::new(tmpdir.path(), None, Some(column_families));
+    let ledger_db = LedgerDB::with_config(&config).unwrap().inner();
+    for height in 1..=5 {
+        let slot = SlotNumber(height);
+        let hash = [height as u8; 32];
+        ledger_db
+            .put::<L2RangeByL1Height>(&slot, &(L2BlockNumber(height), L2BlockNumber(height)))
+            .unwrap();
+        ledger_db.put::<SlotByHash>(&hash, &slot).unwrap();
+    }
+
+    // Hashes can be pruned in batches before the attempt fails on the missing proof table.
+    assert!(prune_ledger_db(NodeType::FullNode, ledger_db.clone(), 0, 5, None).is_err());
+    assert_eq!(ledger_db.get::<SlotByHash>(&[1; 32]).unwrap(), None);
+    for height in 1..=5 {
+        assert!(ledger_db
+            .get::<L2RangeByL1Height>(&SlotNumber(height))
+            .unwrap()
+            .is_some());
+    }
+    drop(ledger_db);
+
+    let config = RocksdbConfig::new(tmpdir.path(), None, None);
+    let ledger_db = LedgerDB::with_config(&config).unwrap().inner();
+    ledger_db
+        .put::<VerifiedBatchProofsBySlotNumber>(&SlotNumber(5), &vec![])
+        .unwrap();
+    prune_ledger_db(NodeType::FullNode, ledger_db.clone(), 0, 5, None).unwrap();
+    assert_eq!(ledger_db.get::<SlotByHash>(&[5; 32]).unwrap(), None);
+    assert!(ledger_db
+        .get::<VerifiedBatchProofsBySlotNumber>(&SlotNumber(5))
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        ledger_db.get::<L2RangeByL1Height>(&SlotNumber(5)).unwrap(),
+        None
+    );
 }
 
 #[test]

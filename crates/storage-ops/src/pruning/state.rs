@@ -5,8 +5,9 @@ use citrea_common::utils::shutdown_requested;
 use jmt::storage::Node;
 use reth_tasks::shutdown::GracefulShutdown;
 use sov_db::schema::tables::{JmtNodes, JmtValues, KeyHashToKey, StaleNodes};
-use sov_schema_db::SchemaBatch;
 use tracing::{info, warn};
+
+use super::BoundedBatch;
 
 /// The JMT version of the genesis state. Its nodes and values are never pruned.
 const GENESIS_VERSION: u64 = 1;
@@ -28,7 +29,7 @@ pub(crate) fn prune_state_db(
 
     let mut deletions = 0;
 
-    let mut batch = SchemaBatch::new();
+    let mut batch = BoundedBatch::new(&state_db);
     for index in indices {
         if shutdown_signal.is_some_and(shutdown_requested) {
             anyhow::bail!("Shutting down pruner");
@@ -74,10 +75,12 @@ pub(crate) fn prune_state_db(
         batch.delete::<JmtNodes>(&index.node_key)?;
         batch.delete::<StaleNodes>(&index)?;
         deletions += 1;
+        // A stale node, its index and its value are deleted together.
+        batch.write_if_full()?;
     }
 
-    state_db
-        .write_schemas(batch)
+    batch
+        .write()
         .map_err(|e| anyhow::anyhow!("Could not delete state data: {e:?}"))?;
 
     let duration = start.elapsed();
@@ -97,7 +100,7 @@ fn prune_replaced_value(
     key: &[u8],
     node_version: u64,
     to_version: u64,
-    batch: &mut SchemaBatch,
+    batch: &mut BoundedBatch<'_>,
 ) -> anyhow::Result<usize> {
     // A leaf that moves to a new node keeps the value it was written with, so this
     // leaf holds the newest value written at or before its version. When the key is

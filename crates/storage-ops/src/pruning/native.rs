@@ -7,6 +7,8 @@ use sov_db::schema::tables::ModuleAccessoryState;
 use sov_schema_db::ScanDirection;
 use tracing::info;
 
+use super::BoundedBatch;
+
 /// Prune native DB
 pub(crate) fn prune_native_db(
     native_db: Arc<sov_schema_db::DB>,
@@ -24,7 +26,9 @@ pub(crate) fn prune_native_db(
 
     iter.seek_to_last();
 
-    let mut keys_to_delete = vec![];
+    // The iterator reads a snapshot, so writing deletions does not affect it.
+    let mut batch = BoundedBatch::new(&native_db);
+    let mut deletions_count = 0;
     let mut current_key = None;
     let mut kept_entry_at_cutoff = false;
 
@@ -54,7 +58,9 @@ pub(crate) fn prune_native_db(
         .any(|prefix| key.starts_with(prefix));
         if block_entry || transaction_entry {
             if version <= cutoff_version && !(block_entry && version == 1) {
-                keys_to_delete.push(entry.key);
+                batch.delete::<ModuleAccessoryState>(&entry.key)?;
+                batch.write_if_full()?;
+                deletions_count += 1;
             }
             continue;
         }
@@ -67,16 +73,17 @@ pub(crate) fn prune_native_db(
         }
         if version <= cutoff_version {
             if kept_entry_at_cutoff {
-                keys_to_delete.push(entry.key);
+                batch.delete::<ModuleAccessoryState>(&entry.key)?;
+                batch.write_if_full()?;
+                deletions_count += 1;
             } else {
                 kept_entry_at_cutoff = true;
             }
         }
     }
 
-    let deletions_count = keys_to_delete.len();
-    native_db
-        .delete_batch::<ModuleAccessoryState>(keys_to_delete)
+    batch
+        .write()
         .map_err(|e| anyhow::anyhow!("Failed to delete batch during native DB pruning: {e:?}"))?;
 
     let duration = start.elapsed();

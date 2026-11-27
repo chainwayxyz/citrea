@@ -6,9 +6,10 @@ use futures::future;
 use native::prune_native_db;
 use reth_tasks::shutdown::GracefulShutdown;
 use sov_db::schema::tables::{LastPrunedBlock, LastPrunedL2Height, PruningHeightKey};
-use sov_schema_db::SchemaBatch;
+use sov_schema_db::schema::{KeyCodec, ValueCodec};
+use sov_schema_db::{Schema, SchemaBatch, DB};
 use state::prune_state_db;
-use tracing::{debug, info};
+use tracing::info;
 
 use self::criteria::{Criteria, DistanceCriteria};
 pub use self::service::*;
@@ -19,6 +20,61 @@ pub(crate) mod ledger;
 pub(crate) mod native;
 pub(crate) mod service;
 pub(crate) mod state;
+
+/// The most writes a pruning task collects before writing them, so that the memory used by a
+/// run does not grow with the number of blocks it prunes. Unit tests write tiny batches to
+/// cover runs that span several of them.
+const MAX_BATCH_WRITES: usize = if cfg!(test) { 3 } else { 100_000 };
+
+/// A write batch that is written out whenever it is full.
+struct BoundedBatch<'a> {
+    db: &'a DB,
+    batch: SchemaBatch,
+    writes: usize,
+}
+
+impl<'a> BoundedBatch<'a> {
+    fn new(db: &'a DB) -> Self {
+        Self {
+            db,
+            batch: SchemaBatch::new(),
+            writes: 0,
+        }
+    }
+
+    fn put<S: Schema>(
+        &mut self,
+        key: &impl KeyCodec<S>,
+        value: &impl ValueCodec<S>,
+    ) -> anyhow::Result<()> {
+        self.batch.put::<S>(key, value)?;
+        self.writes += 1;
+        Ok(())
+    }
+
+    fn delete<S: Schema>(&mut self, key: &impl KeyCodec<S>) -> anyhow::Result<()> {
+        self.batch.delete::<S>(key)?;
+        self.writes += 1;
+        Ok(())
+    }
+
+    /// Writes the batch if it is full. Call it only between writes that may land separately.
+    fn write_if_full(&mut self) -> anyhow::Result<()> {
+        if self.writes >= MAX_BATCH_WRITES {
+            self.write()?;
+        }
+        Ok(())
+    }
+
+    /// Writes what is left in the batch.
+    fn write(&mut self) -> anyhow::Result<()> {
+        if self.writes > 0 {
+            self.db.write_schemas(std::mem::take(&mut self.batch))?;
+            self.writes = 0;
+        }
+        Ok(())
+    }
+}
 
 fn check_pruning_result(
     result: Result<anyhow::Result<()>, tokio::task::JoinError>,
@@ -40,7 +96,7 @@ pub struct Pruner {
     native_db: Arc<sov_schema_db::DB>,
     /// Access to state DB.
     state_db: Arc<sov_schema_db::DB>,
-    /// The number of L2 blocks to keep, and the most a single run prunes.
+    /// The number of L2 blocks to keep.
     distance: u64,
     /// Criteria to decide pruning
     criteria: Box<dyn Criteria + Send + Sync>,
@@ -76,10 +132,9 @@ impl Pruner {
             .should_prune(last_pruned_l2_height, current_l2_height)
     }
 
-    /// Prunes everything except the last `distance` blocks up to `head`.
+    /// Prunes everything except the last `distance` blocks up to `head`, in a single run.
     ///
-    /// An interrupted run is finished first. Then each run prunes at most `distance` blocks,
-    /// as the pruning service does, so that a run's write batches stay bounded.
+    /// The run also finishes an interrupted one, since it prunes at least up to its target.
     pub async fn prune_below_head(&self, node_type: NodeType, head: u64) -> anyhow::Result<u64> {
         anyhow::ensure!(
             self.distance > 0,
@@ -87,18 +142,14 @@ impl Pruner {
         );
         let target = head.saturating_sub(self.distance);
 
-        let mut cutoff = self.ledger_db.get::<LastPrunedBlock>(&())?.unwrap_or(0);
-        if let Some(pending_target) = self.pending_target()? {
-            debug!(pending_target, "Resuming interrupted L2 pruning");
-            cutoff = self.prune(node_type, pending_target, None).await?;
+        let cutoff = self.ledger_db.get::<LastPrunedBlock>(&())?.unwrap_or(0);
+        let pending_target = self.pending_target()?;
+        if cutoff >= target && pending_target.is_none() {
+            return Ok(cutoff);
         }
-
-        while cutoff < target {
-            let up_to_block = cutoff.saturating_add(self.distance).min(target);
-            info!(up_to_block, target, "Pruning historical L2 blocks");
-            cutoff = self.prune(node_type, up_to_block, None).await?;
-        }
-        Ok(cutoff)
+        let target = target.max(pending_target.unwrap_or(0));
+        info!(target, ?pending_target, "Pruning historical L2 blocks");
+        self.prune(node_type, target, None).await
     }
 
     /// Prune everything
