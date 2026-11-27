@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use citrea_common::backup::BackupManager;
 use citrea_common::{NodeType, PruningConfig};
@@ -27,6 +27,7 @@ use sov_schema_db::schema::{KeyDecoder, KeyEncoder, ValueCodec};
 use sov_schema_db::DB;
 use sov_state::Storage;
 use tokio::sync::broadcast;
+use tokio::time::Instant;
 
 use crate::pruning::criteria::{Criteria, DistanceCriteria};
 use crate::pruning::ledger::prune_ledger_db;
@@ -147,6 +148,87 @@ async fn test_pruning_resumes_after_a_database_fails() {
     .await
     .unwrap();
     assert_eq!(ledger_db.get_last_pruned_l2_height().unwrap(), Some(5));
+    task_manager.graceful_shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pruning_retries_a_failed_run_without_new_blocks() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let config = RocksdbConfig::new(tmpdir.path(), None, None);
+    let ledger_db = LedgerDB::with_config(&config).unwrap().inner();
+    let native_db = Arc::new(NativeDB::setup_schema_db(&config).unwrap());
+    ledger_db
+        .put::<RawL2BlockByNumber>(&5, &vec![0xff])
+        .unwrap();
+    let pruner = Pruner::new(
+        PruningConfig { distance: 5 },
+        ledger_db.clone(),
+        Arc::new(StateDB::setup_schema_db(&config).unwrap()),
+        native_db.clone(),
+    );
+    pruner.prune(NodeType::FullNode, 5, None).await.unwrap_err();
+
+    // Native pruning still runs when ledger pruning fails. Use it to observe the startup attempt.
+    let key = b"key".to_vec();
+    for version in [2, 3] {
+        native_db
+            .put::<ModuleAccessoryState>(&(key.clone(), version), &Some(vec![version as u8]))
+            .unwrap();
+    }
+    let old_entry = (key, 2);
+
+    // No new block arrives.
+    let (_sender, receiver) = broadcast::channel(1);
+    let backup_manager = Arc::new(BackupManager::new(NodeType::FullNode, None, None));
+    let service = PrunerService::new(pruner, 5, receiver, backup_manager.clone())
+        .unwrap()
+        .with_first_retry_delay(Duration::from_millis(50));
+    let task_manager = TaskManager::current();
+    task_manager
+        .executor()
+        .spawn_with_graceful_shutdown_signal(|shutdown| service.run(NodeType::FullNode, shutdown));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while native_db
+            .get::<ModuleAccessoryState>(&old_entry)
+            .unwrap()
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Wait for the startup attempt to release the permit before fixing the ledger.
+        let _permit = backup_manager.start_pruning().await;
+        assert_eq!(
+            native_db
+                .get::<LastPrunedL2Height>(&PruningHeightKey::PendingTarget)
+                .unwrap(),
+            Some(5)
+        );
+        ledger_db
+            .put::<L2BlockByNumber>(&L2BlockNumber(5), &l2_block_with_tx_body(5))
+            .unwrap();
+    })
+    .await
+    .expect("The pending target should be attempted at startup");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while native_db
+            .get::<LastPrunedL2Height>(&PruningHeightKey::PendingTarget)
+            .unwrap()
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("The pending target should be retried without a block notification");
+    assert!(ledger_db
+        .get::<L2BlockByNumber>(&L2BlockNumber(5))
+        .unwrap()
+        .unwrap()
+        .txs[0]
+        .body
+        .is_none());
     task_manager.graceful_shutdown();
 }
 
