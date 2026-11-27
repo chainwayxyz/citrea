@@ -21,18 +21,32 @@ where
     T: Schema<Key = SlotNumber>,
     SlotNumber: KeyCodec<T>,
 {
+    keys_above::<T>(ledger_db, l1_target, |slot| slot.0)
+}
+
+/// Returns the keys of `T` whose L1 height, as `l1_height_of` reads it from the key, is above
+/// `l1_target`. Like [`slots_above`], it scans the whole table and decodes only the keys.
+fn keys_above<T>(
+    ledger_db: &DB,
+    l1_target: u64,
+    l1_height_of: impl Fn(&T::Key) -> u64,
+) -> anyhow::Result<Vec<T::Key>>
+where
+    T: Schema,
+    T::Key: KeyCodec<T>,
+{
     let cf_handle = ledger_db.get_cf_handle(T::COLUMN_FAMILY_NAME)?;
 
-    let mut slots = vec![];
+    let mut keys = vec![];
     for record in ledger_db.iter_cf(cf_handle, None) {
         let (key, _) = record?;
-        let slot = <SlotNumber as KeyDecoder<T>>::decode_key(&key)?;
-        if slot.0 > l1_target {
-            slots.push(slot);
+        let key = <T::Key as KeyDecoder<T>>::decode_key(&key)?;
+        if l1_height_of(&key) > l1_target {
+            keys.push(key);
         }
     }
 
-    Ok(slots)
+    Ok(keys)
 }
 
 /// Returns the hash of every L1 block above `l1_target` that `SlotByHash` holds.

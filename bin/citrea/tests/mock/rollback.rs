@@ -19,10 +19,10 @@ use sov_db::ledger_db::{LedgerDB, SharedLedgerOps};
 use sov_db::native_db::NativeDB;
 use sov_db::rocks_db_config::RocksdbConfig;
 use sov_db::schema::tables::{
-    CommitmentIndicesByL1, VerifiedBatchProofsBySlotNumber, BATCH_PROVER_LEDGER_TABLES,
-    FULL_NODE_LEDGER_TABLES, SEQUENCER_LEDGER_TABLES,
+    CommitmentIndicesByL1, L2BlockByHash, L2BlockByNumber, VerifiedBatchProofsBySlotNumber,
+    BATCH_PROVER_LEDGER_TABLES, FULL_NODE_LEDGER_TABLES, SEQUENCER_LEDGER_TABLES,
 };
-use sov_db::schema::types::SlotNumber;
+use sov_db::schema::types::{L2BlockNumber, L2HeightAndIndex, SlotNumber};
 use sov_db::state_db::StateDB;
 use sov_mock_da::{MockAddress, MockDaService};
 use sov_rollup_interface::rpc::SequencerCommitmentResponse;
@@ -30,7 +30,7 @@ use sov_rollup_interface::rpc::SequencerCommitmentResponse;
 use crate::common::client::TestClient;
 use crate::common::helpers::{
     create_default_rollup_config, start_rollup, tempdir_with_children, wait_for_l1_block,
-    wait_for_l2_block, wait_for_proof, NodeMode,
+    wait_for_l2_block, wait_for_proof, wait_for_prover_l1_height, NodeMode,
 };
 use crate::common::{make_test_client, TEST_DATA_GENESIS_PATH};
 use crate::mock::evm::init_test_rollup;
@@ -585,6 +585,90 @@ async fn test_fullnode_rollback_without_sequencer_rollback() -> Result<(), anyho
     assert_eq!(
         seq_l2_block.header.state_root,
         full_node_l2_block.header.state_root
+    );
+
+    seq_task_manager.graceful_shutdown();
+    full_node_task_manager.graceful_shutdown();
+
+    Ok(())
+}
+
+/// A full node that stops between the state and ledger commits of an L2 block rolls the block
+/// back on its next start. The L1 block it was processing may already have stored a commitment,
+/// which the rescan of the block skips, so the recovery has to keep the rows of that block.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fullnode_recovery_from_interrupted_l2_commit_keeps_l1_rows(
+) -> Result<(), anyhow::Error> {
+    let storage_dir = tempdir_with_children(&["DA", "sequencer", "full-node"]);
+    let da_db_dir = storage_dir.path().join("DA").to_path_buf();
+    let sequencer_db_dir = storage_dir.path().join("sequencer").to_path_buf();
+    let full_node_db_dir = storage_dir.path().join("full-node").to_path_buf();
+
+    let da_service = MockDaService::new(MockAddress::default(), &da_db_dir.clone());
+
+    // start rollup on da block 3
+    for _ in 0..3 {
+        da_service.publish_test_block().await.unwrap();
+    }
+    wait_for_l1_block(&da_service, 3, None).await;
+
+    let (seq_task_manager, seq_test_client, seq_port) =
+        start_sequencer(&sequencer_db_dir, &da_db_dir, false).await;
+    let (full_node_task_manager, full_node_test_client) =
+        start_full_node(&full_node_db_dir, &da_db_dir, seq_port, false).await;
+
+    let addr = Address::from_str("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92265").unwrap();
+    fill_blocks(&seq_test_client, &da_service, &addr, None).await;
+    wait_for_l2_block(&full_node_test_client, 50, None).await;
+
+    // L1 block 8 holds commitment 5, which ends at L2 block 50.
+    let commitment_l1_height = 8;
+    let committed = |c: Option<L2HeightAndIndex>| c.map(|c| (c.height, c.commitment_index));
+    wait_for_prover_l1_height(&full_node_test_client, commitment_l1_height, None).await?;
+    assert_eq!(
+        committed(full_node_test_client.get_last_committed_l2_height().await),
+        Some((50, 5))
+    );
+
+    seq_task_manager.graceful_shutdown();
+    full_node_task_manager.graceful_shutdown();
+
+    // Recreate a stop in the ledger commit of L2 block 50, after its state commit, while the node
+    // processed L1 block 8, after it stored the block's rows.
+    let stopped_full_node_db_dir = storage_dir.path().join("full-node2").to_path_buf();
+    copy_db_dir_recursive(&full_node_db_dir, &stopped_full_node_db_dir).unwrap();
+    {
+        let (ledger_db, _, _) =
+            instantiate_dbs(&stopped_full_node_db_dir, FULL_NODE_LEDGER_TABLES)?;
+        let (head_height, head) = ledger_db.get_head_l2_block()?.unwrap();
+        assert_eq!(head_height, L2BlockNumber(50));
+        ledger_db.inner().delete::<L2BlockByNumber>(&head_height)?;
+        ledger_db.inner().delete::<L2BlockByHash>(&head.hash)?;
+        ledger_db.set_last_scanned_l1_height(SlotNumber(commitment_l1_height - 1))?;
+    }
+
+    let new_sequencer_db_dir = storage_dir.path().join("sequencer2").to_path_buf();
+    copy_db_dir_recursive(&sequencer_db_dir, &new_sequencer_db_dir).unwrap();
+    let (seq_task_manager, _, seq_port) =
+        start_sequencer(&new_sequencer_db_dir, &da_db_dir, true).await;
+
+    let new_full_node_db_dir = storage_dir.path().join("full-node3").to_path_buf();
+    copy_db_dir_recursive(&stopped_full_node_db_dir, &new_full_node_db_dir).unwrap();
+    let (full_node_task_manager, full_node_test_client) =
+        start_full_node(&new_full_node_db_dir, &da_db_dir, seq_port, true).await;
+
+    wait_for_l2_block(&full_node_test_client, 50, None).await;
+    wait_for_prover_l1_height(&full_node_test_client, commitment_l1_height, None).await?;
+
+    // The rescan of L1 block 8 skips commitment 5 as it is stored, so only the rows the block
+    // stored before the stop report it.
+    let commitments = full_node_test_client
+        .ledger_get_sequencer_commitments_on_slot_by_number(commitment_l1_height)
+        .await?;
+    assert_eq!(commitments.map(|c| c.len()), Some(1));
+    assert_eq!(
+        committed(full_node_test_client.get_last_committed_l2_height().await),
+        Some((50, 5))
     );
 
     seq_task_manager.graceful_shutdown();

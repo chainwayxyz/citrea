@@ -19,7 +19,7 @@ macro_rules! log_result_or_error {
 
 #[macro_export]
 macro_rules! increment_table_counter {
-    ($table: literal, $result:expr) => {
+    ($table:expr, $result:expr) => {
         $result
             .processed_tables
             .entry($table)

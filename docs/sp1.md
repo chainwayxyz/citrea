@@ -179,8 +179,9 @@ V3's guest after the cutoff. The light client likewise always uses V3's guest.
   reports them from those L1 heights. v2 stops
   syncing L2 at the first block whose state root V3's rules change, so a node that
   reaches V3's activation height first waits there until it runs v3. Don't roll the full
-  node back to `L0`: that deletes the heights of proofs found up to `L0` but accepted
-  after it, which the rescan can't restore.
+  node back below the last L1 block v2 scanned: a rollback deletes the status rows above
+  its target, including the heights of proofs found up to `L0` but accepted after it,
+  which the rescan can't restore.
 - Full node syncing from scratch: batch proofs found up to `L0` are RISC0 proofs. They
   are accepted on the batch prover's DA signature without verification. To verify
   them, run v2 up to `L0` and then update to v3.

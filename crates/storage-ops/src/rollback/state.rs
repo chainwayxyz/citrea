@@ -1,10 +1,11 @@
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use jmt::storage::Node;
-use sov_db::schema::tables::{JmtNodes, JmtValues, KeyHashToKey, StaleNodes};
-use sov_schema_db::{ScanDirection, SchemaBatch};
+use sov_db::schema::tables::{JmtNodes, JmtValues, StaleNodes};
+use sov_schema_db::rocksdb::{IteratorMode, WriteBatch};
+use sov_schema_db::Schema;
 use tracing::info;
+
+use super::versioned::delete_versions_above;
 
 pub(crate) fn rollback_state_db(
     state_db: Arc<sov_schema_db::DB>,
@@ -19,75 +20,46 @@ pub(crate) fn rollback_state_db(
         return Ok(());
     };
 
-    // Delete values, nodes, and stale indexes in one batch so an interrupted rollback cannot
+    // Delete values, nodes, and stale indexes in one write so an interrupted rollback cannot
     // leave stale indexes pointing at discarded nodes.
-    let mut batch = SchemaBatch::new();
+    let mut batch = WriteBatch::default();
 
-    // Collect every key written after the target version. Inserts and updates create a leaf at
-    // the version they happen, and updates and deletions mark the key's previous leaf stale. A
-    // deletion creates no leaf but still stores an empty value, which would shadow the key's value
-    // once the replayed branch reaches that version.
-    let mut nodes =
-        state_db.iter_with_direction::<JmtNodes>(Default::default(), ScanDirection::Backward)?;
-    nodes.seek_to_last();
+    // Nodes are keyed by their version and stale indexes by the version they became stale at,
+    // both big-endian first, so each table holds its discarded rows in one key range. Later stale
+    // indexes describe the discarded branch, and keeping them would let pruning delete nodes that
+    // the replayed branch still uses. Releases before v2.2.0 stored stale indexes little-endian,
+    // which orders them after every current one, so the range drops them too. Pruning stops
+    // before it reaches them, so they are never read.
+    let first_discarded_key = first_discarded_version.to_be_bytes();
+    for cf_name in [JmtNodes::COLUMN_FAMILY_NAME, StaleNodes::COLUMN_FAMILY_NAME] {
+        let cf_handle = state_db.get_cf_handle(cf_name)?;
+        let Some((last_key, _)) = state_db
+            .iter_cf(cf_handle, Some(IteratorMode::End))
+            .next()
+            .transpose()?
+        else {
+            continue;
+        };
 
-    let mut key_hashes = BTreeSet::new();
-    for node in nodes {
-        let node = node?;
-
-        if node.key.version() <= target_version {
-            break;
-        }
-
-        if let Node::Leaf(leaf) = node.value {
-            key_hashes.insert(leaf.key_hash().0);
-        }
-        batch.delete::<JmtNodes>(&node.key)?;
-    }
-
-    // Later stale indexes describe the discarded branch. Keeping them would let pruning delete
-    // nodes that the replayed branch still uses.
-    let mut stale_indices =
-        state_db.iter_with_direction::<StaleNodes>(Default::default(), ScanDirection::Backward)?;
-    stale_indices.seek_to_last();
-
-    for index in stale_indices {
-        let index = index?.key;
-
-        if index.stale_since_version <= target_version {
-            break;
-        }
-
-        let node = state_db
-            .get::<JmtNodes>(&index.node_key)?
-            .ok_or_else(|| anyhow::anyhow!("Missing stale JMT node {:?}", index.node_key))?;
-        if let Node::Leaf(leaf) = node {
-            key_hashes.insert(leaf.key_hash().0);
-        }
-        batch.delete::<StaleNodes>(&index)?;
-    }
-
-    let mut deletions = 0;
-    for key_hash in key_hashes {
-        let key_preimage = state_db
-            .get::<KeyHashToKey>(&key_hash)?
-            .ok_or_else(|| anyhow::anyhow!("Missing preimage for JMT key hash {key_hash:?}"))?;
-
-        let mut values = state_db.iter::<JmtValues>()?;
-        values.seek(&(key_preimage.as_slice(), first_discarded_version))?;
-
-        for value in values {
-            let (key, version) = value?.key;
-            if key != key_preimage {
-                break;
-            }
-
-            batch.delete::<JmtValues>(&(key, version))?;
-            deletions += 1;
+        if *last_key >= first_discarded_key[..] {
+            // The end of the range is exclusive, and appending a byte orders after the last key.
+            let mut range_end = last_key.into_vec();
+            range_end.push(0);
+            batch.delete_range_cf(
+                cf_handle,
+                first_discarded_key.as_slice(),
+                range_end.as_slice(),
+            );
         }
     }
 
-    state_db.write_schemas(batch)?;
+    // Values are keyed by state key first, so the values written after the target are spread
+    // over the table. Every write stores a value, even the deletion of an absent key, which
+    // leaves no trace in the tree, so every key is checked.
+    let values_cf_handle = state_db.get_cf_handle(JmtValues::COLUMN_FAMILY_NAME)?;
+    let deletions = delete_versions_above(&state_db, values_cf_handle, target_version, &mut batch)?;
+
+    state_db.write(batch)?;
     state_db.flush()?;
 
     info!("Rolled back {} JMT values from state DB", deletions);

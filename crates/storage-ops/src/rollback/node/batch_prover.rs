@@ -82,15 +82,16 @@ impl BatchProverLedgerRollback {
             increment_table_counter!("SequencerCommitmentByIndex", rollback_result);
 
             batch.delete::<JobIdOfCommitment>(&comm_idx)?;
-            increment_table_counter!("JobIdOfCommitments", rollback_result);
+            increment_table_counter!(JobIdOfCommitment::table_name(), rollback_result);
 
             batch.delete::<ProverPendingCommitments>(&comm_idx)?;
             increment_table_counter!("ProverPendingCommitments", rollback_result);
         }
 
-        // Now handle jobs that contain commitments we're rolling back. A job whose proof covers
-        // any rolled back commitment is dropped as a whole: resuming or submitting it would prove
-        // deleted commitments. Its remaining commitments go back to pending to be proven again.
+        // Now handle jobs that contain commitments we're rolling back. A job that covers any
+        // rolled back commitment and whose proof is not on DA yet is dropped as a whole: resuming
+        // or submitting it would prove deleted commitments. Its remaining commitments go back to
+        // pending to be proven again.
         let mut jobs_iter = self
             .ledger_db
             .iter_with_direction::<CommitmentIndicesByJobId>(
@@ -111,21 +112,41 @@ impl BatchProverLedgerRollback {
                 continue;
             }
 
-            let rescheduled_indices: Vec<u32> = commitment_indices
+            let kept_indices: Vec<u32> = commitment_indices
                 .iter()
                 .copied()
                 .filter(|&idx| idx <= last_sequencer_commitment_index)
                 .collect();
+
+            // A proof that was already sent to DA still proves the kept commitments, so proving
+            // them again would only pay for a duplicate. The job keeps the record of the sent
+            // proof and only lists the kept commitments, as the rolled back ones are deleted.
+            if !kept_indices.is_empty()
+                && self
+                    .ledger_db
+                    .get::<ProofByJobId>(&job_id)?
+                    .is_some_and(|proof| proof.l1_tx_id.is_some())
+            {
+                tracing::warn!(
+                    "Keeping job {} whose proof was sent to DA. Job indices: {:?}, kept: {:?}",
+                    job_id,
+                    commitment_indices,
+                    kept_indices
+                );
+                batch.put::<CommitmentIndicesByJobId>(&job_id, &kept_indices)?;
+                continue;
+            }
+
             tracing::warn!(
                 "Dropping job {} with rolled back commitments. Job indices: {:?}, rescheduling for proving: {:?}",
                 job_id,
                 commitment_indices,
-                rescheduled_indices
+                kept_indices
             );
 
-            for idx in rescheduled_indices {
+            for idx in kept_indices {
                 batch.delete::<JobIdOfCommitment>(&idx)?;
-                increment_table_counter!("JobIdOfCommitments", rollback_result);
+                increment_table_counter!(JobIdOfCommitment::table_name(), rollback_result);
 
                 batch.put::<ProverPendingCommitments>(&idx, &())?;
             }
@@ -153,7 +174,7 @@ impl BatchProverLedgerRollback {
 
         for slot in slots_above::<CommitmentIndicesByL1>(&self.ledger_db, l1_target)? {
             batch.delete::<CommitmentIndicesByL1>(&slot)?;
-            increment_table_counter!("CommitmentIndicesByl1", rollback_result);
+            increment_table_counter!(CommitmentIndicesByL1::table_name(), rollback_result);
         }
 
         // Every scanned L1 block is indexed, not only the ones carrying commitments.
@@ -186,8 +207,11 @@ impl LedgerNodeRollback for BatchProverLedgerRollback {
         if let Some(l1_target) = context.l1_target {
             rollback_result = self.rollback_slots(l1_target, rollback_result)?;
 
-            self.ledger_db
-                .put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target))?;
+            // Without a last scanned L1 height, the prover scans from its configured start height.
+            if self.ledger_db.get::<ProverLastScannedSlot>(&())?.is_some() {
+                self.ledger_db
+                    .put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target))?;
+            }
         }
 
         self.ledger_db.flush()?;

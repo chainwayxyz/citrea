@@ -5,10 +5,10 @@ use sov_db::schema::tables::{
     PendingProofs, PendingSequencerCommitments, ProverLastScannedSlot, SequencerCommitmentByIndex,
     ShortHeaderProofBySlotHash, SlotByHash, VerifiedBatchProofsBySlotNumber,
 };
-use sov_db::schema::types::{L2BlockNumber, L2HeightStatus, SlotNumber};
+use sov_db::schema::types::{L2BlockNumber, SlotNumber};
 use sov_schema_db::{ScanDirection, SchemaBatch, DB};
 
-use super::slot_hashes_above;
+use super::{keys_above, slot_hashes_above, slots_above};
 use crate::increment_table_counter;
 use crate::rollback::types::{LedgerNodeRollback, Result, RollbackContext, RollbackResult};
 
@@ -83,24 +83,27 @@ impl FullNodeLedgerRollback {
     fn rollback_slots(&self, l1_target: u64, mut rollback_result: RollbackResult) -> Result {
         let mut batch = SchemaBatch::new();
 
-        let last_scanned_l1_height = self
-            .ledger_db
-            .get::<ProverLastScannedSlot>(&())?
-            .unwrap_or_default();
-        for i in l1_target + 1..=last_scanned_l1_height.0 {
-            batch.delete::<L2RangeByL1Height>(&SlotNumber(i))?;
+        // Processing an L1 block writes its rows before it advances the last scanned L1 height,
+        // so rows of the block that was in progress when the node stopped lie above it.
+        for slot in slots_above::<L2RangeByL1Height>(&self.ledger_db, l1_target)? {
+            batch.delete::<L2RangeByL1Height>(&slot)?;
             increment_table_counter!("L2RangeByL1Height", rollback_result);
+        }
 
-            batch.delete::<CommitmentsByNumber>(&SlotNumber(i))?;
+        for slot in slots_above::<CommitmentsByNumber>(&self.ledger_db, l1_target)? {
+            batch.delete::<CommitmentsByNumber>(&slot)?;
             increment_table_counter!("CommitmentsByNumber", rollback_result);
+        }
 
-            batch.delete::<VerifiedBatchProofsBySlotNumber>(&SlotNumber(i))?;
+        for slot in slots_above::<VerifiedBatchProofsBySlotNumber>(&self.ledger_db, l1_target)? {
+            batch.delete::<VerifiedBatchProofsBySlotNumber>(&slot)?;
             increment_table_counter!("VerifiedBatchProofsBySlotNumber", rollback_result);
+        }
 
-            batch.delete::<L2StatusHeights>(&(L2HeightStatus::Committed, i))?;
-            increment_table_counter!("L2StatusHeights", rollback_result);
-
-            batch.delete::<L2StatusHeights>(&(L2HeightStatus::Proven, i))?;
+        // The node reads and updates the status row with the highest L1 height, so a row left
+        // above the target would keep reporting heights of the discarded L1 blocks.
+        for key in keys_above::<L2StatusHeights>(&self.ledger_db, l1_target, |key| key.1)? {
+            batch.delete::<L2StatusHeights>(&key)?;
             increment_table_counter!("L2StatusHeights", rollback_result);
         }
 
@@ -191,8 +194,11 @@ impl LedgerNodeRollback for FullNodeLedgerRollback {
             rollback_result =
                 self.clear_pending_sequencer_commitments(l1_target, rollback_result)?;
 
-            self.ledger_db
-                .put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target))?;
+            // Without a last scanned L1 height, the node scans from its configured start height.
+            if self.ledger_db.get::<ProverLastScannedSlot>(&())?.is_some() {
+                self.ledger_db
+                    .put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target))?;
+            }
         }
         self.ledger_db.flush()?;
         Ok(rollback_result)
