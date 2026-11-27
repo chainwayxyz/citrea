@@ -54,33 +54,38 @@ pub struct BackupManager {
     pub config: BackupConfig,
 }
 
-/// A db checkpoint taken for a backup. It is deleted when dropped.
-struct BackupCheckpoint(PathBuf);
+/// A db checkpoint taken for a backup. Its directory is deleted when dropped.
+struct BackupCheckpoint {
+    /// A new directory next to the db, so that the checkpoint can hard-link the db files.
+    dir: PathBuf,
+    /// The checkpoint inside `dir`.
+    path: PathBuf,
+}
 
 impl BackupCheckpoint {
     fn create(db: &sov_schema_db::DB) -> anyhow::Result<Self> {
-        let mut name = db
-            .path()
-            .file_name()
-            .context("Database path has no file name")?
-            .to_os_string();
-        name.push(".backup-checkpoint");
-        let path = db.path().with_file_name(name);
-        // An interrupted backup can leave its checkpoint behind.
-        if path.exists() {
-            std::fs::remove_dir_all(&path)?;
-        }
-        db.create_checkpoint(&path)?;
-        Ok(Self(path))
+        let parent = db.path().parent().context("Database path has no parent")?;
+        let dir = tempfile::Builder::new()
+            .prefix(".backup-checkpoint-")
+            .tempdir_in(parent)
+            .context("Failed to create a backup checkpoint directory")?
+            .keep();
+        let checkpoint = Self {
+            path: dir.join("checkpoint"),
+            dir,
+        };
+        info!("Creating backup checkpoint {}", checkpoint.path.display());
+        db.create_checkpoint(&checkpoint.path)?;
+        Ok(checkpoint)
     }
 }
 
 impl Drop for BackupCheckpoint {
     fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
             warn!(
                 "Failed to remove backup checkpoint {}: {e}",
-                self.0.display()
+                self.dir.display()
             );
         }
     }
@@ -241,7 +246,7 @@ impl BackupManager {
             handles.push(tokio::task::spawn_blocking(move || {
                 // The backup can continue even if its RPC request is cancelled.
                 let _permit = permit;
-                sov_schema_db::DB::backup_checkpoint(&checkpoint.0, &path)
+                sov_schema_db::DB::backup_checkpoint(&checkpoint.path, &path)
             }));
         }
 
@@ -540,6 +545,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_backup_checkpoint_owns_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = RocksdbConfig::new(dir.path(), None, None);
+        let db = NativeDB::setup_schema_db(&config).unwrap();
+        let unrelated = db.path().with_extension("backup-checkpoint");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join("file"), b"keep").unwrap();
+
+        let first = BackupCheckpoint::create(&db).unwrap();
+        let second = BackupCheckpoint::create(&db).unwrap();
+        assert_eq!(first.dir.parent(), db.path().parent());
+        let checkpoint_dir = first.dir.clone();
+        assert_ne!(checkpoint_dir, second.dir);
+
+        drop(first);
+        assert!(!checkpoint_dir.exists());
+        assert!(second.path.is_dir());
+        assert_eq!(std::fs::read(unrelated.join("file")).unwrap(), b"keep");
+    }
+
+    #[test]
     fn test_backup_excludes_blocks_processed_after_the_locks_are_released() {
         // With one blocking thread, which the test keeps busy, the backup's blocking work
         // cannot start until a block has been processed after the locks were released.
@@ -613,7 +639,6 @@ mod tests {
                     .unwrap(),
                 None
             );
-            assert!(!db_path.join("native-db.backup-checkpoint").exists());
         });
     }
 }

@@ -31,6 +31,7 @@ reth-transaction-pool = { workspace = true }
 rocksdb = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
 tower = { workspace = true }
@@ -58,4 +59,3 @@ citrea-stf = { path = "../citrea-stf", features = ["native"] }
 [dev-dependencies]
 metrics-util = { workspace = true }
 sov-mock-da = { path = "../sovereign-sdk/adapters/mock-da", features = ["native"] }
-tempfile = { workspace = true }
