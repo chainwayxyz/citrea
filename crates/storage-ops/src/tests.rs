@@ -34,6 +34,7 @@ use crate::pruning::native::prune_native_db;
 use crate::pruning::service::RetryBackoff;
 use crate::pruning::state::prune_state_db;
 use crate::pruning::{Pruner, PrunerService};
+use crate::rollback::state::rollback_state_db;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pruning_simple_run() {
@@ -1237,6 +1238,62 @@ fn test_pruning_state_keeps_retained_versions_readable() {
         assert!(
             key != next_key || value.is_none() || *version <= 1 || *next_version > 35,
             "value of {key:?} at version {version} was replaced at {next_version}"
+        );
+    }
+}
+
+#[test]
+fn test_pruning_after_a_rollback_keeps_nodes_used_by_the_new_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = RocksdbConfig::new(dir.path(), None, None);
+    let db = Arc::new(StateDB::setup_schema_db(&config).unwrap());
+    let a = KeyHash([1; 32]);
+    let b = KeyHash([2; 32]);
+    let state = StateDB::new(db.clone());
+    state
+        .put_preimages([(a, &b"a"[..]), (b, &b"b"[..])])
+        .unwrap();
+    db.write_schemas(state.freeze().unwrap()).unwrap();
+    let write = |version: u64, keys: &[KeyHash]| {
+        let state = StateDB::new(db.clone());
+        let tree = jmt::Sha256Jmt::new(&state);
+        let updates = keys.iter().map(|key| (*key, Some(vec![version as u8])));
+        let (_, update) = tree.put_value_set(updates, version).unwrap();
+        state.write_node_batch(&update.node_batch).unwrap();
+        state
+            .set_stale_nodes(&update.stale_node_index_batch)
+            .unwrap();
+        db.write_schemas(state.freeze().unwrap()).unwrap();
+    };
+
+    for (version, keys) in [
+        (0, &[a, b][..]),
+        (1, &[a, b]),
+        (2, &[a]),
+        (3, &[b]),
+        (4, &[a]),
+    ] {
+        write(version, keys);
+    }
+    // Version 4 replaced A's leaf from version 2. The new chain leaves A unchanged.
+    let retained_indexes: Vec<_> = stale_since_versions(&db)
+        .into_iter()
+        .filter(|&version| version <= 3)
+        .collect();
+    rollback_state_db(db.clone(), 3).unwrap();
+    assert_eq!(stale_since_versions(&db), retained_indexes);
+    for version in 4..=6 {
+        write(version, &[b]);
+    }
+
+    prune_state_db(db.clone(), 4, None).unwrap();
+    let state = StateDB::new(db.clone());
+    let tree = jmt::Sha256Jmt::new(&state);
+    for version in 5..=6 {
+        assert_eq!(tree.get_with_proof(a, version).unwrap().0, Some(vec![2]));
+        assert_eq!(
+            tree.get_with_proof(b, version).unwrap().0,
+            Some(vec![version as u8])
         );
     }
 }

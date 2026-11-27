@@ -1,15 +1,38 @@
 use std::sync::Arc;
 
+use anyhow::Context;
 use jmt::storage::Node;
-use sov_db::schema::tables::{JmtNodes, JmtValues, KeyHashToKey};
+use sov_db::schema::tables::{JmtNodes, JmtValues, KeyHashToKey, StaleNodes};
+use sov_schema_db::schema::KeyEncoder;
 use sov_schema_db::{ScanDirection, SchemaBatch};
 use tracing::{error, info};
 
-pub(crate) fn rollback_state_db(state_db: Arc<sov_schema_db::DB>, target_version: u64) {
+pub(crate) fn rollback_state_db(
+    state_db: Arc<sov_schema_db::DB>,
+    target_version: u64,
+) -> anyhow::Result<()> {
     info!(
         "Rolling back state DB, down to target version {}",
         target_version
     );
+
+    // The discarded versions may have marked nodes that are still live at the target as stale.
+    // Clear their indexes before removing those versions so a failed deletion aborts the rollback
+    // of the state DB.
+    let mut stale_nodes = state_db.iter::<StaleNodes>()?;
+    stale_nodes.seek_to_last();
+    if let Some(last) = stale_nodes.next().transpose()? {
+        if last.key.stale_since_version > target_version {
+            // Keys start with the big-endian stale-since version. Append a byte to include the
+            // last key in the half-open range.
+            let mut end = last.key.encode_key()?;
+            end.push(0);
+            state_db
+                .delete_range_raw::<StaleNodes>((target_version + 1).to_be_bytes().to_vec(), end)
+                .context("Could not delete stale JMT indexes from discarded versions")?;
+        }
+    }
+    drop(stale_nodes);
 
     let mut indices = state_db
         .iter_with_direction::<JmtNodes>(Default::default(), ScanDirection::Backward)
@@ -93,4 +116,5 @@ pub(crate) fn rollback_state_db(state_db: Arc<sov_schema_db::DB>, target_version
     let _ = state_db.flush();
 
     info!("Rolled back {} records from state DB", deletions);
+    Ok(())
 }

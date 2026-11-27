@@ -15,7 +15,7 @@ mod ledger;
 mod native;
 mod node;
 pub mod service;
-mod state;
+pub(crate) mod state;
 mod types;
 
 pub struct Rollback {
@@ -67,6 +67,7 @@ impl Rollback {
                 last_sequencer_commitment_index,
             };
             rollback_ledger(node_type, ledger_db.clone(), context);
+            Ok(())
         });
         futures.push(ledger_rollback_handle);
 
@@ -126,13 +127,17 @@ impl Rollback {
 
             futures.push(state_db_rollback_handle);
 
-            let native_db_rollback_handle =
-                tokio::task::spawn_blocking(move || rollback_native_db(native_db, target_version));
+            let native_db_rollback_handle = tokio::task::spawn_blocking(move || {
+                rollback_native_db(native_db, target_version);
+                Ok(())
+            });
 
             futures.push(native_db_rollback_handle);
         };
 
-        future::join_all(futures).await;
+        for result in future::join_all(futures).await {
+            result??;
+        }
 
         Ok(())
     }
