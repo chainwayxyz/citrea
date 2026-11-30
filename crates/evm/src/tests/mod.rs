@@ -8,6 +8,7 @@ mod fork_tests;
 mod genesis_tests;
 mod hooks_tests;
 mod queries;
+mod self_transfer_tests;
 mod state_clearing_tests;
 mod sys_tx_tests;
 pub(crate) mod test_signer;
