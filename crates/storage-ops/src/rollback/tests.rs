@@ -1047,6 +1047,96 @@ async fn test_batch_prover_rollback_keeps_jobs_whose_proof_was_sent_to_da() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_batch_prover_rollback_requeues_only_commitments_of_the_dropped_job() {
+    let old_job = Uuid::from_u128(1);
+    let new_job = Uuid::from_u128(2);
+
+    for new_job_sent_proof in [true, false] {
+        let dbs = TestDbs::open();
+        let ledger_db = &dbs.ledger_db;
+        put_commitments(ledger_db, 1..=5);
+
+        // The old job proves commitments 3, 4 and 5. The operator queues commitments 3 and 4
+        // again with `set_commitments`, which leaves them in the old job, and a new job proves
+        // them.
+        ledger_db
+            .insert_new_proving_job(old_job, &vec![3, 4, 5])
+            .unwrap();
+        for index in [3, 4] {
+            ledger_db.put_prover_pending_commitment(index).unwrap();
+        }
+        ledger_db
+            .delete_prover_pending_commitments(vec![3, 4])
+            .unwrap();
+        ledger_db
+            .insert_new_proving_job(new_job, &vec![3, 4])
+            .unwrap();
+        if new_job_sent_proof {
+            ledger_db
+                .put_proof_by_job_id(new_job, vec![], batch_proof_output(), session_info())
+                .unwrap();
+            ledger_db.finalize_proving_job(new_job, [1; 32]).unwrap();
+        }
+
+        // Commitment 5 is rolled back, which drops the old job.
+        dbs.rollback()
+            .execute(NodeType::BatchProver, None, None, Some(4))
+            .await
+            .unwrap();
+
+        let case = format!("new job sent its proof: {new_job_sent_proof}");
+        assert_eq!(
+            ledger_db.get_commitment_indices_by_job_id(old_job).unwrap(),
+            None,
+            "{case}"
+        );
+        for index in [3, 4] {
+            assert_eq!(
+                ledger_db.get_job_id_by_commitment_index(index).unwrap(),
+                Some(new_job),
+                "{case}, commitment {index}"
+            );
+        }
+        assert!(
+            ledger_db
+                .get_prover_pending_commitments()
+                .unwrap()
+                .is_empty(),
+            "{case}"
+        );
+    }
+
+    // A dropped job can own a commitment that is no longer stored, which the prover could not read
+    // as a pending commitment.
+    let dbs = TestDbs::open();
+    let ledger_db = &dbs.ledger_db;
+    put_commitments(ledger_db, 4..=5);
+    ledger_db
+        .insert_new_proving_job(old_job, &vec![3, 4, 5])
+        .unwrap();
+
+    dbs.rollback()
+        .execute(NodeType::BatchProver, None, None, Some(4))
+        .await
+        .unwrap();
+
+    let pending: Vec<u32> = ledger_db
+        .get_prover_pending_commitments()
+        .unwrap()
+        .iter()
+        .map(|commitment| commitment.index)
+        .collect();
+    assert_eq!(pending, vec![4]);
+    for index in [3, 4] {
+        assert_eq!(
+            ledger_db.get_job_id_by_commitment_index(index).unwrap(),
+            None,
+            "commitment {index}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_batch_prover_ledger_rollback_counts_existing_tables() {
     let dbs = TestDbs::open();
     let ledger_db = &dbs.ledger_db;

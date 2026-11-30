@@ -137,19 +137,34 @@ impl BatchProverLedgerRollback {
                 continue;
             }
 
+            let mut rescheduled = vec![];
+            for idx in kept_indices {
+                // `set_commitments` queues a commitment again without removing it from its job, so
+                // a newer job can own it, and may have published its proof already. Only the
+                // commitments that this job still owns lose their assignment and are proven again.
+                if self.ledger_db.get::<JobIdOfCommitment>(&idx)? != Some(job_id) {
+                    continue;
+                }
+                batch.delete::<JobIdOfCommitment>(&idx)?;
+                increment_table_counter!(JobIdOfCommitment::table_name(), rollback_result);
+
+                // The prover reads every pending commitment from the stored commitments.
+                if self
+                    .ledger_db
+                    .get::<SequencerCommitmentByIndex>(&idx)?
+                    .is_some()
+                {
+                    batch.put::<ProverPendingCommitments>(&idx, &())?;
+                    rescheduled.push(idx);
+                }
+            }
+
             tracing::warn!(
                 "Dropping job {} with rolled back commitments. Job indices: {:?}, rescheduling for proving: {:?}",
                 job_id,
                 commitment_indices,
-                kept_indices
+                rescheduled
             );
-
-            for idx in kept_indices {
-                batch.delete::<JobIdOfCommitment>(&idx)?;
-                increment_table_counter!(JobIdOfCommitment::table_name(), rollback_result);
-
-                batch.put::<ProverPendingCommitments>(&idx, &())?;
-            }
 
             batch.delete::<CommitmentIndicesByJobId>(&job_id)?;
             increment_table_counter!("CommitmentIndicesByJobId", rollback_result);
