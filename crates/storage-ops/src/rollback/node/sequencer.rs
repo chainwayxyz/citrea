@@ -20,8 +20,12 @@ impl SequencerLedgerRollback {
         Self { ledger_db }
     }
 
-    fn rollback_l2(&self, l2_target: u64, mut rollback_result: RollbackResult) -> Result {
-        let mut batch = SchemaBatch::new();
+    fn rollback_l2(
+        &self,
+        l2_target: u64,
+        batch: &mut SchemaBatch,
+        mut rollback_result: RollbackResult,
+    ) -> Result {
         // Begin rollback for L2 tables
         let mut l2_blocks = self
             .ledger_db
@@ -47,16 +51,15 @@ impl SequencerLedgerRollback {
             increment_table_counter!("StateDiffByBlockNumber", rollback_result);
         }
 
-        self.ledger_db.write_schemas(batch)?;
         Ok(rollback_result)
     }
 
     fn rollback_commitments(
         &self,
         last_sequencer_commitment_index: u32,
+        batch: &mut SchemaBatch,
         mut rollback_result: RollbackResult,
     ) -> Result {
-        let mut batch = SchemaBatch::new();
         let mut comm_iter = self
             .ledger_db
             .iter_with_direction::<SequencerCommitmentByIndex>(
@@ -75,13 +78,15 @@ impl SequencerLedgerRollback {
             increment_table_counter!("SequencerCommitmentByIndex", rollback_result);
         }
 
-        self.ledger_db.write_schemas(batch)?;
         Ok(rollback_result)
     }
 
-    fn rollback_slots(&self, l1_target: u64, mut rollback_result: RollbackResult) -> Result {
-        let mut batch = SchemaBatch::new();
-
+    fn rollback_slots(
+        &self,
+        l1_target: u64,
+        batch: &mut SchemaBatch,
+        mut rollback_result: RollbackResult,
+    ) -> Result {
         for slot in slots_above::<CommitmentsByNumber>(&self.ledger_db, l1_target)? {
             batch.delete::<CommitmentsByNumber>(&slot)?;
             increment_table_counter!("CommitmentsByNumber", rollback_result);
@@ -92,32 +97,28 @@ impl SequencerLedgerRollback {
             increment_table_counter!("L2RangeByL1Height", rollback_result);
         }
 
-        self.ledger_db.write_schemas(batch)?;
         Ok(rollback_result)
     }
 }
 
 impl LedgerNodeRollback for SequencerLedgerRollback {
-    fn execute(&self, context: RollbackContext) -> Result {
+    fn prepare(&self, context: RollbackContext, batch: &mut SchemaBatch) -> Result {
         let mut rollback_result = RollbackResult::default();
 
         if let Some(l2_target) = context.l2_target {
-            rollback_result = self.rollback_l2(l2_target, rollback_result)?;
+            rollback_result = self.rollback_l2(l2_target, batch, rollback_result)?;
         }
 
         if let Some(last_sequencer_commitment_index) = context.last_sequencer_commitment_index {
             rollback_result =
-                self.rollback_commitments(last_sequencer_commitment_index, rollback_result)?;
+                self.rollback_commitments(last_sequencer_commitment_index, batch, rollback_result)?;
         }
 
         if let Some(l1_target) = context.l1_target {
-            rollback_result = self.rollback_slots(l1_target, rollback_result)?;
+            rollback_result = self.rollback_slots(l1_target, batch, rollback_result)?;
 
-            self.ledger_db
-                .put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target))?;
+            batch.put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target))?;
         }
-
-        self.ledger_db.flush()?;
 
         Ok(rollback_result)
     }

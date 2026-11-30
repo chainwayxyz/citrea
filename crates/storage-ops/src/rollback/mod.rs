@@ -2,15 +2,15 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use citrea_common::NodeType;
-use futures::future;
-use ledger::rollback_ledger;
-use native::rollback_native_db;
+use ledger::prepare_ledger_rollback;
+use native::prepare_native_db_rollback;
 use sov_db::schema::tables::{
     LastPrunedBlock, LightClientProofBySlotNumber, ProverLastScannedSlot,
 };
 use sov_db::schema::types::SlotNumber;
 use sov_db::state_db::StateDB;
-use state::rollback_state_db;
+use sov_schema_db::rocksdb::WriteBatch;
+use state::prepare_state_db_rollback;
 use tracing::info;
 use types::RollbackContext;
 
@@ -23,16 +23,35 @@ mod tests;
 mod types;
 mod versioned;
 
-fn check_rollback_result(
-    result: Result<anyhow::Result<()>, tokio::task::JoinError>,
+/// The rollback of the state or native DB, built but not written yet.
+pub(crate) struct PreparedRollback {
+    batch: WriteBatch,
+    /// How many versioned values the rollback deletes.
+    deletions: u64,
+}
+
+impl PreparedRollback {
+    /// Writes the rollback in one atomic, synchronous write.
+    fn commit(self, db: &sov_schema_db::DB, db_name: &str) -> anyhow::Result<()> {
+        db.write(self.batch)?;
+        info!(
+            "Rolled back {} versioned values from {db_name} DB",
+            self.deletions
+        );
+        Ok(())
+    }
+}
+
+/// Returns the result of the task that built the rollback of `db_name`, or the error that names
+/// the database.
+fn prepared<T>(
+    result: Result<anyhow::Result<T>, tokio::task::JoinError>,
     db_name: &str,
-) -> anyhow::Result<()> {
+) -> Result<T, String> {
     match result {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(anyhow::anyhow!(
-            "Failed to roll back {db_name} database: {e:?}"
-        )),
-        Err(e) => Err(anyhow::anyhow!(
+        Ok(Ok(prepared)) => Ok(prepared),
+        Ok(Err(e)) => Err(format!("Failed to roll back {db_name} database: {e:?}")),
+        Err(e) => Err(format!(
             "Rollback task for {db_name} database panicked: {e:?}"
         )),
     }
@@ -183,42 +202,72 @@ impl Rollback {
                 .transpose()?,
         };
 
-        let mut db_names = Vec::with_capacity(3);
-        let mut futures = Vec::with_capacity(3);
-
+        // Every database rollback is built before any is written, so that a row that cannot be
+        // rolled back leaves every database untouched.
         let ledger_db = self.ledger_db.clone();
-        let native_db = self.native_db.clone();
-        let state_db = self.state_db.clone();
-
-        let ledger_rollback_handle = tokio::task::spawn_blocking(move || {
-            let context = RollbackContext {
-                l2_target,
-                l1_target,
-                last_sequencer_commitment_index,
-            };
-            rollback_ledger(node_type, ledger_db, context)
+        let context = RollbackContext {
+            l2_target,
+            l1_target,
+            last_sequencer_commitment_index,
+        };
+        let ledger = tokio::task::spawn_blocking(move || {
+            prepare_ledger_rollback(node_type, ledger_db, context)
         });
-        db_names.push("ledger");
-        futures.push(ledger_rollback_handle);
+        let versioned = target_version.map(|target_version| {
+            let state_db = self.state_db.clone();
+            let native_db = self.native_db.clone();
+            (
+                tokio::task::spawn_blocking(move || {
+                    prepare_state_db_rollback(&state_db, target_version)
+                }),
+                tokio::task::spawn_blocking(move || {
+                    prepare_native_db_rollback(&native_db, target_version)
+                }),
+            )
+        });
 
-        if let Some(target_version) = target_version {
-            let state_db_rollback_handle =
-                tokio::task::spawn_blocking(move || rollback_state_db(state_db, target_version));
-
-            db_names.push("state");
-            futures.push(state_db_rollback_handle);
-
-            let native_db_rollback_handle =
-                tokio::task::spawn_blocking(move || rollback_native_db(native_db, target_version));
-
-            db_names.push("native");
-            futures.push(native_db_rollback_handle);
+        let ledger = prepared(ledger.await, "ledger");
+        let (state, native) = match versioned {
+            Some((state, native)) => (
+                prepared(state.await, "state").map(Some),
+                prepared(native.await, "native").map(Some),
+            ),
+            None => (Ok(None), Ok(None)),
+        };
+        let (ledger, state, native) = match (ledger, state, native) {
+            (Ok(ledger), Ok(state), Ok(native)) => (ledger, state, native),
+            (ledger, state, native) => {
+                let errors = [ledger.err(), state.err(), native.err()];
+                anyhow::bail!(
+                    "{}\nNo database was rolled back.",
+                    errors.into_iter().flatten().collect::<Vec<_>>().join("\n")
+                );
+            }
         };
 
-        let results = future::join_all(futures).await;
-        for (db_name, result) in db_names.into_iter().zip(results) {
-            check_rollback_result(result, db_name)?;
-        }
+        // The ledger goes first. A node that starts with its state one L2 block ahead of its
+        // ledger rolls the state back, while it refuses to start with the state behind it.
+        let ledger_db = self.ledger_db.clone();
+        let state_db = self.state_db.clone();
+        let native_db = self.native_db.clone();
+        tokio::task::spawn_blocking(move || {
+            ledger
+                .commit(&ledger_db)
+                .context("Failed to roll back ledger database. No database was rolled back.")?;
+            if let Some(state) = state {
+                state.commit(&state_db, "state").context(
+                    "Failed to roll back state database after the ledger database was rolled back. Run the rollback again before starting the node.",
+                )?;
+            }
+            if let Some(native) = native {
+                native.commit(&native_db, "native").context(
+                    "Failed to roll back native database after the ledger and state databases were rolled back. Run the rollback again before starting the node.",
+                )?;
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .context("Rollback task panicked")??;
 
         Ok(())
     }

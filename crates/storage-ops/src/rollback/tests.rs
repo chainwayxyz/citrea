@@ -24,7 +24,7 @@ use sov_rollup_interface::da::SequencerCommitment;
 use sov_rollup_interface::zk::batch_proof::output::v3::BatchProofCircuitOutputV3;
 use sov_rollup_interface::zk::{ProvingSessionInfo, Sp1ExecutionStats};
 use sov_schema_db::schema::{KeyCodec, KeyDecoder, KeyEncoder};
-use sov_schema_db::{Schema, DB};
+use sov_schema_db::{Schema, SchemaBatch, DB};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -125,20 +125,27 @@ impl TestDbs {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_rollback_reports_ledger_failure() {
+async fn test_rollback_reports_every_failure_and_writes_nothing() {
     // The full node ledger rollback reads `L2BlockByNumber`, which this ledger does not have.
     let dbs = TestDbs::open_with_ledger_tables(Some(&[
         LastPrunedBlock::table_name(),
         ProverLastScannedSlot::table_name(),
     ]));
+    dbs.commit_light_client_state_through(12);
+    put_malformed_native_key(&dbs.native);
 
     let err = dbs
         .rollback()
-        .execute(NodeType::FullNode, Some(5), None, None)
+        .execute(NodeType::FullNode, Some(9), None, None)
         .await
         .expect_err("ledger rollback failure must be reported");
 
-    assert!(err.to_string().contains("ledger"), "{err:?}");
+    let err = err.to_string();
+    assert!(err.contains("ledger"), "{err}");
+    assert!(err.contains("native"), "{err}");
+    // The state rollback alone would succeed, but rolling back the state without the ledger
+    // would leave the node unable to start.
+    assert_eq!(dbs.last_state_version(), 12);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -872,11 +879,14 @@ async fn test_batch_prover_ledger_rollback_counts_existing_tables() {
     put_slot_hashes(&dbs.ledger);
 
     let result = BatchProverLedgerRollback::new(dbs.ledger.clone())
-        .execute(RollbackContext {
-            l2_target: None,
-            l1_target: Some(L1_TARGET),
-            last_sequencer_commitment_index: Some(3),
-        })
+        .prepare(
+            RollbackContext {
+                l2_target: None,
+                l1_target: Some(L1_TARGET),
+                last_sequencer_commitment_index: Some(3),
+            },
+            &mut SchemaBatch::new(),
+        )
         .unwrap();
 
     // `rollback_ledger` looks the counters up by table name and warns about every table without
@@ -1133,24 +1143,29 @@ async fn test_native_rollback_deletes_every_version_above_target() {
     assert_eq!(left, expected);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn test_native_rollback_rejects_malformed_keys() {
-    let dbs = TestDbs::open();
-    // The scan reads the version from the end of the key, so it checks the length the key starts
-    // with instead of reading another row's bytes as one.
+/// Stores a native DB row whose key has a byte after its version.
+fn put_malformed_native_key(native: &DB) {
     let mut key =
         <(Vec<u8>, u64) as KeyEncoder<ModuleAccessoryState>>::encode_key(&(b"E/a".to_vec(), 11))
             .unwrap();
     key.push(0);
-    dbs.native
+    native
         .put_cf(
-            dbs.native
+            native
                 .get_cf_handle(ModuleAccessoryState::COLUMN_FAMILY_NAME)
                 .unwrap(),
             &key,
             &[],
         )
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_native_rollback_rejects_malformed_keys() {
+    let dbs = TestDbs::open();
+    // The scan reads the version from the end of the key, so it checks the length the key starts
+    // with instead of reading another row's bytes as one.
+    put_malformed_native_key(&dbs.native);
 
     let err = dbs
         .rollback()

@@ -22,10 +22,9 @@ impl LightClientLedgerRollback {
     fn rollback_slots_by_number(
         &self,
         l1_target: u64,
+        batch: &mut SchemaBatch,
         mut rollback_result: RollbackResult,
     ) -> Result {
-        let mut batch = SchemaBatch::new();
-
         for slot in slots_above::<LightClientProofBySlotNumber>(&self.ledger_db, l1_target)? {
             batch.delete::<LightClientProofBySlotNumber>(&slot)?;
             increment_table_counter!("LightClientProofBySlotNumber", rollback_result);
@@ -41,23 +40,20 @@ impl LightClientLedgerRollback {
             increment_table_counter!("SlotByHash", rollback_result);
         }
 
-        self.ledger_db.write_schemas(batch)?;
         Ok(rollback_result)
     }
 }
 
 impl LedgerNodeRollback for LightClientLedgerRollback {
-    fn execute(&self, context: RollbackContext) -> Result {
+    fn prepare(&self, context: RollbackContext, batch: &mut SchemaBatch) -> Result {
         let mut rollback_result = RollbackResult::default();
 
         if let Some(l1_target) = context.l1_target {
-            rollback_result = self.rollback_slots_by_number(l1_target, rollback_result)?;
+            rollback_result = self.rollback_slots_by_number(l1_target, batch, rollback_result)?;
 
-            self.ledger_db
-                .put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target))?;
+            batch.put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target))?;
         }
 
-        self.ledger_db.flush()?;
         Ok(rollback_result)
     }
 }

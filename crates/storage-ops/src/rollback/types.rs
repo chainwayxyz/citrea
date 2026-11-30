@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use sov_schema_db::SchemaBatch;
+
 pub type Result = anyhow::Result<RollbackResult>;
 
 #[derive(Default)]
@@ -14,5 +16,6 @@ pub struct RollbackContext {
 }
 
 pub trait LedgerNodeRollback {
-    fn execute(&self, context: RollbackContext) -> Result;
+    /// Adds the rollback of the ledger to `batch`, without writing it.
+    fn prepare(&self, context: RollbackContext, batch: &mut SchemaBatch) -> Result;
 }
