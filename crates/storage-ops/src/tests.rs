@@ -36,6 +36,7 @@ use crate::pruning::service::RetryBackoff;
 use crate::pruning::state::prune_state_db;
 use crate::pruning::{Pruner, PrunerService, ShutdownCheck};
 use crate::rollback::state::rollback_state_db;
+use crate::rollback::Rollback;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pruning_simple_run() {
@@ -342,6 +343,60 @@ async fn test_pruning_does_not_resume_a_target_at_or_above_the_head() {
         .unwrap()
         .is_some());
     assert_eq!(pruner.pending_target().unwrap(), Some(8));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rollback_rejects_targets_in_pruned_or_pending_history() {
+    type SaveCutoff = fn(&DB, &DB);
+    let saved_cutoffs: [(&str, SaveCutoff); 3] = [
+        ("finished run", |ledger_db, _| {
+            ledger_db.put::<LastPrunedBlock>(&(), &5).unwrap();
+        }),
+        ("RPC cutoff", |_, native_db| {
+            native_db
+                .put::<LastPrunedL2Height>(&PruningHeightKey::RpcCutoff, &5)
+                .unwrap();
+        }),
+        ("pending target", |_, native_db| {
+            native_db
+                .put::<LastPrunedL2Height>(&PruningHeightKey::PendingTarget, &5)
+                .unwrap();
+        }),
+    ];
+    for (saved, save_cutoff) in saved_cutoffs {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let config = RocksdbConfig::new(tmpdir.path(), None, None);
+        let ledger_db = LedgerDB::with_config(&config).unwrap();
+        let native_db = Arc::new(NativeDB::setup_schema_db(&config).unwrap());
+        for height in 1..=10 {
+            ledger_db
+                .inner()
+                .put::<L2BlockByNumber>(&L2BlockNumber(height), &l2_block_with_tx_body(height))
+                .unwrap();
+        }
+        save_cutoff(&ledger_db.inner(), &native_db);
+        let rollback = Rollback::new(
+            ledger_db.inner(),
+            Arc::new(StateDB::setup_schema_db(&config).unwrap()),
+            native_db,
+        );
+
+        for target in [4, 5] {
+            let error = rollback
+                .execute(NodeType::FullNode, Some(target), None, None)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("pruned"),
+                "{saved}, target {target}: {error:?}"
+            );
+            assert_eq!(
+                ledger_db.get_head_l2_block_height().unwrap(),
+                Some(10),
+                "{saved}, target {target}"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

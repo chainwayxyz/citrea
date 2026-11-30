@@ -106,6 +106,10 @@ This is useful for:
 - Testing pruning behavior
 - Migrating from archive to pruned mode
 
+## Rolling Back a Pruned Node
+
+A pruned node can only be rolled back to an L2 block above its pruning cutoff. `citrea-cli rollback` rejects an L2 target at or below the pruning cutoff, which includes the target of an interrupted pruning run, and leaves the databases unchanged.
+
 ## Examples
 
 ### Testnet Full Node with Pruning

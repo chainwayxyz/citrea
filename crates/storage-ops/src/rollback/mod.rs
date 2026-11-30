@@ -11,6 +11,8 @@ use state::rollback_state_db;
 use tracing::info;
 use types::RollbackContext;
 
+use crate::pruning::pruned_l2_cutoff;
+
 mod ledger;
 mod native;
 mod node;
@@ -53,6 +55,20 @@ impl Rollback {
             "Rolling back {:?} node until L2 {:?}, L1 {:?}",
             node_type, l2_target, l1_target
         );
+
+        // The target becomes the head, so it has to be a block that pruning keeps. Otherwise
+        // the node would serve a pruned block as its latest one, and a pending pruning run would
+        // delete the head when it resumes. Light client provers do not hold L2 blocks.
+        if let Some(l2_target) = l2_target {
+            if !matches!(node_type, NodeType::LightClientProver) {
+                if let Some(cutoff) = pruned_l2_cutoff(&self.ledger_db, &self.native_db)? {
+                    anyhow::ensure!(
+                        l2_target > cutoff,
+                        "Cannot roll back to L2 block {l2_target}: L2 blocks up to {cutoff} are pruned or being pruned"
+                    );
+                }
+            }
+        }
 
         let mut futures = Vec::with_capacity(3);
 
