@@ -476,7 +476,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
             .transactions
             .get(tx_number as usize, &mut working_set.accessory_state())
         else {
-            return Ok(None);
+            return Err(EthApiError::from(
+                self.missing_block_body(block.header.number, working_set),
+            )
+            .into());
         };
 
         let tx_info = TransactionInfo {
@@ -521,7 +524,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
             .transactions
             .get(tx_number as usize, &mut working_set.accessory_state())
         else {
-            return Ok(None);
+            return Err(EthApiError::from(
+                self.missing_block_body(block.header.number, working_set),
+            )
+            .into());
         };
 
         Ok(Some(tx.signed_transaction.encoded_2718().into()))
@@ -554,7 +560,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
             .transactions
             .get(tx_number as usize, &mut working_set.accessory_state())
         else {
-            return Ok(None);
+            return Err(EthApiError::from(
+                self.missing_block_body(block.header.number, working_set),
+            )
+            .into());
         };
 
         let tx_info = TransactionInfo {
@@ -599,7 +608,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
             .transactions
             .get(tx_number as usize, &mut working_set.accessory_state())
         else {
-            return Ok(None);
+            return Err(EthApiError::from(
+                self.missing_block_body(block.header.number, working_set),
+            )
+            .into());
         };
 
         Ok(Some(tx.signed_transaction.encoded_2718().into()))
@@ -616,10 +628,16 @@ impl<C: sov_modules_api::Context> Evm<C> {
         else {
             return Ok(None);
         };
-        let receipt = self
+        let Some(receipt) = self
             .receipts
-            .get(number as usize, &mut working_set.accessory_state());
-        Ok(receipt.map(|receipt| build_rpc_receipt(&block, tx, number, receipt)))
+            .get(number as usize, &mut working_set.accessory_state())
+        else {
+            return Err(EthApiError::from(
+                self.missing_block_body(block.header.number, working_set),
+            )
+            .into());
+        };
+        Ok(Some(build_rpc_receipt(&block, tx, number, receipt)))
     }
 
     /// Handler for: `eth_call`, bounded by the server's RPC gas cap.
@@ -1878,7 +1896,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 .blocks
                 .get(idx as usize, &mut working_set.accessory_state())
             else {
-                self.check_if_l2_block_pruned(idx, working_set)?;
+                self.check_if_missing_block_pruned(idx, working_set)?;
                 return Err(ProviderError::BlockBodyIndicesNotFound(idx).into());
             };
 
@@ -2097,6 +2115,19 @@ impl<C: sov_modules_api::Context> Evm<C> {
             return Ok(block);
         }
         // The block may have been pruned since the check above.
+        self.check_if_missing_block_pruned(block_number, working_set)?;
+        Ok(block)
+    }
+
+    /// Returns `ProviderError::StateAtBlockPruned` if a block that is missing was pruned, which
+    /// may have happened since its pruning was last checked. Older pruning runs deleted the
+    /// genesis block but kept its state, so a missing genesis block counts as pruned once any
+    /// block was.
+    fn check_if_missing_block_pruned(
+        &self,
+        block_number: u64,
+        working_set: &mut WorkingSet<C::Storage>,
+    ) -> Result<(), ProviderError> {
         self.check_if_l2_block_pruned(block_number, working_set)?;
         if block_number == 0
             && working_set
@@ -2104,10 +2135,9 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 .map_err(|error| ProviderError::other(std::io::Error::other(error)))?
                 .is_some_and(|height| height > 0)
         {
-            // Older pruning runs deleted the genesis block but kept its state.
-            return Err(ProviderError::StateAtBlockPruned(0).into());
+            return Err(ProviderError::StateAtBlockPruned(0));
         }
-        Ok(block)
+        Ok(())
     }
 
     /// Returns the block number given block hash
