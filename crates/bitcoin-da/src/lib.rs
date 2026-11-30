@@ -15,14 +15,17 @@
 //!
 //! - The inscription pattern is cheaper than the classical approach.
 //!   And it may look like this:
-//!     <pubkey>
-//!     OP_CHECKSIG
-//!     OP_FALSE
-//!     OP_IF
-//!       OP_PUSHDATA ...
-//!       OP_PUSHDATA ...
-//!       ...
-//!     OP_ENDIF
+//!
+//!   ```text
+//!   <pubkey>
+//!   OP_CHECKSIG
+//!   OP_FALSE
+//!   OP_IF
+//!     OP_PUSHDATA ...
+//!     OP_PUSHDATA ...
+//!     ...
+//!   OP_ENDIF
+//!   ```
 //!
 //! - In order to find our data in the Bitcoin blockchain, we use the `reveal_tx_prefix`.
 //!   It is a prefix of the wtxid of the reveal transaction.

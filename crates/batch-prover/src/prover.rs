@@ -373,7 +373,7 @@ where
     ///
     /// # Arguments
     /// * `commitments` - A mutable reference to the vector of pending commitments
-    ///    This vector is mutable because it will be updated with the filtered commitments.
+    ///   This vector is mutable because it will be updated with the filtered commitments.
     /// * `mode` - The partition mode to use for partitioning the commitments
     ///
     /// # Returns
