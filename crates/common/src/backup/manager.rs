@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -65,12 +66,29 @@ struct BackupCheckpoint {
 }
 
 impl BackupCheckpoint {
-    const DIR_PREFIX: &'static str = ".backup-checkpoint-";
+    /// A file in every checkpoint directory that holds the name of the db the checkpoint is of.
+    const OWNER_FILE: &'static str = "backup-checkpoint-owner";
+
+    /// The directory that holds `db` and its checkpoints, and the name of the db's directory.
+    fn location(db: &sov_schema_db::DB) -> anyhow::Result<(&Path, &OsStr)> {
+        let path = db.path();
+        let parent = path.parent().context("Database path has no parent")?;
+        let name = path.file_name().context("Database path has no name")?;
+        Ok((parent, name))
+    }
+
+    /// The prefix of the checkpoint directories of the db named `db_name`.
+    fn dir_prefix(db_name: &OsStr) -> OsString {
+        let mut prefix = OsString::from(".");
+        prefix.push(db_name);
+        prefix.push(".backup-checkpoint-");
+        prefix
+    }
 
     fn create(db: &sov_schema_db::DB) -> anyhow::Result<Self> {
-        let parent = db.path().parent().context("Database path has no parent")?;
+        let (parent, name) = Self::location(db)?;
         let dir = tempfile::Builder::new()
-            .prefix(Self::DIR_PREFIX)
+            .prefix(&Self::dir_prefix(name))
             .tempdir_in(parent)
             .context("Failed to create a backup checkpoint directory")?
             .keep();
@@ -78,6 +96,13 @@ impl BackupCheckpoint {
             path: dir.join("checkpoint"),
             dir,
         };
+        // Mark the directory before checkpointing into it, so that a checkpoint that a crash
+        // leaves behind can be found and removed.
+        std::fs::write(
+            checkpoint.dir.join(Self::OWNER_FILE),
+            name.as_encoded_bytes(),
+        )
+        .context("Failed to mark the backup checkpoint directory")?;
         info!("Creating backup checkpoint {}", checkpoint.path.display());
         db.create_checkpoint(&checkpoint.path)?;
         Ok(checkpoint)
@@ -89,10 +114,14 @@ impl BackupCheckpoint {
     /// files, so a leftover keeps files that the db has compacted away since, and can take as
     /// much disk as the db itself. Call it only with `db` open and no backup of it running:
     /// RocksDB's lock keeps other processes from opening the db, so they cannot be backing it up.
+    ///
+    /// Only removes directories that name `db` in their owner file. Others, such as backups that
+    /// an operator keeps next to the dbs, are left alone, whatever their name.
     fn remove_interrupted(db: &sov_schema_db::DB) {
-        let Some(parent) = db.path().parent() else {
+        let Ok((parent, name)) = Self::location(db) else {
             return;
         };
+        let prefix = Self::dir_prefix(name);
         let entries = match std::fs::read_dir(parent) {
             Ok(entries) => entries,
             Err(e) => {
@@ -104,15 +133,20 @@ impl BackupCheckpoint {
             }
         };
         for entry in entries.flatten() {
-            let is_checkpoint = entry
+            let has_prefix = entry
                 .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(Self::DIR_PREFIX));
+                .as_encoded_bytes()
+                .starts_with(prefix.as_encoded_bytes());
             // `file_type` does not follow symlinks, so a link is never followed and emptied.
-            if !is_checkpoint || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if !has_prefix || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
             let dir = entry.path();
+            let is_owned = std::fs::read(dir.join(Self::OWNER_FILE))
+                .is_ok_and(|owner| owner == name.as_encoded_bytes());
+            if !is_owned {
+                continue;
+            }
             info!("Removing interrupted backup checkpoint {}", dir.display());
             if let Err(e) = std::fs::remove_dir_all(&dir) {
                 warn!(
@@ -646,6 +680,53 @@ mod tests {
         assert!(unrelated.is_dir());
         // Checkpoints still work once the leftover is gone.
         assert!(BackupCheckpoint::create(&db).unwrap().path.is_dir());
+    }
+
+    #[test]
+    fn test_registering_a_db_removes_only_checkpoints_it_owns() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = RocksdbConfig::new(dir.path(), None, None);
+        let native_db = Arc::new(NativeDB::setup_schema_db(&config).unwrap());
+        let ledger_db = LedgerDB::with_config(&config).unwrap().inner();
+        let interrupted = |db: &sov_schema_db::DB| {
+            let checkpoint = BackupCheckpoint::create(db).unwrap();
+            let dir = checkpoint.dir.clone();
+            std::mem::forget(checkpoint);
+            dir
+        };
+        let native_leftover = interrupted(&native_db);
+        let ledger_leftover = interrupted(&ledger_db);
+        // An operator may keep backups next to the dbs, under names like the checkpoints'.
+        let storage = native_db.path().parent().unwrap();
+        let backups = [
+            storage.join(".backup-checkpoint-daily"),
+            storage.join(format!(
+                ".{}.backup-checkpoint-daily",
+                NativeDB::DB_PATH_SUFFIX
+            )),
+        ];
+        for backup in &backups {
+            std::fs::create_dir(backup).unwrap();
+            std::fs::write(backup.join("file"), b"keep").unwrap();
+        }
+
+        let manager = BackupManager::new(NodeType::FullNode, None, None);
+        manager
+            .register_database(NativeDB::DB_PATH_SUFFIX.to_string(), native_db)
+            .unwrap();
+        assert!(!native_leftover.exists());
+        assert!(ledger_leftover.is_dir());
+        for backup in &backups {
+            assert_eq!(std::fs::read(backup.join("file")).unwrap(), b"keep");
+        }
+
+        manager
+            .register_database(LedgerDB::DB_PATH_SUFFIX.to_string(), ledger_db)
+            .unwrap();
+        assert!(!ledger_leftover.exists());
+        for backup in &backups {
+            assert_eq!(std::fs::read(backup.join("file")).unwrap(), b"keep");
+        }
     }
 
     #[tokio::test]
