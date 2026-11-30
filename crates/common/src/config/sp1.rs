@@ -52,6 +52,10 @@ pub struct NetworkRequestConfig {
     /// at least 40 minutes. Capped at the network's 24 hours. Above 0.
     #[serde(default = "default_deadline_percent")]
     pub deadline_percent: u64,
+    /// Seconds a request still undelivered past its deadline is polled before it is resubmitted.
+    /// The network leaves such requests assigned instead of expiring them.
+    #[serde(default = "default_overdue_grace_secs")]
+    pub overdue_grace_secs: u64,
 }
 
 #[inline]
@@ -86,6 +90,11 @@ const fn default_deadline_percent() -> u64 {
     100
 }
 
+#[inline]
+const fn default_overdue_grace_secs() -> u64 {
+    600
+}
+
 impl Default for NetworkRequestConfig {
     fn default() -> Self {
         Self {
@@ -95,6 +104,7 @@ impl Default for NetworkRequestConfig {
             auction_timeout_secs: default_auction_timeout_secs(),
             min_auction_period_secs: default_min_auction_period_secs(),
             deadline_percent: default_deadline_percent(),
+            overdue_grace_secs: default_overdue_grace_secs(),
         }
     }
 }
@@ -129,6 +139,7 @@ impl FromEnv for NetworkRequestConfig {
                 default_min_auction_period_secs(),
             )?,
             deadline_percent: read("SP1_DEADLINE_PERCENT", default_deadline_percent())?,
+            overdue_grace_secs: read("SP1_OVERDUE_GRACE_SECS", default_overdue_grace_secs())?,
         })
     }
 }
