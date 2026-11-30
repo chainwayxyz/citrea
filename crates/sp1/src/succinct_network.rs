@@ -386,7 +386,7 @@ pub fn prove_on_network(
                 // clock ahead of the network's, settle the request first.
                 let since = *overdue_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= overdue_grace {
-                    counter!("sp1_network_overdue_resubmits").increment(1);
+                    tracing::warn!(%error, ?overdue_grace, "SP1 network request is still undelivered after the grace period");
                     NetworkRetry::Resubmit
                 } else {
                     NetworkRetry::Overdue
@@ -423,6 +423,7 @@ pub fn prove_on_network(
             NetworkRetry::Resubmit => {
                 pending = None;
                 polls_failing_since = None;
+                counter!("sp1_network_undelivered_resubmits").increment(1);
                 // The network expired the request undelivered, or it is a grace period past its
                 // deadline, so give the next one twice as long.
                 timeout_secs = raised(timeout_secs, 200, MAX_REQUEST_TIMEOUT_SECS);
