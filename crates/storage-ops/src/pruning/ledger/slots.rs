@@ -4,7 +4,7 @@ use sov_db::schema::tables::{
     CommitmentsByNumber, L2RangeByL1Height, LightClientProofBySlotNumber, ProofsBySlotNumber,
     ProofsBySlotNumberV2, ShortHeaderProofBySlotHash, SlotByHash, VerifiedBatchProofsBySlotNumber,
 };
-use sov_db::schema::types::{L2BlockNumber, SlotNumber};
+use sov_db::schema::types::{L2BlockNumber, L2HeightRange, SlotNumber};
 use sov_schema_db::{ScanDirection, DB};
 
 use crate::pruning::{BoundedBatch, ShutdownCheck};
@@ -15,6 +15,9 @@ pub(crate) fn prune_slots(
     up_to_block: u64,
     shutdown_signal: Option<&GracefulShutdown>,
 ) -> anyhow::Result<u64> {
+    // Slot ranges are keyed by borsh, little-endian, slot numbers, so RocksDB does not store them
+    // in slot order: slot 256 comes before slot 255. Check every range against the cutoff.
+    let is_pruned = |l2_range: &L2HeightRange| l2_range.1 <= L2BlockNumber(up_to_block);
     let mut slots_to_l2_range = ledger_db
         .iter_with_direction::<L2RangeByL1Height>(Default::default(), ScanDirection::Forward)?;
     slots_to_l2_range.seek_to_first();
@@ -25,10 +28,9 @@ pub(crate) fn prune_slots(
         shutdown.check()?;
 
         let record = record?;
-        if record.value.1 > L2BlockNumber(up_to_block) {
-            break;
+        if is_pruned(&record.value) {
+            last_pruned_slot = last_pruned_slot.max(Some(record.key));
         }
-        last_pruned_slot = Some(record.key);
     }
     let Some(last_pruned_slot) = last_pruned_slot else {
         return Ok(0);
@@ -62,7 +64,11 @@ pub(crate) fn prune_slots(
     for record in slots_to_l2_range {
         shutdown.check()?;
 
-        let slot_height = record?.key;
+        let record = record?;
+        if !is_pruned(&record.value) {
+            continue;
+        }
+        let slot_height = record.key;
         batch.delete::<L2RangeByL1Height>(&slot_height)?;
         batch.delete::<CommitmentsByNumber>(&slot_height)?;
 
@@ -77,9 +83,6 @@ pub(crate) fn prune_slots(
 
         batch.write_if_full()?;
         deleted += 1;
-        if slot_height == last_pruned_slot {
-            break;
-        }
     }
 
     batch.write()?;

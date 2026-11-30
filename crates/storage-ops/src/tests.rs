@@ -1054,6 +1054,73 @@ fn test_pruning_ledger_slots_with_unordered_hashes() {
 }
 
 #[test]
+fn test_pruning_ledger_slots_in_numeric_order() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let rocksdb_config = RocksdbConfig::new(tmpdir.path(), None, None);
+    let ledger_db = LedgerDB::with_config(&rocksdb_config).unwrap().inner();
+
+    // Slot ranges are keyed by borsh, little-endian, slot numbers, so RocksDB stores slot 256
+    // before 255, and 255 before 511. Only the ranges of 255 and 256 end at the cutoff.
+    let slots = [(255, 1..=5), (256, 6..=10), (511, 11..=20)];
+    let hash = |slot: u64| {
+        let mut hash = [0; 32];
+        hash[..8].copy_from_slice(&slot.to_be_bytes());
+        hash
+    };
+    for (slot, l2_blocks) in slots.clone() {
+        let slot_number = SlotNumber(slot);
+        ledger_db
+            .put::<L2RangeByL1Height>(
+                &slot_number,
+                &(
+                    L2BlockNumber(*l2_blocks.start()),
+                    L2BlockNumber(*l2_blocks.end()),
+                ),
+            )
+            .unwrap();
+        ledger_db
+            .put::<CommitmentsByNumber>(&slot_number, &vec![])
+            .unwrap();
+        ledger_db
+            .put::<SlotByHash>(&hash(slot), &slot_number)
+            .unwrap();
+        ledger_db
+            .put::<ShortHeaderProofBySlotHash>(&hash(slot), &vec![1])
+            .unwrap();
+        ledger_db
+            .put::<VerifiedBatchProofsBySlotNumber>(&slot_number, &vec![])
+            .unwrap();
+    }
+
+    prune_ledger_db(NodeType::FullNode, ledger_db.clone(), 0, 10, None).unwrap();
+
+    for (slot, l2_blocks) in slots {
+        let kept = *l2_blocks.end() > 10;
+        let slot_number = SlotNumber(slot);
+        let present = [
+            ledger_db
+                .get::<L2RangeByL1Height>(&slot_number)
+                .unwrap()
+                .is_some(),
+            ledger_db
+                .get::<CommitmentsByNumber>(&slot_number)
+                .unwrap()
+                .is_some(),
+            ledger_db.get::<SlotByHash>(&hash(slot)).unwrap().is_some(),
+            ledger_db
+                .get::<ShortHeaderProofBySlotHash>(&hash(slot))
+                .unwrap()
+                .is_some(),
+            ledger_db
+                .get::<VerifiedBatchProofsBySlotNumber>(&slot_number)
+                .unwrap()
+                .is_some(),
+        ];
+        assert_eq!(present, [kept; 5], "slot {slot}");
+    }
+}
+
+#[test]
 fn test_pruning_keeps_slot_ranges_until_dependent_tables_are_pruned() {
     use sov_db::schema::tables::LEDGER_TABLES;
     use sov_schema_db::Schema;
