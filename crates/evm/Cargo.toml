@@ -43,11 +43,9 @@ alloy-rpc-types-trace = { workspace = true, optional = true }
 alloy-serde = { workspace = true, optional = true }
 alloy-sol-types = { workspace = true }
 k256 = { workspace = true, features = ["schnorr"] }
+reth-errors = { workspace = true, optional = true }
 reth-ethereum-primitives = { workspace = true, default-features = false }
 reth-primitives-traits = { workspace = true, default-features = false, features = ["serde"] }
-reth-provider = { workspace = true, optional = true }
-reth-rpc = { workspace = true, optional = true }
-reth-rpc-eth-api = { workspace = true, optional = true }
 reth-rpc-eth-types = { workspace = true, optional = true }
 reth-rpc-server-types = { workspace = true, optional = true }
 reth-rpc-types-compat = { workspace = true, optional = true }
@@ -66,11 +64,10 @@ hex = { workspace = true }
 rand = { workspace = true }
 rayon = { workspace = true }
 reth-chainspec = { workspace = true }
-reth-db = { workspace = true }
 reth-errors = { workspace = true }
 reth-rpc-eth-types = { workspace = true }
 rstest = "0.28.0"
-secp256k1 = { workspace = true }
+secp256k1 = { workspace = true, features = ["rand"] }
 sha2 = { workspace = true }
 sov-keys = { path = "../sovereign-sdk/module-system/sov-keys" }
 sov-modules-api = { path = "../sovereign-sdk/module-system/sov-modules-api", features = ["macros"] }
@@ -87,18 +84,19 @@ native = [
   "sov-state/native",
   "sov-modules-api/native",
 
-  "dep:reth-rpc",
   "dep:reth-rpc-eth-types",
-  "dep:reth-rpc-eth-api",
   "dep:reth-rpc-server-types",
   "dep:reth-rpc-types-compat",
   "revm/serde",
   "revm/memory_limit",
+  "revm/optional_block_gas_limit",
+  "revm/optional_eip3607",
+  "revm/optional_no_base_fee",
   "dep:reth-tasks",
   "dep:reth-transaction-pool",
   "alloy-consensus/secp256k1",
   "dep:revm-inspectors",
-  "dep:reth-provider",
+  "dep:reth-errors",
   "dep:alloy-rpc-types",
   "dep:alloy-rpc-types-eth",
   "dep:alloy-rpc-types-trace",

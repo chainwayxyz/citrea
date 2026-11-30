@@ -6,8 +6,9 @@ use alloy_rpc_types_trace::geth::{
     CallFrame, FourByteFrame, GethDebugBuiltInTracerType, GethDebugTracerType,
     GethDebugTracingOptions, GethTrace, NoopFrame, PreStateConfig, PreStateFrame,
 };
-use reth_rpc_eth_api::FromEthApiError;
-use reth_rpc_eth_types::error::{EthApiError, EthResult, RpcInvalidTransactionError};
+use reth_rpc_eth_types::error::{
+    EthApiError, EthResult, FromEthApiError, RpcInvalidTransactionError,
+};
 use revm::context::result::{EVMError, ResultAndState};
 use revm::context::{CfgEnv, JournalTr, Transaction, TxEnv};
 use revm::{Context, DatabaseRef, ExecuteEvm, Inspector, Journal};

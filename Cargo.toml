@@ -82,7 +82,7 @@ itertools = { version = "0.15.0", default-features = false }
 jmt = { git = "https://github.com/chainwayxyz/jmt.git", rev = "789491939c3ab5c5fe3f0c50fcd0262d138c92bd" }
 jsonrpsee = { version = "=0.26.0", features = ["jsonrpsee-types"] }
 k256 = { version = "0.13.4" }
-lru = "0.19.0"
+lru = "0.18.5"
 hex = { version = "0.4.3", default-features = false, features = ["alloc", "serde"] }
 log-panics = { version = "2", features = ["with-backtrace"] }
 metrics = "0.24.6"
@@ -91,7 +91,7 @@ metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 metrics-util = "0.20.4"
 # SP1 v6 executor requires UUID >= 1.17. Newer uuid releases need serde_core, blocked by the serde pin below.
 uuid = { version = "1.18.1", default-features = false, features = ["serde", "borsh", "v7"] }
-parking_lot = "0.13.0"
+parking_lot = "0.12.5"
 proptest = { version = "1.6.0", default-features = false, features = ["alloc"] }
 rand = "0.8.8"
 rayon = "1.12.0"
@@ -113,7 +113,7 @@ toml = { version = "0.9.5", default-features = false, features = ["parse", "serd
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "fs"] }
 tokio-stream = { version = "0.1.19" }
-tower-http = { version = "0.7.1", features = ["cors"] }
+tower-http = { version = "0.6.11", features = ["cors"] }
 tower = { version = "0.5.2", features = ["util", "timeout"] }
 url = { version = "2.5.8" }
 
@@ -132,17 +132,13 @@ reth-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", def
 reth-execution-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
 reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
 reth-rpc-eth-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false, features = ["js-tracer"] }
-reth-rpc-eth-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
 reth-rpc-server-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
 reth-rpc-types-compat = { package = "reth-rpc-convert", git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-node-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
 reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-provider = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
 reth-tasks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-db = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
+reth-storage-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false, features = ["std"] }
+reth-db-models = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
 reth-trie = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-rpc = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-stages = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
 
 revm = { version = "=43.0.3", features = ["serde", "bn"], default-features = false }
 revm-primitives = { version = "=43.0.0", default-features = false }

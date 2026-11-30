@@ -8,8 +8,7 @@ use alloy_rpc_types_trace::geth::{
     AccountState, GethDebugBuiltInTracerType, GethDebugTracerType, PreStateConfig, PreStateFrame,
     PreStateMode,
 };
-use reth_rpc_eth_api::FromEthApiError;
-use reth_rpc_eth_types::error::{EthApiError, EthResult};
+use reth_rpc_eth_types::error::{EthApiError, EthResult, FromEthApiError};
 use revm::state::EvmState;
 use revm::DatabaseRef;
 use revm_inspectors::tracing::types::CallTraceNode;
