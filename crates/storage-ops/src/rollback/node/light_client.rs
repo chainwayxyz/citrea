@@ -51,7 +51,12 @@ impl LedgerNodeRollback for LightClientLedgerRollback {
         if let Some(l1_target) = context.l1_target {
             rollback_result = self.rollback_slots_by_number(l1_target, batch, rollback_result)?;
 
-            batch.put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target))?;
+            // Without a last scanned L1 height, the prover starts at its configured initial DA
+            // height. Saving the target would make it start right after the target, which is
+            // before that height if the initial DA height passed to the rollback is too low.
+            if self.ledger_db.get::<ProverLastScannedSlot>(&())?.is_some() {
+                batch.put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target))?;
+            }
         }
 
         Ok(rollback_result)

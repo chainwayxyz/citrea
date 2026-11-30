@@ -388,10 +388,9 @@ async fn test_light_client_prover_rollback_before_saving_first_l1_cursor() {
         .unwrap();
 
     assert_eq!(dbs.last_state_version(), 0);
-    assert_eq!(
-        dbs.ledger.get::<ProverLastScannedSlot>(&()).unwrap(),
-        Some(SlotNumber(100))
-    );
+    // The prover keeps starting at its configured initial DA height, even if the one passed to
+    // the rollback was wrong.
+    assert_eq!(dbs.ledger.get::<ProverLastScannedSlot>(&()).unwrap(), None);
 }
 
 /// Slots on both sides of 256, where the little-endian key order of the slot-keyed ledger tables
