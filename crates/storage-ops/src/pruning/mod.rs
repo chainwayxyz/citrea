@@ -6,8 +6,12 @@ use citrea_common::NodeType;
 use futures::future;
 use native::prune_native_db;
 use reth_tasks::shutdown::GracefulShutdown;
-use sov_db::schema::tables::{LastPrunedBlock, LastPrunedL2Height, PruningHeightKey};
-use sov_schema_db::schema::{KeyCodec, ValueCodec};
+use sov_db::schema::tables::{
+    L2BlockByNumber, LastPrunedBlock, LastPrunedL2Height, PruningHeightKey,
+};
+use sov_db::schema::types::L2BlockNumber;
+use sov_schema_db::rocksdb::IteratorMode;
+use sov_schema_db::schema::{KeyCodec, KeyDecoder, ValueCodec};
 use sov_schema_db::{Schema, SchemaBatch, DB};
 use state::prune_state_db;
 use tracing::info;
@@ -104,6 +108,34 @@ impl<'a> ShutdownCheck<'a> {
     }
 }
 
+/// The highest L2 block that pruning has deleted or may have started deleting, if any.
+///
+/// A run saves its target before it deletes anything, so an interrupted run may have deleted
+/// blocks up to its target.
+pub(crate) fn pruned_l2_cutoff(ledger_db: &DB, native_db: &DB) -> anyhow::Result<Option<u64>> {
+    let cutoffs = [
+        ledger_db.get::<LastPrunedBlock>(&())?,
+        native_db.get::<LastPrunedL2Height>(&PruningHeightKey::RpcCutoff)?,
+        native_db.get::<LastPrunedL2Height>(&PruningHeightKey::PendingTarget)?,
+    ];
+    Ok(cutoffs.into_iter().flatten().max())
+}
+
+/// The height of the newest L2 block. Reads only its key, so that an undecodable block does not
+/// stop pruning from reaching it and reporting it.
+fn head_l2_height(ledger_db: &DB) -> anyhow::Result<Option<u64>> {
+    let blocks = ledger_db.get_cf_handle(L2BlockByNumber::COLUMN_FAMILY_NAME)?;
+    let Some((key, _)) = ledger_db
+        .iter_cf(blocks, Some(IteratorMode::End))
+        .next()
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    let height = <L2BlockNumber as KeyDecoder<L2BlockByNumber>>::decode_key(&key)?;
+    Ok(Some(height.0))
+}
+
 fn check_pruning_result(
     result: Result<anyhow::Result<()>, tokio::task::JoinError>,
     db_name: &str,
@@ -195,11 +227,17 @@ impl Pruner {
             _ => 0,
         };
 
-        let up_to_block = up_to_block.max(previous_cutoff.unwrap_or(0)).max(
-            self.native_db
-                .get::<LastPrunedL2Height>(&PruningHeightKey::RpcCutoff)?
-                .unwrap_or(0),
-        );
+        let up_to_block =
+            up_to_block.max(pruned_l2_cutoff(&self.ledger_db, &self.native_db)?.unwrap_or(0));
+        // A rollback by a release that did not check for pruning can leave a saved target at or
+        // above the head. Pruning up to it would delete the head, which the node serves as its
+        // latest block.
+        if let Some(head) = head_l2_height(&self.ledger_db)? {
+            anyhow::ensure!(
+                up_to_block < head,
+                "Cannot prune up to L2 block {up_to_block}: it is at or above the head, L2 block {head}"
+            );
+        }
 
         // Make the range unavailable to both RPC providers before deleting any data.
         // Keep the target across restarts until every database has finished pruning.

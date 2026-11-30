@@ -12,9 +12,9 @@ use sov_db::native_db::NativeDB;
 use sov_db::rocks_db_config::RocksdbConfig;
 use sov_db::schema::tables::{
     CommitmentsByNumber, JmtNodes, JmtValues, KeyHashToKey, L2BlockByHash, L2BlockByNumber,
-    L2RangeByL1Height, L2Witness, LastPrunedL2Height, LightClientProofBySlotNumber,
-    ModuleAccessoryState, ProofsBySlotNumber, ProofsBySlotNumberV2, ProverStateDiffs,
-    PruningHeightKey, ShortHeaderProofBySlotHash, SlotByHash, StaleNodes,
+    L2RangeByL1Height, L2Witness, LastPrunedBlock, LastPrunedL2Height,
+    LightClientProofBySlotNumber, ModuleAccessoryState, ProofsBySlotNumber, ProofsBySlotNumberV2,
+    ProverStateDiffs, PruningHeightKey, ShortHeaderProofBySlotHash, SlotByHash, StaleNodes,
     VerifiedBatchProofsBySlotNumber,
 };
 use sov_db::schema::types::l2_block::{StoredL2Block, StoredTransaction};
@@ -160,6 +160,10 @@ async fn test_pruning_retries_a_failed_run_without_new_blocks() {
     ledger_db
         .put::<RawL2BlockByNumber>(&5, &vec![0xff])
         .unwrap();
+    // Pruning keeps the head.
+    ledger_db
+        .put::<L2BlockByNumber>(&L2BlockNumber(6), &l2_block_with_tx_body(6))
+        .unwrap();
     let pruner = Pruner::new(
         PruningConfig { distance: 5 },
         ledger_db.clone(),
@@ -284,6 +288,60 @@ async fn test_pruning_below_head() {
             .unwrap();
         assert_eq!(block.txs[0].body.is_none(), height <= 17, "block {height}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pruning_does_not_resume_a_target_at_or_above_the_head() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let config = RocksdbConfig::new(tmpdir.path(), None, None);
+    let ledger_db = LedgerDB::with_config(&config).unwrap();
+    let native_db = Arc::new(NativeDB::setup_schema_db(&config).unwrap());
+    let head = 5;
+    for height in 1..=head {
+        ledger_db
+            .inner()
+            .put::<L2BlockByNumber>(&L2BlockNumber(height), &l2_block_with_tx_body(height))
+            .unwrap();
+        // EVM blocks are written at block_number + 1.
+        native_db
+            .put::<ModuleAccessoryState>(
+                &(format!("E/blocks/e{height}").into_bytes(), height + 1),
+                &Some(vec![1]),
+            )
+            .unwrap();
+    }
+    // A run saved its target before deleting anything, and the chain was then rolled back below
+    // it, by a release that did not check for pruning.
+    for key in [PruningHeightKey::RpcCutoff, PruningHeightKey::PendingTarget] {
+        native_db.put::<LastPrunedL2Height>(&key, &8).unwrap();
+    }
+    ledger_db.inner().put::<LastPrunedBlock>(&(), &8).unwrap();
+    let pruner = Pruner::new(
+        PruningConfig { distance: 3 },
+        ledger_db.inner(),
+        Arc::new(StateDB::setup_schema_db(&config).unwrap()),
+        native_db.clone(),
+    );
+
+    let error = pruner.prune(NodeType::FullNode, 2, None).await.unwrap_err();
+    assert!(error.to_string().contains("head"), "{error:?}");
+    let error = pruner
+        .prune_below_head(NodeType::FullNode, head)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("head"), "{error:?}");
+
+    let head_block = ledger_db
+        .inner()
+        .get::<L2BlockByNumber>(&L2BlockNumber(head))
+        .unwrap()
+        .unwrap();
+    assert!(head_block.txs[0].body.is_some());
+    assert!(native_db
+        .get::<ModuleAccessoryState>(&(format!("E/blocks/e{head}").into_bytes(), head + 1))
+        .unwrap()
+        .is_some());
+    assert_eq!(pruner.pending_target().unwrap(), Some(8));
 }
 
 #[tokio::test(flavor = "multi_thread")]
