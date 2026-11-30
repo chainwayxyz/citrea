@@ -50,6 +50,8 @@ pub struct BackupManager {
     l2_processing_lock: Mutex<()>,
     /// Serializes backup creation and background pruning.
     backup_or_prune: Arc<Semaphore>,
+    /// Serializes backup creation and purging, which only touch backups.
+    backups: Arc<Semaphore>,
     /// Backup configuration. Holds required and optional dirs.
     pub config: BackupConfig,
 }
@@ -173,6 +175,7 @@ impl BackupManager {
             l2_processing_lock: Mutex::new(()),
             config,
             backup_or_prune: Arc::new(Semaphore::new(1)),
+            backups: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -244,7 +247,12 @@ impl BackupManager {
         path: Option<PathBuf>,
         ledger_db: &LedgerDB,
     ) -> anyhow::Result<CreateBackupInfo> {
-        let permit = Arc::new(self.backup_or_prune.clone().acquire_owned().await?);
+        // Pruning goes first, so that a backup waiting for a purge does not hold up pruning for
+        // longer than the purge.
+        let permits = Arc::new((
+            self.backup_or_prune.clone().acquire_owned().await?,
+            self.backups.clone().acquire_owned().await?,
+        ));
 
         let backup_path = path
             .as_ref()
@@ -291,10 +299,10 @@ impl BackupManager {
 
         let mut handles = Vec::new();
         for (path, checkpoint) in checkpoints {
-            let permit = permit.clone();
+            let permits = permits.clone();
             handles.push(tokio::task::spawn_blocking(move || {
                 // The backup can continue even if its RPC request is cancelled.
-                let _permit = permit;
+                let _permits = permits;
                 sov_schema_db::DB::backup_checkpoint(&checkpoint.path, &path)
             }));
         }
@@ -492,7 +500,8 @@ impl BackupManager {
         num_to_keep: Option<u32>,
         backup_id: Option<u32>,
     ) -> anyhow::Result<()> {
-        let _permit = self.backup_or_prune.acquire().await?;
+        // Purging does not read the databases, so it can run during a pruning run.
+        let _permit = self.backups.acquire().await?;
 
         if !backup_path.exists() {
             bail!("Backup directory does not exist: {backup_path:?}");
@@ -637,6 +646,21 @@ mod tests {
         assert!(unrelated.is_dir());
         // Checkpoints still work once the leftover is gone.
         assert!(BackupCheckpoint::create(&db).unwrap().path.is_dir());
+    }
+
+    #[tokio::test]
+    async fn test_purging_backups_does_not_wait_for_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BackupManager::new(NodeType::FullNode, None, None);
+        let _pruning = manager.start_pruning().await;
+
+        let purge = manager.purge_backup(dir.path().to_path_buf(), Some(1), None);
+        let error = tokio::time::timeout(Duration::from_secs(10), purge)
+            .await
+            .expect("Purging should not wait for pruning")
+            .unwrap_err();
+        // The directory holds no backups, so the purge stops once it looks for them.
+        assert!(error.to_string().contains("Metadata file not found"));
     }
 
     #[test]
