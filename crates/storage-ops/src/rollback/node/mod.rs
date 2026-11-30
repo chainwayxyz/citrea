@@ -1,5 +1,6 @@
 use sov_db::schema::tables::SlotByHash;
 use sov_db::schema::types::SlotNumber;
+use sov_schema_db::rocksdb::ReadOptions;
 use sov_schema_db::schema::{KeyCodec, KeyDecoder};
 use sov_schema_db::{Schema, DB};
 
@@ -37,14 +38,22 @@ where
 {
     let cf_handle = ledger_db.get_cf_handle(T::COLUMN_FAMILY_NAME)?;
 
+    // Tables such as the proofs by slot hold large values, which the scan reads in place instead
+    // of copying them, and keeps out of the block cache.
+    let mut read_opts = ReadOptions::default();
+    read_opts.fill_cache(false);
+    let mut rows = ledger_db.raw_iter_cf_opt(cf_handle, read_opts);
+    rows.seek_to_first();
+
     let mut keys = vec![];
-    for record in ledger_db.iter_cf(cf_handle, None) {
-        let (key, _) = record?;
-        let key = <T::Key as KeyDecoder<T>>::decode_key(&key)?;
+    while let Some(key) = rows.key() {
+        let key = <T::Key as KeyDecoder<T>>::decode_key(key)?;
         if l1_height_of(&key) > l1_target {
             keys.push(key);
         }
+        rows.next();
     }
+    rows.status()?;
 
     Ok(keys)
 }
