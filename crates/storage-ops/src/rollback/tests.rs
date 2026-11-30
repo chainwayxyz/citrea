@@ -12,7 +12,7 @@ use sov_db::schema::tables::{
     CommitmentIndicesByL1, CommitmentsByNumber, JmtNodes, JobIdOfCommitment, L2RangeByL1Height,
     L2StatusHeights, LastPrunedBlock, LightClientProofBySlotNumber, ModuleAccessoryState,
     ProverLastScannedSlot, ProvingSessionInfoBySlotNumber, ShortHeaderProofBySlotHash, SlotByHash,
-    StaleNodes, VerifiedBatchProofsBySlotNumber, BATCH_PROVER_LEDGER_TABLES,
+    StaleNodes, VerifiedBatchProofsBySlotNumber, BATCH_PROVER_LEDGER_TABLES, STATE_TABLES,
 };
 use sov_db::schema::types::batch_proof::{StoredBatchProofOutput, StoredVerifiedProof};
 use sov_db::schema::types::light_client_proof::{
@@ -42,7 +42,7 @@ struct TestDbs {
     state: Arc<DB>,
     native: Arc<DB>,
     // Fields drop in declaration order, so the directory goes after the databases close.
-    _dir: TempDir,
+    dir: TempDir,
 }
 
 impl TestDbs {
@@ -62,7 +62,7 @@ impl TestDbs {
             ledger_db,
             state: Arc::new(StateDB::setup_schema_db(&config).unwrap()),
             native: Arc::new(NativeDB::setup_schema_db(&config).unwrap()),
-            _dir: dir,
+            dir,
         }
     }
 
@@ -1510,6 +1510,47 @@ async fn test_native_rollback_deletes_every_version_above_target() {
     rows.seek_to_first();
     let left = rows.map(|row| row.unwrap().key).collect::<BTreeSet<_>>();
     assert_eq!(left, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rollback_writes_native_db_before_state_db() {
+    let dbs = TestDbs::open();
+    dbs.commit_light_client_state_through(12);
+    for version in 1..=12 {
+        dbs.native
+            .put::<ModuleAccessoryState>(&(b"E/a".to_vec(), version), &Some(vec![1]))
+            .unwrap();
+    }
+
+    // A read-only state DB lets the rollback build its state batch, and fails to write it.
+    dbs.state.flush().unwrap();
+    let config = RocksdbConfig::new(dbs.dir.path(), None, None);
+    let read_only_state = DB::open_cf_readonly(
+        &config.as_raw_options(true).db_options,
+        dbs.dir.path().join(StateDB::DB_PATH_SUFFIX),
+        "state-db",
+        STATE_TABLES.to_vec(),
+    )
+    .unwrap();
+    let rollback = Rollback::new(
+        dbs.ledger.clone(),
+        Arc::new(read_only_state),
+        dbs.native.clone(),
+    );
+
+    let err = rollback
+        .execute(NodeType::FullNode, Some(9), None, None)
+        .await
+        .expect_err("writing to a read-only state DB must fail");
+    assert!(err.to_string().contains("state"), "{err:?}");
+
+    // On start, a node whose state is ahead of its ledger rolls back or refuses to start, while
+    // it does not check its native DB. The state is written last, so it is still ahead.
+    assert_eq!(dbs.last_state_version(), 12);
+    let mut rows = dbs.native.iter::<ModuleAccessoryState>().unwrap();
+    rows.seek_to_first();
+    let versions = rows.map(|row| row.unwrap().key.1).collect::<Vec<_>>();
+    assert_eq!(versions, (1..=10).collect::<Vec<_>>());
 }
 
 /// Stores a native DB row whose key has a byte after its version.

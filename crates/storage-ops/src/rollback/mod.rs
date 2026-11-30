@@ -281,8 +281,10 @@ impl Rollback {
             }
         };
 
-        // The ledger goes first. A node that starts with its state one L2 block ahead of its
-        // ledger rolls the state back, while it refuses to start with the state behind it.
+        // The ledger goes first and the state last. On start, a node compares only its ledger and
+        // state heights: it rolls a state one L2 block ahead of its ledger back, refuses to start
+        // with the state further ahead or behind, and takes matching heights as a finished
+        // rollback. Nothing checks the native DB, so it must be rolled back before the state.
         let ledger_db = self.ledger_db.clone();
         let state_db = self.state_db.clone();
         let native_db = self.native_db.clone();
@@ -290,14 +292,14 @@ impl Rollback {
             ledger
                 .commit(&ledger_db)
                 .context("Failed to roll back ledger database. No database was rolled back.")?;
-            if let Some(state) = state {
-                state.commit(&state_db, "state").context(
-                    "Failed to roll back state database after the ledger database was rolled back. Run the rollback again before starting the node.",
-                )?;
-            }
             if let Some(native) = native {
                 native.commit(&native_db, "native").context(
-                    "Failed to roll back native database after the ledger and state databases were rolled back. Run the rollback again before starting the node.",
+                    "Failed to roll back native database after the ledger database was rolled back. Run the rollback again before starting the node.",
+                )?;
+            }
+            if let Some(state) = state {
+                state.commit(&state_db, "state").context(
+                    "Failed to roll back state database after the ledger and native databases were rolled back. Run the rollback again before starting the node.",
                 )?;
             }
             anyhow::Ok(())
