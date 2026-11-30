@@ -295,6 +295,8 @@ async fn test_light_client_prover_rollback_rejects_wrong_initial_da_height() {
         (140, 170),
         // Too low, with a target before the real initial height.
         (140, 145),
+        // Too low, with the target right before it, which maps to the empty tree.
+        (140, 139),
         // Too high: the target maps to an earlier version.
         (155, 170),
         // Too high, with the target right before it, which maps to the empty tree.
@@ -324,6 +326,23 @@ async fn test_light_client_prover_rollback_rejects_wrong_initial_da_height() {
         .await
         .unwrap();
     assert_eq!(dbs.last_state_version(), 170 - INITIAL_DA_HEIGHT + 1);
+
+    let dbs = open_prover_dbs();
+    dbs.rollback()
+        .with_light_client_initial_da_height(INITIAL_DA_HEIGHT)
+        .execute(
+            NodeType::LightClientProver,
+            None,
+            Some(INITIAL_DA_HEIGHT - 1),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dbs.last_state_version(), 0);
+    assert_eq!(
+        dbs.ledger.get::<ProverLastScannedSlot>(&()).unwrap(),
+        Some(SlotNumber(INITIAL_DA_HEIGHT - 1))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

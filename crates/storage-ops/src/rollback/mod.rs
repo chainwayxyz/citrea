@@ -7,6 +7,7 @@ use native::prepare_native_db_rollback;
 use sov_db::schema::tables::{
     LastPrunedBlock, LightClientProofBySlotNumber, ProverLastScannedSlot,
 };
+use sov_db::schema::types::light_client_proof::StoredLightClientProof;
 use sov_db::schema::types::SlotNumber;
 use sov_db::state_db::StateDB;
 use sov_schema_db::rocksdb::WriteBatch;
@@ -122,6 +123,24 @@ impl Rollback {
                 proof.is_none(),
                 "L1 height {l1_target} has a light-client proof, so the initial DA height cannot be {initial_da_height}"
             );
+            // The block before the initial height has no proof, whatever the initial height is.
+            // If the prover processed the initial block, its proof checks the initial height
+            // instead: one that is too low would move the cursor before the real one, and the
+            // prover would refuse to process the next block.
+            if last_scanned_l1_height >= initial_da_height {
+                let initial_proof = self
+                    .ledger_db
+                    .get::<LightClientProofBySlotNumber>(&SlotNumber(initial_da_height))?
+                    .with_context(|| {
+                        format!("L1 height {initial_da_height} has no light-client proof, so it cannot be the initial DA height")
+                    })?;
+                self.ensure_light_client_proof_matches_version(
+                    initial_da_height,
+                    &initial_proof,
+                    1,
+                    initial_da_height,
+                )?;
+            }
             return Ok(0);
         };
         let target_version = block_offset
@@ -131,17 +150,34 @@ impl Rollback {
         let proof = proof.with_context(|| {
             format!("Cannot roll back to L1 height {l1_target} as it has no light-client proof")
         })?;
+        self.ensure_light_client_proof_matches_version(
+            l1_target,
+            &proof,
+            target_version,
+            initial_da_height,
+        )?;
+        Ok(target_version)
+    }
+
+    /// Ensures that the light-client proof of `l1_height` commits to state version `version`.
+    fn ensure_light_client_proof_matches_version(
+        &self,
+        l1_height: u64,
+        proof: &StoredLightClientProof,
+        version: u64,
+        initial_da_height: u64,
+    ) -> anyhow::Result<()> {
         let state = StateDB::new(self.state_db.clone());
         let state_root = jmt::Sha256Jmt::new(&state)
-            .get_root_hash_option(target_version)?
+            .get_root_hash_option(version)?
             .with_context(|| {
-                format!("State DB is missing version {target_version} for L1 height {l1_target}")
+                format!("State DB is missing version {version} for L1 height {l1_height}")
             })?;
         anyhow::ensure!(
             state_root.0 == proof.light_client_proof_output.lcp_state_root,
-            "The state root of version {target_version} does not match the light-client proof of L1 height {l1_target}. Is the initial DA height {initial_da_height} correct?"
+            "The state root of version {version} does not match the light-client proof of L1 height {l1_height}. Is the initial DA height {initial_da_height} correct?"
         );
-        Ok(target_version)
+        Ok(())
     }
 
     /// Rollback the provided L2/L1 block combination.
