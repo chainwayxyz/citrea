@@ -1383,41 +1383,26 @@ fn test_pruning_state_keeps_retained_versions_readable() {
     let db = Arc::new(StateDB::setup_schema_db(&config).unwrap());
     let state = StateDB::new(db.clone());
     let tree = jmt::Sha256Jmt::new(&state);
-    // Shared hash prefixes make leaves move down and back up as keys come and go.
-    let keys: Vec<_> = [0x10, 0x11, 0x11, 0x20, 0x21, 0x90]
-        .into_iter()
-        .zip([0x00, 0x00, 0x10, 0x00, 0x00, 0x00])
-        .zip(0u8..)
-        .map(|((first, second), i)| {
-            let mut hash = [i; 32];
-            hash[..2].copy_from_slice(&[first, second]);
-            (KeyHash(hash), vec![b'k', i])
-        })
-        .collect();
+    let keys = keys_with_shared_hash_prefixes();
     state
         .put_preimages(keys.iter().map(|(hash, key)| (*hash, key.as_slice())))
         .unwrap();
 
-    // A fixed xorshift sequence, so a failure can be replayed.
-    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
-    let mut random = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
+    let mut random = xorshift(0x2545_f491_4f6c_dd1d);
     // The value of every key at every version.
     let mut history = vec![];
     let mut current = vec![None; keys.len()];
     for version in 0..=LAST_VERSION {
-        let mut updated: Vec<_> = (0..keys.len()).filter(|_| random() % 5 == 0).collect();
+        let mut updated: Vec<_> = (0..keys.len())
+            .filter(|_| random().is_multiple_of(5))
+            .collect();
         if updated.is_empty() {
             updated.push(random() as usize % keys.len());
         }
         let mut updates = vec![];
         for i in updated {
             // Delete about one key in three.
-            let value = (random() % 3 != 0).then(|| version.to_be_bytes().to_vec());
+            let value = (!random().is_multiple_of(3)).then(|| version.to_be_bytes().to_vec());
             current[i] = value.clone();
             updates.push((keys[i].0, value));
         }
@@ -1512,6 +1497,272 @@ fn test_pruning_after_a_rollback_keeps_nodes_used_by_the_new_chain() {
             tree.get_with_proof(b, version).unwrap().0,
             Some(vec![version as u8])
         );
+    }
+}
+
+/// Six keys whose hashes share prefixes, so that leaves move down and back up as keys come and
+/// go, with their preimages.
+fn keys_with_shared_hash_prefixes() -> Vec<(KeyHash, Vec<u8>)> {
+    [0x10, 0x11, 0x11, 0x20, 0x21, 0x90]
+        .into_iter()
+        .zip([0x00, 0x00, 0x10, 0x00, 0x00, 0x00])
+        .zip(0u8..)
+        .map(|((first, second), i)| {
+            let mut hash = [i; 32];
+            hash[..2].copy_from_slice(&[first, second]);
+            (KeyHash(hash), vec![b'k', i])
+        })
+        .collect()
+}
+
+/// A fixed xorshift sequence, so that a failure can be replayed.
+fn xorshift(mut seed: u64) -> impl FnMut() -> u64 {
+    move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    }
+}
+
+/// Opens a state DB with the preimages of `keys`.
+fn state_db_with_preimages(dir: &std::path::Path, keys: &[(KeyHash, Vec<u8>)]) -> Arc<DB> {
+    let db = Arc::new(StateDB::setup_schema_db(&RocksdbConfig::new(dir, None, None)).unwrap());
+    let state = StateDB::new(db.clone());
+    state
+        .put_preimages(keys.iter().map(|(hash, key)| (*hash, key.as_slice())))
+        .unwrap();
+    db.write_schemas(state.freeze().unwrap()).unwrap();
+    db
+}
+
+/// Writes a version of the state with the given changes.
+fn write_state_version(db: &Arc<DB>, version: u64, changes: &[(KeyHash, Option<Vec<u8>>)]) {
+    let state = StateDB::new(db.clone());
+    let tree = jmt::Sha256Jmt::new(&state);
+    let (_, update) = tree.put_value_set(changes.to_vec(), version).unwrap();
+    state.write_node_batch(&update.node_batch).unwrap();
+    state
+        .set_stale_nodes(&update.stale_node_index_batch)
+        .unwrap();
+    db.write_schemas(state.freeze().unwrap()).unwrap();
+}
+
+/// Discards the nodes and values of the state versions after `target` but keeps their stale
+/// indexes, which the rollbacks of earlier releases did not delete.
+fn discard_state_versions_keeping_stale_indexes(db: &DB, target: u64) {
+    db.delete_range_raw::<JmtNodes>(
+        (target + 1).to_be_bytes().to_vec(),
+        u64::MAX.to_be_bytes().to_vec(),
+    )
+    .unwrap();
+    let mut values = db.iter::<JmtValues>().unwrap();
+    values.seek_to_first();
+    for value in values {
+        let (key, version) = value.unwrap().key;
+        if version > target {
+            db.delete::<JmtValues>(&(key, version)).unwrap();
+        }
+    }
+}
+
+/// Returns the keys of the stored JMT nodes.
+fn stored_node_keys(db: &DB) -> Vec<jmt::storage::NodeKey> {
+    let mut nodes = db.iter::<JmtNodes>().unwrap();
+    nodes.seek_to_first();
+    nodes.map(|node| node.unwrap().key).collect()
+}
+
+/// Asserts that two state DBs store the same JMT nodes.
+fn assert_same_nodes(actual: &DB, expected: &DB, context: &str) {
+    let (actual, expected) = (stored_node_keys(actual), stored_node_keys(expected));
+    let missing: Vec<_> = expected
+        .iter()
+        .filter(|key| !actual.contains(key))
+        .collect();
+    let extra: Vec<_> = actual
+        .iter()
+        .filter(|key| !expected.contains(key))
+        .collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "{context}: missing nodes {missing:?}, extra nodes {extra:?}"
+    );
+}
+
+#[test]
+fn test_pruning_deletes_the_nodes_of_a_removed_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = keys_with_shared_hash_prefixes();
+    let db = state_db_with_preimages(dir.path(), &keys);
+    // The hashes of keys 1 and 2 share their first two nibbles, so the tree holds them below a
+    // chain of internal nodes. Deleting key 1 moves key 2 up and removes the chain, so the
+    // version that does it copies neither the chain nor the parents of the two old leaves.
+    let (one, two, other) = (keys[1].0, keys[2].0, keys[5].0);
+    write_state_version(&db, 0, &[(one, Some(vec![0])), (two, Some(vec![0]))]);
+    write_state_version(&db, 1, &[(other, Some(vec![1]))]);
+    write_state_version(&db, 2, &[(one, None)]);
+    write_state_version(&db, 3, &[(other, Some(vec![3]))]);
+
+    prune_state_db(db.clone(), 1, None).unwrap();
+
+    let remaining: Vec<_> = stored_node_keys(&db)
+        .into_iter()
+        .filter(|key| key.version() == 0)
+        .collect();
+    assert!(remaining.is_empty(), "kept stale nodes {remaining:?}");
+    let state = StateDB::new(db.clone());
+    let tree = jmt::Sha256Jmt::new(&state);
+    for version in 2..=3 {
+        assert_eq!(tree.get_with_proof(one, version).unwrap().0, None);
+        assert_eq!(tree.get_with_proof(two, version).unwrap().0, Some(vec![0]));
+    }
+}
+
+#[test]
+fn test_pruning_keeps_nodes_that_stale_indexes_of_discarded_versions_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = KeyHash([1; 32]);
+    let b = KeyHash([2; 32]);
+    let db = state_db_with_preimages(dir.path(), &[(a, b"a".to_vec()), (b, b"b".to_vec())]);
+    let write = |version: u64, keys: &[KeyHash]| {
+        let changes: Vec<_> = keys
+            .iter()
+            .map(|key| (*key, Some(vec![version as u8])))
+            .collect();
+        write_state_version(&db, version, &changes);
+    };
+    for (version, keys) in [
+        (0, &[a, b][..]),
+        (1, &[a, b]),
+        (2, &[a]),
+        (3, &[b]),
+        (4, &[a]),
+    ] {
+        write(version, keys);
+    }
+    // Version 4 marked A's leaf from version 2 as stale. The new chain leaves A unchanged.
+    discard_state_versions_keeping_stale_indexes(&db, 3);
+    for version in 4..=6 {
+        write(version, &[b]);
+    }
+
+    prune_state_db(db.clone(), 4, None).unwrap();
+
+    let state = StateDB::new(db.clone());
+    let tree = jmt::Sha256Jmt::new(&state);
+    for version in 5..=6 {
+        assert_eq!(tree.get_with_proof(a, version).unwrap().0, Some(vec![2]));
+        assert_eq!(
+            tree.get_with_proof(b, version).unwrap().0,
+            Some(vec![version as u8])
+        );
+    }
+    // The index goes with the run, so later runs do not check it again.
+    assert!(stale_since_versions(&db).iter().all(|&version| version > 5));
+}
+
+#[test]
+fn test_pruning_after_a_rollback_that_kept_stale_indexes_deletes_what_pruning_a_clean_chain_does() {
+    const TARGET: u64 = 12;
+    const LAST_DISCARDED: u64 = 24;
+    const LAST_VERSION: u64 = 40;
+
+    let keys = keys_with_shared_hash_prefixes();
+    let mut random = xorshift(0x9e37_79b9_7f4a_7c15);
+    // Every version changes the tree: it writes a new value and deletes only existing keys, so
+    // that each one replaces the root. Each other key changes with a chance of one in `odds`.
+    let mut changes = |version: u64, present: &mut Vec<bool>, odds: u64| {
+        let written = random() as usize % keys.len();
+        let value = version.to_be_bytes().to_vec();
+        let mut updates = vec![(keys[written].0, Some(value.clone()))];
+        present[written] = true;
+        for i in (0..keys.len()).filter(|&i| i != written) {
+            if !random().is_multiple_of(odds) {
+                continue;
+            }
+            let delete = present[i] && random().is_multiple_of(2);
+            present[i] = !delete;
+            updates.push((keys[i].0, (!delete).then(|| value.clone())));
+        }
+        updates
+    };
+    let mut present = vec![false; keys.len()];
+    let shared: Vec<_> = (0..=TARGET).map(|v| changes(v, &mut present, 4)).collect();
+    // The discarded versions mark most nodes as stale, and the replayed ones keep using them.
+    let mut discarded_present = present.clone();
+    let discarded: Vec<_> = (TARGET + 1..=LAST_DISCARDED)
+        .map(|v| changes(v, &mut discarded_present, 1))
+        .collect();
+    let replayed: Vec<_> = (TARGET + 1..=LAST_VERSION)
+        .map(|v| changes(v, &mut present, 8))
+        .collect();
+    let chain: Vec<_> = shared.iter().chain(&replayed).collect();
+
+    let clean_dir = tempfile::tempdir().unwrap();
+    let clean = state_db_with_preimages(clean_dir.path(), &keys);
+    for (version, changes) in (0..).zip(&chain) {
+        write_state_version(&clean, version, changes);
+    }
+    let rolled_back_dir = tempfile::tempdir().unwrap();
+    let rolled_back = state_db_with_preimages(rolled_back_dir.path(), &keys);
+    for (version, changes) in (0..).zip(shared.iter().chain(&discarded)) {
+        write_state_version(&rolled_back, version, changes);
+    }
+    discard_state_versions_keeping_stale_indexes(&rolled_back, TARGET);
+    for (version, changes) in (TARGET + 1..).zip(&replayed) {
+        write_state_version(&rolled_back, version, changes);
+    }
+    assert_same_nodes(&rolled_back, &clean, "before pruning");
+
+    let state = StateDB::new(rolled_back.clone());
+    let tree = jmt::Sha256Jmt::new(&state);
+    let mut values = vec![None; keys.len()];
+    let mut history = vec![];
+    for changes in &chain {
+        for (hash, value) in changes.iter() {
+            let i = keys.iter().position(|(key, _)| key == hash).unwrap();
+            values[i] = value.clone();
+        }
+        history.push(values.clone());
+    }
+    for to_block in [3, 9, 13, 17, 22, 30, 34] {
+        // Every index of the clean chain is right, so its nodes at the cutoff must all go.
+        let mut stale = clean.iter::<StaleNodes>().unwrap();
+        stale.seek_to_first();
+        let stale: Vec<_> = stale
+            .map(|index| index.unwrap().key)
+            .filter(|index| index.stale_since_version <= to_block + 1)
+            .filter(|index| index.node_key.version() != 1)
+            .map(|index| index.node_key)
+            .collect();
+        prune_state_db(clean.clone(), to_block, None).unwrap();
+        let clean_nodes = stored_node_keys(&clean);
+        let kept: Vec<_> = stale
+            .iter()
+            .filter(|key| clean_nodes.contains(key))
+            .collect();
+        assert!(
+            kept.is_empty(),
+            "pruning to block {to_block} kept stale nodes {kept:?}"
+        );
+        prune_state_db(rolled_back.clone(), to_block, None).unwrap();
+
+        // The discarded indexes keep no stale node and remove no node in use.
+        assert_same_nodes(
+            &rolled_back,
+            &clean,
+            &format!("after pruning to block {to_block}"),
+        );
+        for version in to_block + 1..=LAST_VERSION {
+            for (i, (hash, _)) in keys.iter().enumerate() {
+                assert_eq!(
+                    tree.get_with_proof(*hash, version).unwrap().0,
+                    history[version as usize][i],
+                    "key {i} at version {version} after pruning to block {to_block}"
+                );
+            }
+        }
     }
 }
 
