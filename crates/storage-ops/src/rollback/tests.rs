@@ -603,6 +603,14 @@ fn l2_height_and_index(slot: u64) -> L2HeightAndIndex {
     }
 }
 
+fn commitment(index: u32) -> SequencerCommitment {
+    SequencerCommitment {
+        merkle_root: [index as u8; 32],
+        index,
+        l2_end_block_number: u64::from(index) * 10,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_light_client_prover_rollback_deletes_every_proof_above_target() {
     let dbs = TestDbs::open();
@@ -690,14 +698,7 @@ async fn test_light_client_prover_rollback_deletes_slot_hashes_and_sessions() {
             .put::<SlotByHash>(&slot_hash(slot), &SlotNumber(slot))
             .unwrap();
         dbs.ledger
-            .put::<ProvingSessionInfoBySlotNumber>(
-                &SlotNumber(slot),
-                &ProvingSessionInfo::LocalExecution(Sp1ExecutionStats {
-                    instruction_count: slot,
-                    syscall_count: 0,
-                    gas: 0,
-                }),
-            )
+            .put::<ProvingSessionInfoBySlotNumber>(&SlotNumber(slot), &session_info())
             .unwrap();
     }
     dbs.put_light_client_proof(L1_TARGET, 1);
@@ -755,15 +756,7 @@ async fn test_batch_prover_rollback_drops_jobs_with_rolled_back_commitments() {
     for mixed_job_has_proof in [true, false] {
         let dbs = TestDbs::open();
         let ledger_db = &dbs.ledger_db;
-        for index in 1..=6 {
-            ledger_db
-                .put_commitment_by_index(&SequencerCommitment {
-                    merkle_root: [index as u8; 32],
-                    index,
-                    l2_end_block_number: u64::from(index) * 10,
-                })
-                .unwrap();
-        }
+        put_commitments(ledger_db, 1..=6);
 
         ledger_db
             .insert_new_proving_job(finished_job, &vec![1, 2])
@@ -923,11 +916,7 @@ async fn test_batch_prover_ledger_rollback_counts_existing_tables() {
 fn put_commitments(ledger_db: &LedgerDB, indices: RangeInclusive<u32>) {
     for index in indices {
         ledger_db
-            .put_commitment_by_index(&SequencerCommitment {
-                merkle_root: [index as u8; 32],
-                index,
-                l2_end_block_number: u64::from(index) * 10,
-            })
+            .put_commitment_by_index(&commitment(index))
             .unwrap();
     }
 }
