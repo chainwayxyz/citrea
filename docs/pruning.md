@@ -99,6 +99,8 @@ You can manually prune an existing database using the CLI:
 
 The CLI prunes up to the current L2 head minus the requested distance in a single run. Deletions are written in bounded batches as the run goes, so a large backlog does not have to fit in memory at once.
 
+Only full node and sequencer databases can be pruned. The CLI rejects `--node-type batch-prover` and `--node-type light-client-prover`.
+
 This is useful for:
 - One-time cleanup of old data
 - Testing pruning behavior
