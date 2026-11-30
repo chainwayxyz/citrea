@@ -45,7 +45,7 @@ impl<C: sov_modules_api::Context> BlockCache<C> {
         let block = self
             .provider
             .get_block_by_hash(block_hash, Some(true), working_set, &self.ledger_db)
-            .unwrap_or(None);
+            .map_err(EthApiError::other)?;
 
         // Add block to cache if it exists
         if let Some(block) = &block {

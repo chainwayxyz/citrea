@@ -309,14 +309,14 @@ impl<C: sov_modules_api::Context> GasPriceOracle<C> {
             .min(header.number.saturating_sub(last_pruned));
 
         for offset in 0..max_blocks {
-            let Some((parent_hash, block_values)) =
-                self.get_block_values(current_hash, SAMPLE_NUMBER as usize, working_set)?
-            else {
+            let block_values =
+                self.get_block_values(current_hash, SAMPLE_NUMBER as usize, working_set);
+            let (parent_hash, block_values) = match block_values {
+                Ok(Some(block_values)) => block_values,
                 // Pruning can reach the walk after it started. Price from the blocks seen so far.
-                if header.number - offset <= Self::last_pruned_l2_height(working_set)? {
-                    break;
-                }
-                return Err(EthApiError::HeaderNotFound(current_hash.into()));
+                _ if header.number - offset <= Self::last_pruned_l2_height(working_set)? => break,
+                Ok(None) => return Err(EthApiError::HeaderNotFound(current_hash.into())),
+                Err(error) => return Err(error),
             };
 
             if block_values.is_empty() {
