@@ -178,10 +178,11 @@ V3's guest after the cutoff. The light client likewise always uses V3's guest.
   no lower than v2's latest status rows, so `citrea_getL2StatusHeightsByL1Height`
   reports them from those L1 heights. v2 stops
   syncing L2 at the first block whose state root V3's rules change, so a node that
-  reaches V3's activation height first waits there until it runs v3. Don't roll the full
-  node back below the last L1 block v2 scanned: a rollback deletes the status rows above
-  its target, including the heights of proofs found up to `L0` but accepted after it,
-  which the rescan can't restore.
+  reaches V3's activation height first waits there until it runs v3. A full node rollback
+  below the last L1 block v2 scanned deletes v2's status rows above its target. It queues
+  the proofs found up to the target but accepted after it again, and it refuses the target
+  if a deleted committed height belongs to a commitment it keeps, as the rescan skips
+  stored commitments.
 - Full node syncing from scratch: batch proofs found up to `L0` are RISC0 proofs. They
   are accepted on the batch prover's DA signature without verification. To verify
   them, run v2 up to `L0` and then update to v3.

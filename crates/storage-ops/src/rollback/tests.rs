@@ -14,7 +14,7 @@ use sov_db::schema::tables::{
     ProverLastScannedSlot, ProvingSessionInfoBySlotNumber, ShortHeaderProofBySlotHash, SlotByHash,
     StaleNodes, VerifiedBatchProofsBySlotNumber, BATCH_PROVER_LEDGER_TABLES,
 };
-use sov_db::schema::types::batch_proof::StoredBatchProofOutput;
+use sov_db::schema::types::batch_proof::{StoredBatchProofOutput, StoredVerifiedProof};
 use sov_db::schema::types::light_client_proof::{
     StoredLatestDaState, StoredLightClientProof, StoredLightClientProofOutput,
 };
@@ -696,6 +696,109 @@ async fn test_full_node_rollback_rejects_keeping_commitments_of_deleted_rows() {
             .map(|committed| committed.commitment_index),
         Some(4)
     );
+}
+
+/// A verified proof of commitments `min_index` to `max_index`, whose bytes name the range.
+fn verified_proof(min_index: u32, max_index: u32) -> StoredVerifiedProof {
+    let StoredBatchProofOutput::V3(mut output) = batch_proof_output();
+    output.sequencer_commitment_index_range = (min_index, max_index);
+    StoredVerifiedProof {
+        proof: vec![min_index as u8, max_index as u8],
+        proof_output: StoredBatchProofOutput::V3(output),
+    }
+}
+
+/// The bytes of the verified proofs that L1 block `slot` holds.
+fn verified_proofs_of(ledger: &DB, slot: u64) -> Option<Vec<Vec<u8>>> {
+    ledger
+        .get::<VerifiedBatchProofsBySlotNumber>(&SlotNumber(slot))
+        .unwrap()
+        .map(|proofs| proofs.into_iter().map(|proof| proof.proof).collect())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_full_node_rollback_requeues_proofs_accepted_above_target() {
+    let dbs = TestDbs::open();
+    // Block 80 holds the proof of commitments 1-3, which the node accepted there, and the proof of
+    // commitments 4-6, which waited for commitments that were pending. Block 95 holds the proof of
+    // commitment 7. Block 101 holds the proof of commitment 8, and accepted every waiting proof,
+    // but the node stopped before it saved 101 as its last scanned L1 height.
+    let verified = [
+        (80, vec![verified_proof(1, 3), verified_proof(4, 6)]),
+        (95, vec![verified_proof(7, 7)]),
+        (101, vec![verified_proof(8, 8)]),
+    ];
+    for (slot, proofs) in &verified {
+        dbs.ledger
+            .put::<VerifiedBatchProofsBySlotNumber>(&SlotNumber(*slot), proofs)
+            .unwrap();
+    }
+    for (slot, index) in [(80, 3), (101, 8)] {
+        dbs.ledger
+            .put::<L2StatusHeights>(
+                &(L2HeightStatus::Proven, slot),
+                &L2HeightAndIndex {
+                    height: u64::from(index) * 10,
+                    commitment_index: index,
+                },
+            )
+            .unwrap();
+    }
+    // A proof of commitments 9-10 found in block 99 still waits for commitments, and the proof of
+    // commitment 11 found in block 101 is found again by the rescan.
+    dbs.ledger_db
+        .store_pending_proof(9, 10, vec![9, 10], 99)
+        .unwrap();
+    dbs.ledger_db
+        .store_pending_proof(11, 11, vec![11, 11], 101)
+        .unwrap();
+    dbs.ledger
+        .put::<ProverLastScannedSlot>(&(), &SlotNumber(L1_TARGET))
+        .unwrap();
+
+    dbs.rollback()
+        .execute(NodeType::FullNode, None, Some(L1_TARGET), None)
+        .await
+        .unwrap();
+
+    // The rescan from block 101 retries the pending proofs, so it accepts the proofs found up to
+    // the target again, and finds the proof of commitment 8 again.
+    let pending = dbs
+        .ledger_db
+        .get_pending_proofs()
+        .unwrap()
+        .map(|row| {
+            let ((min_index, max_index), (proof, found_at)) = row.unwrap().into_tuple();
+            (min_index, max_index, proof, found_at)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        pending,
+        vec![
+            (4, 6, vec![4, 6], 80),
+            (7, 7, vec![7, 7], 95),
+            (9, 10, vec![9, 10], 99),
+        ]
+    );
+    // Accepting a proof stores it under the block it was found in again.
+    assert_eq!(verified_proofs_of(&dbs.ledger, 80), Some(vec![vec![1, 3]]));
+    assert_eq!(verified_proofs_of(&dbs.ledger, 95), None);
+    assert_eq!(verified_proofs_of(&dbs.ledger, 101), None);
+    assert_eq!(
+        dbs.ledger_db
+            .get_highest_l2_height_for_status(L2HeightStatus::Proven, None)
+            .unwrap()
+            .map(|proven| proven.commitment_index),
+        Some(3)
+    );
+
+    // Running the rollback again changes nothing.
+    dbs.rollback()
+        .execute(NodeType::FullNode, None, Some(L1_TARGET), None)
+        .await
+        .unwrap();
+    assert_eq!(dbs.ledger_db.get_pending_proofs().unwrap().count(), 3);
+    assert_eq!(verified_proofs_of(&dbs.ledger, 80), Some(vec![vec![1, 3]]));
 }
 
 #[tokio::test(flavor = "multi_thread")]

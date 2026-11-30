@@ -5,10 +5,11 @@ use sov_db::schema::tables::{
     PendingProofs, PendingSequencerCommitments, ProverLastScannedSlot, SequencerCommitmentByIndex,
     ShortHeaderProofBySlotHash, SlotByHash, VerifiedBatchProofsBySlotNumber,
 };
-use sov_db::schema::types::{L2BlockNumber, L2HeightStatus, SlotNumber};
+use sov_db::schema::types::batch_proof::{StoredBatchProofOutput, StoredVerifiedProof};
+use sov_db::schema::types::{L2BlockNumber, L2HeightAndIndex, L2HeightStatus, SlotNumber};
 use sov_schema_db::{ScanDirection, SchemaBatch, DB};
 
-use super::{keys_above, slot_hashes_above, slots_above};
+use super::{keys_above, keys_matching, slot_hashes_above, slots_above};
 use crate::increment_table_counter;
 use crate::rollback::types::{LedgerNodeRollback, Result, RollbackContext, RollbackResult};
 
@@ -185,6 +186,91 @@ impl FullNodeLedgerRollback {
         Ok(rollback_result)
     }
 
+    /// Moves the proofs found at or below the target, but accepted above it, back to the pending
+    /// proofs.
+    ///
+    /// A proof waits as pending until the commitments and the proofs it builds on are processed,
+    /// which can happen in a later L1 block. The node then stores it as verified under the L1 block
+    /// that it was found in, records it as proven at the current block, and drops it from the
+    /// pending proofs. The rollback deletes the proven height, and the rescan of the blocks above
+    /// the target would not find the proof again, so every later proof would wait for it.
+    fn requeue_proofs_accepted_above(
+        &self,
+        l1_target: u64,
+        batch: &mut SchemaBatch,
+        mut rollback_result: RollbackResult,
+    ) -> Result {
+        // The node reads its proven height from the status row with the highest L1 height. If
+        // that row is kept, so is every proof that the node accepted.
+        if self
+            .highest_proven_row_at_or_below(u64::MAX)?
+            .is_none_or(|(l1_height, _)| l1_height <= l1_target)
+        {
+            return Ok(rollback_result);
+        }
+
+        // Each accepted proof ends at a higher commitment index than the proven height before
+        // it, and becomes the proven height. A verified proof that ends after the proven height
+        // that the rollback keeps was accepted after it.
+        let kept_proven_index = self
+            .highest_proven_row_at_or_below(l1_target)?
+            .map_or(0, |(_, proven)| proven.commitment_index);
+
+        // Proofs found above the target are deleted, and the rescan finds them again.
+        for slot in keys_matching::<VerifiedBatchProofsBySlotNumber>(&self.ledger_db, |slot| {
+            slot.0 <= l1_target
+        })? {
+            let proofs = self
+                .ledger_db
+                .get::<VerifiedBatchProofsBySlotNumber>(&slot)?
+                .unwrap_or_default();
+            let (kept, requeued): (Vec<_>, Vec<_>) = proofs
+                .into_iter()
+                .partition(|proof| commitment_index_range(proof).1 <= kept_proven_index);
+            if requeued.is_empty() {
+                continue;
+            }
+
+            for proof in requeued {
+                let (min_index, max_index) = commitment_index_range(&proof);
+                tracing::warn!(
+                    "Requeuing the proof of commitments {min_index}-{max_index} found at L1 height {}, as it was accepted after L1 height {l1_target}",
+                    slot.0
+                );
+                // This runs after `clear_pending_proofs`, and the last write of a key in a batch
+                // wins, so this replaces the deletion of a pending proof of the same commitments
+                // found above the target.
+                batch.put::<PendingProofs>(&(min_index, max_index), &(proof.proof, slot.0))?;
+            }
+
+            // Accepting the proof again stores it under its L1 height once more.
+            if kept.is_empty() {
+                batch.delete::<VerifiedBatchProofsBySlotNumber>(&slot)?;
+            } else {
+                batch.put::<VerifiedBatchProofsBySlotNumber>(&slot, &kept)?;
+            }
+            increment_table_counter!("VerifiedBatchProofsBySlotNumber", rollback_result);
+        }
+
+        Ok(rollback_result)
+    }
+
+    /// Returns the L1 height and the value of the proven status row with the highest L1 height at
+    /// or below `l1_height`.
+    fn highest_proven_row_at_or_below(
+        &self,
+        l1_height: u64,
+    ) -> anyhow::Result<Option<(u64, L2HeightAndIndex)>> {
+        let mut rows = self
+            .ledger_db
+            .iter_with_direction::<L2StatusHeights>(Default::default(), ScanDirection::Backward)?;
+        rows.seek_for_prev(&(L2HeightStatus::Proven, l1_height))?;
+        match rows.next().transpose()? {
+            Some(row) if row.key.0 == L2HeightStatus::Proven => Ok(Some((row.key.1, row.value))),
+            _ => Ok(None),
+        }
+    }
+
     fn clear_pending_sequencer_commitments(
         &self,
         l1_target: u64,
@@ -214,6 +300,13 @@ impl FullNodeLedgerRollback {
     }
 }
 
+/// Returns the first and last sequencer commitment indices that `proof` proves.
+fn commitment_index_range(proof: &StoredVerifiedProof) -> (u32, u32) {
+    match &proof.proof_output {
+        StoredBatchProofOutput::V3(output) => output.sequencer_commitment_index_range,
+    }
+}
+
 impl LedgerNodeRollback for FullNodeLedgerRollback {
     fn prepare(&self, context: RollbackContext, batch: &mut SchemaBatch) -> Result {
         let mut rollback_result = RollbackResult::default();
@@ -235,6 +328,8 @@ impl LedgerNodeRollback for FullNodeLedgerRollback {
                 rollback_result,
             )?;
             rollback_result = self.clear_pending_proofs(l1_target, batch, rollback_result)?;
+            rollback_result =
+                self.requeue_proofs_accepted_above(l1_target, batch, rollback_result)?;
             rollback_result =
                 self.clear_pending_sequencer_commitments(l1_target, batch, rollback_result)?;
 

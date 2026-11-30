@@ -36,6 +36,19 @@ where
     T: Schema,
     T::Key: KeyCodec<T>,
 {
+    keys_matching::<T>(ledger_db, |key| l1_height_of(key) > l1_target)
+}
+
+/// Returns the keys of `T` that `matches` selects. Like [`slots_above`], it scans the whole table
+/// and decodes only the keys.
+fn keys_matching<T>(
+    ledger_db: &DB,
+    matches: impl Fn(&T::Key) -> bool,
+) -> anyhow::Result<Vec<T::Key>>
+where
+    T: Schema,
+    T::Key: KeyCodec<T>,
+{
     let cf_handle = ledger_db.get_cf_handle(T::COLUMN_FAMILY_NAME)?;
 
     // Tables such as the proofs by slot hold large values, which the scan reads in place instead
@@ -48,7 +61,7 @@ where
     let mut keys = vec![];
     while let Some(key) = rows.key() {
         let key = <T::Key as KeyDecoder<T>>::decode_key(key)?;
-        if l1_height_of(&key) > l1_target {
+        if matches(&key) {
             keys.push(key);
         }
         rows.next();
