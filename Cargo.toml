@@ -162,7 +162,7 @@ alloy-network = { version = "=2.5.0", default-features = false }
 alloy-signer = { version = "=2.5.0", default-features = false }
 alloy-signer-local = { version = "=2.5.0", default-features = false }
 
-citrea-e2e = { git = "https://github.com/chainwayxyz/citrea-e2e", rev = "d3789e3" }
+citrea-e2e = { git = "https://github.com/chainwayxyz/citrea-e2e", rev = "12711db" }
 
 [patch.crates-io]
 bitcoincore-rpc = { version = "0.18.0", git = "https://github.com/chainwayxyz/rust-bitcoincore-rpc.git", rev = "a6e011a" }
