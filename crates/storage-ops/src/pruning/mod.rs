@@ -194,20 +194,15 @@ impl Pruner {
 
     /// Prunes everything except the last `distance` blocks up to `head`, in a single run.
     ///
-    /// The run also finishes an interrupted one, since it prunes at least up to its target.
+    /// The run also finishes an interrupted one, since [`Self::prune`] prunes at least up to its
+    /// target.
     pub async fn prune_below_head(&self, node_type: NodeType, head: u64) -> anyhow::Result<u64> {
-        anyhow::ensure!(
-            self.distance > 0,
-            "Pruning distance must be greater than zero"
-        );
         let target = head.saturating_sub(self.distance);
-
         let cutoff = self.ledger_db.get::<LastPrunedBlock>(&())?.unwrap_or(0);
         let pending_target = self.pending_target()?;
         if cutoff >= target && pending_target.is_none() {
             return Ok(cutoff);
         }
-        let target = target.max(pending_target.unwrap_or(0));
         info!(target, ?pending_target, "Pruning historical L2 blocks");
         self.prune(node_type, target, None).await
     }

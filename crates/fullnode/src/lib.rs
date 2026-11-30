@@ -239,18 +239,15 @@ where
     );
     let rpc_module = rpc::register_rpc_methods(rpc_module, rpc_context)?;
 
-    if let Some(config) = &runner_config.pruning_config {
-        anyhow::ensure!(
-            config.distance > 0,
-            "Pruning distance must be greater than zero"
-        );
-    }
-
     let last_pruned_block = ledger_db.get_last_pruned_l2_height()?.unwrap_or(0);
     let pruner = runner_config
         .pruning_config
         .as_ref()
         .map(|pruning_config| {
+            anyhow::ensure!(
+                pruning_config.distance > 0,
+                "Pruning distance must be greater than zero"
+            );
             let pruner = Pruner::new(
                 pruning_config.clone(),
                 ledger_db.inner(),

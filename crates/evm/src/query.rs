@@ -245,20 +245,16 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 None => return Ok(None), // if block doesn't exist return null
             };
         // Collect transactions with ids from db
-        let Some(transactions) = sealed_block
+        let transactions = sealed_block
             .transactions
             .clone()
             .map(|id| {
                 self.transactions
                     .get(id as usize, &mut working_set.accessory_state())
             })
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Err(EthApiError::from(
-                self.missing_block_body(sealed_block.header.number, working_set),
-            )
-            .into());
-        };
+            .collect::<Option<Vec<_>>>();
+        let transactions = transactions
+            .ok_or_else(|| self.missing_block_body(sealed_block.header.number, working_set))?;
 
         let block_body: BlockBody<TransactionSignedAndRecovered, AlloyConsensusHeader> =
             BlockBody {
@@ -359,14 +355,9 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 Some(build_rpc_receipt(&block, tx, id, receipt))
             })
             .collect::<Option<Vec<_>>>();
-
-        match receipts {
-            Some(receipts) => Ok(Some(receipts)),
-            None => Err(EthApiError::from(
-                self.missing_block_body(block.header.number, working_set),
-            )
-            .into()),
-        }
+        let receipts =
+            receipts.ok_or_else(|| self.missing_block_body(block.header.number, working_set))?;
+        Ok(Some(receipts))
     }
 
     /// Handler for: `eth_getBalance`
@@ -378,13 +369,11 @@ impl<C: sov_modules_api::Context> Evm<C> {
         working_set: &mut WorkingSet<C::Storage>,
         ledger_db: &crate::LedgerDB,
     ) -> RpcResult<U256> {
-        Ok(
-            self.with_state_at_evm_block(block_id, working_set, ledger_db, |state| {
-                self.account_info(&address, state)
-                    .unwrap_or_default()
-                    .balance
-            })?,
-        )
+        self.with_state_at_evm_block(block_id, working_set, ledger_db, |state| {
+            self.account_info(&address, state)
+                .unwrap_or_default()
+                .balance
+        })
     }
 
     /// Handler for: `eth_getStorageAt`
@@ -397,13 +386,11 @@ impl<C: sov_modules_api::Context> Evm<C> {
         working_set: &mut WorkingSet<C::Storage>,
         ledger_db: &crate::LedgerDB,
     ) -> RpcResult<B256> {
-        Ok(
-            self.with_state_at_evm_block(block_id, working_set, ledger_db, |state| {
-                self.storage_get(&address, &index, state)
-                    .unwrap_or_default()
-                    .into()
-            })?,
-        )
+        self.with_state_at_evm_block(block_id, working_set, ledger_db, |state| {
+            self.storage_get(&address, &index, state)
+                .unwrap_or_default()
+                .into()
+        })
     }
 
     /// Handler for: `eth_getTransactionCount`
@@ -415,14 +402,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
         working_set: &mut WorkingSet<C::Storage>,
         ledger_db: &crate::LedgerDB,
     ) -> RpcResult<U64> {
-        Ok(
-            self.with_state_at_evm_block(block_id, working_set, ledger_db, |state| {
-                let nonce = self
-                    .account_info(&address, state)
-                    .map(|account| account.nonce);
-                U64::from(nonce.unwrap_or_default())
-            })?,
-        )
+        self.with_state_at_evm_block(block_id, working_set, ledger_db, |state| {
+            let nonce = self
+                .account_info(&address, state)
+                .map(|account| account.nonce);
+            U64::from(nonce.unwrap_or_default())
+        })
     }
 
     /// Handler for: `eth_getCode`
@@ -434,19 +419,17 @@ impl<C: sov_modules_api::Context> Evm<C> {
         working_set: &mut WorkingSet<C::Storage>,
         ledger_db: &crate::LedgerDB,
     ) -> RpcResult<Bytes> {
-        Ok(
-            self.with_state_at_evm_block(block_id, working_set, ledger_db, |state| {
-                let account = self.account_info(&address, state).unwrap_or_default();
-                let code = if let Some(code_hash) = account.code_hash {
-                    self.offchain_code
-                        .get(&code_hash, &mut state.offchain_state())
-                        .expect("for a given code hash code should exist")
-                } else {
-                    Default::default()
-                };
-                code.original_bytes()
-            })?,
-        )
+        self.with_state_at_evm_block(block_id, working_set, ledger_db, |state| {
+            let account = self.account_info(&address, state).unwrap_or_default();
+            let code = if let Some(code_hash) = account.code_hash {
+                self.offchain_code
+                    .get(&code_hash, &mut state.offchain_state())
+                    .expect("for a given code hash code should exist")
+            } else {
+                Default::default()
+            };
+            code.original_bytes()
+        })
     }
 
     /// Handler for: `eth_getTransactionByBlockHashAndIndex`
@@ -472,15 +455,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let tx_number = block.transactions.start + index.to::<u64>();
 
-        let Some(tx) = self
+        let tx = self
             .transactions
-            .get(tx_number as usize, &mut working_set.accessory_state())
-        else {
-            return Err(EthApiError::from(
-                self.missing_block_body(block.header.number, working_set),
-            )
-            .into());
-        };
+            .get(tx_number as usize, &mut working_set.accessory_state());
+        let tx = tx.ok_or_else(|| self.missing_block_body(block.header.number, working_set))?;
 
         let tx_info = TransactionInfo {
             hash: Some(*tx.signed_transaction.hash()),
@@ -520,15 +498,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let tx_number = block.transactions.start + index.to::<u64>();
 
-        let Some(tx) = self
+        let tx = self
             .transactions
-            .get(tx_number as usize, &mut working_set.accessory_state())
-        else {
-            return Err(EthApiError::from(
-                self.missing_block_body(block.header.number, working_set),
-            )
-            .into());
-        };
+            .get(tx_number as usize, &mut working_set.accessory_state());
+        let tx = tx.ok_or_else(|| self.missing_block_body(block.header.number, working_set))?;
 
         Ok(Some(tx.signed_transaction.encoded_2718().into()))
     }
@@ -556,15 +529,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let tx_number = block.transactions.start + index.to::<u64>();
 
-        let Some(tx) = self
+        let tx = self
             .transactions
-            .get(tx_number as usize, &mut working_set.accessory_state())
-        else {
-            return Err(EthApiError::from(
-                self.missing_block_body(block.header.number, working_set),
-            )
-            .into());
-        };
+            .get(tx_number as usize, &mut working_set.accessory_state());
+        let tx = tx.ok_or_else(|| self.missing_block_body(block.header.number, working_set))?;
 
         let tx_info = TransactionInfo {
             hash: Some(*tx.signed_transaction.hash()),
@@ -604,15 +572,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let tx_number = block.transactions.start + index.to::<u64>();
 
-        let Some(tx) = self
+        let tx = self
             .transactions
-            .get(tx_number as usize, &mut working_set.accessory_state())
-        else {
-            return Err(EthApiError::from(
-                self.missing_block_body(block.header.number, working_set),
-            )
-            .into());
-        };
+            .get(tx_number as usize, &mut working_set.accessory_state());
+        let tx = tx.ok_or_else(|| self.missing_block_body(block.header.number, working_set))?;
 
         Ok(Some(tx.signed_transaction.encoded_2718().into()))
     }
@@ -628,15 +591,11 @@ impl<C: sov_modules_api::Context> Evm<C> {
         else {
             return Ok(None);
         };
-        let Some(receipt) = self
+        let receipt = self
             .receipts
-            .get(number as usize, &mut working_set.accessory_state())
-        else {
-            return Err(EthApiError::from(
-                self.missing_block_body(block.header.number, working_set),
-            )
-            .into());
-        };
+            .get(number as usize, &mut working_set.accessory_state());
+        let receipt =
+            receipt.ok_or_else(|| self.missing_block_body(block.header.number, working_set))?;
         Ok(Some(build_rpc_receipt(&block, tx, number, receipt)))
     }
 
@@ -1551,19 +1510,16 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let parent_block_number = block_number - 1;
         self.check_if_l2_block_pruned(parent_block_number, working_set)
             .map_err(EthApiError::from)?;
-        let Some(block_txs) = tx_range
+        let block_txs = tx_range
             .clone()
             .map(|id| {
                 self.transactions
                     .get(id as usize, &mut working_set.accessory_state())
                     .map(Recovered::<TransactionSigned>::from)
             })
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Err(
-                EthApiError::from(self.missing_block_body(block_number, working_set)).into(),
-            );
-        };
+            .collect::<Option<Vec<_>>>();
+        let block_txs =
+            block_txs.ok_or_else(|| self.missing_block_body(block_number, working_set))?;
 
         self.recheck_pruning(parent_block_number, working_set, |working_set| {
             // set state to end of the previous block
@@ -1927,7 +1883,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         all_logs: &mut Vec<Log>,
         filter: Filter,
         block: SealedBlock,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<(), EthApiError> {
         // tracks the index of a log in the entire block
         let mut log_index: u64 = 0;
 
@@ -2153,21 +2109,18 @@ impl<C: sov_modules_api::Context> Evm<C> {
         block_number
     }
 
+    /// Runs `read` on the state at the end of `block_id`, see [`Self::recheck_pruning`].
     fn with_state_at_evm_block<T>(
         &self,
         block_id: Option<BlockId>,
         working_set: &mut WorkingSet<C::Storage>,
         ledger_db: &crate::LedgerDB,
         read: impl FnOnce(&mut WorkingSet<C::Storage>) -> T,
-    ) -> EthResult<T> {
-        let historical_block =
-            self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)?;
-        let result = read(working_set);
-        // A pruning run may have started while reading historical state.
-        if let Some(block_number) = historical_block {
-            self.check_if_l2_block_pruned(block_number, working_set)?;
+    ) -> RpcResult<T> {
+        match self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)? {
+            Some(block) => self.recheck_pruning(block, working_set, |state| Ok(read(state))),
+            None => Ok(read(working_set)),
         }
-        Ok(result)
     }
 
     /// Rewind the working set and return the resolved historical block, if requested.
@@ -2197,11 +2150,11 @@ impl<C: sov_modules_api::Context> Evm<C> {
         &self,
         block_number: u64,
         working_set: &mut WorkingSet<C::Storage>,
-    ) -> ProviderError {
-        match self.check_if_l2_block_pruned(block_number, working_set) {
-            Err(error) => error,
-            Ok(()) => ProviderError::BlockBodyIndicesNotFound(block_number),
-        }
+    ) -> EthApiError {
+        self.check_if_l2_block_pruned(block_number, working_set)
+            .err()
+            .unwrap_or(ProviderError::BlockBodyIndicesNotFound(block_number))
+            .into()
     }
 
     /// Runs `read` on the state at `block_number`, then returns `StateAtBlockPruned` instead of

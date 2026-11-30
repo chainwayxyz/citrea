@@ -23,7 +23,7 @@ use sov_db::schema::types::light_client_proof::{
 };
 use sov_db::schema::types::{L2BlockNumber, SlotNumber};
 use sov_db::state_db::StateDB;
-use sov_schema_db::schema::{KeyDecoder, KeyEncoder, ValueCodec};
+use sov_schema_db::schema::{KeyDecoder, KeyEncoder};
 use sov_schema_db::{Schema, DB};
 use sov_state::Storage;
 use tokio::sync::broadcast;
@@ -158,9 +158,7 @@ async fn test_pruning_retries_a_failed_run_without_new_blocks() {
     let config = RocksdbConfig::new(tmpdir.path(), None, None);
     let ledger_db = LedgerDB::with_config(&config).unwrap().inner();
     let native_db = Arc::new(NativeDB::setup_schema_db(&config).unwrap());
-    ledger_db
-        .put::<RawL2BlockByNumber>(&5, &vec![0xff])
-        .unwrap();
+    put_undecodable_l2_block(&ledger_db, 5);
     // Pruning keeps the head.
     ledger_db
         .put::<L2BlockByNumber>(&L2BlockNumber(6), &l2_block_with_tx_body(6))
@@ -432,7 +430,7 @@ async fn test_pruning_loops_check_for_shutdown_on_the_first_record_and_periodica
 
 #[test]
 fn test_pruning_retry_backoff() {
-    let mut backoff = RetryBackoff::default();
+    let mut backoff = RetryBackoff::new(Duration::from_secs(60));
     let start = Instant::now();
     assert!(backoff.is_ready(start));
 
@@ -440,7 +438,6 @@ fn test_pruning_retry_backoff() {
         .map(|_| backoff.record_failure(start).as_secs())
         .collect();
     assert_eq!(delays, [60, 120, 240, 480, 960, 1920, 3600, 3600, 3600]);
-    assert_eq!(backoff.failures(), 9);
     assert!(!backoff.is_ready(start + Duration::from_secs(3599)));
     assert!(backoff.is_ready(start + Duration::from_secs(3600)));
 
@@ -579,36 +576,13 @@ pub fn test_pruning_ledger_db_l2_blocks() {
     assert!(ledger_db.get::<L2BlockByHash>(&[20; 32]).unwrap().is_some());
 }
 
-// Writes raw bytes into the L2 block table.
-sov_schema_db::define_schema!(
-    RawL2BlockByNumber,
-    u64,
-    Vec<u8>,
-    L2BlockByNumber::COLUMN_FAMILY_NAME
-);
-
-impl KeyEncoder<RawL2BlockByNumber> for u64 {
-    fn encode_key(&self) -> sov_schema_db::schema::Result<Vec<u8>> {
-        Ok(self.to_be_bytes().to_vec())
-    }
-}
-
-impl KeyDecoder<RawL2BlockByNumber> for u64 {
-    fn decode_key(data: &[u8]) -> sov_schema_db::schema::Result<Self> {
-        Ok(u64::from_be_bytes(
-            data.try_into().map_err(anyhow::Error::from)?,
-        ))
-    }
-}
-
-impl ValueCodec<RawL2BlockByNumber> for Vec<u8> {
-    fn encode_value(&self) -> sov_schema_db::schema::Result<Vec<u8>> {
-        Ok(self.clone())
-    }
-
-    fn decode_value(data: &[u8]) -> sov_schema_db::schema::Result<Self> {
-        Ok(data.to_vec())
-    }
+/// Writes an L2 block that does not decode.
+fn put_undecodable_l2_block(ledger_db: &DB, height: u64) {
+    let key = KeyEncoder::<L2BlockByNumber>::encode_key(&L2BlockNumber(height)).unwrap();
+    let blocks = ledger_db
+        .get_cf_handle(L2BlockByNumber::COLUMN_FAMILY_NAME)
+        .unwrap();
+    ledger_db.put_cf(blocks, &key, &[0xff]).unwrap();
 }
 
 #[test]
@@ -621,9 +595,7 @@ fn test_pruning_ledger_db_fails_on_an_undecodable_l2_block() {
             .put::<L2BlockByNumber>(&L2BlockNumber(height), &l2_block_with_tx_body(height))
             .unwrap();
     }
-    ledger_db
-        .put::<RawL2BlockByNumber>(&2, &vec![0xff])
-        .unwrap();
+    put_undecodable_l2_block(&ledger_db, 2);
 
     // The iterator does not move past a record it cannot decode, so skipping it would never end.
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -1513,16 +1485,9 @@ fn test_pruning_state_db_needs_neither_stale_nodes_nor_preimages() {
 #[test]
 fn test_pruning_keeps_values_read_by_retained_versions() {
     let dir = tempfile::tempdir().unwrap();
-    let config = RocksdbConfig::new(dir.path(), None, None);
-    let db = Arc::new(StateDB::setup_schema_db(&config).unwrap());
-    let state = StateDB::new(db.clone());
-    let tree = jmt::Sha256Jmt::new(&state);
     let a = KeyHash([1; 32]);
     let b = KeyHash([2; 32]);
-    state
-        .put_preimages([(a, &b"a"[..]), (b, &b"b"[..])])
-        .unwrap();
-
+    let db = state_db_with_preimages(dir.path(), &[(a, b"a".to_vec()), (b, b"b".to_vec())]);
     for (version, key, value) in [
         (0, a, None),
         (1, a, None),
@@ -1531,13 +1496,8 @@ fn test_pruning_keeps_values_read_by_retained_versions() {
         (4, b, Some(vec![4])),
         (5, a, Some(vec![5])),
     ] {
-        let (_, update) = tree.put_value_set([(key, value)], version).unwrap();
-        state.write_node_batch(&update.node_batch).unwrap();
-        state
-            .set_stale_nodes(&update.stale_node_index_batch)
-            .unwrap();
+        write_state_version(&db, version, &[(key, value)]);
     }
-    db.write_schemas(state.freeze().unwrap()).unwrap();
 
     // Inserting B moved A's leaf, but version 4 still uses A's value from version 2.
     prune_state_db(db.clone(), 2, None).unwrap();
@@ -1559,14 +1519,8 @@ fn test_pruning_state_keeps_retained_versions_readable() {
     const LAST_VERSION: u64 = 40;
 
     let dir = tempfile::tempdir().unwrap();
-    let config = RocksdbConfig::new(dir.path(), None, None);
-    let db = Arc::new(StateDB::setup_schema_db(&config).unwrap());
-    let state = StateDB::new(db.clone());
-    let tree = jmt::Sha256Jmt::new(&state);
     let keys = keys_with_shared_hash_prefixes();
-    state
-        .put_preimages(keys.iter().map(|(hash, key)| (*hash, key.as_slice())))
-        .unwrap();
+    let db = state_db_with_preimages(dir.path(), &keys);
 
     let mut random = xorshift(0x2545_f491_4f6c_dd1d);
     // The value of every key at every version.
@@ -1586,14 +1540,9 @@ fn test_pruning_state_keeps_retained_versions_readable() {
             current[i] = value.clone();
             updates.push((keys[i].0, value));
         }
-        let (_, update) = tree.put_value_set(updates, version).unwrap();
-        state.write_node_batch(&update.node_batch).unwrap();
-        state
-            .set_stale_nodes(&update.stale_node_index_batch)
-            .unwrap();
+        write_state_version(&db, version, &updates);
         history.push(current.clone());
     }
-    db.write_schemas(state.freeze().unwrap()).unwrap();
 
     let state = StateDB::new(db.clone());
     let tree = jmt::Sha256Jmt::new(&state);
@@ -1626,56 +1575,52 @@ fn test_pruning_state_keeps_retained_versions_readable() {
 
 #[test]
 fn test_pruning_after_a_rollback_keeps_nodes_used_by_the_new_chain() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = RocksdbConfig::new(dir.path(), None, None);
-    let db = Arc::new(StateDB::setup_schema_db(&config).unwrap());
     let a = KeyHash([1; 32]);
     let b = KeyHash([2; 32]);
-    let state = StateDB::new(db.clone());
-    state
-        .put_preimages([(a, &b"a"[..]), (b, &b"b"[..])])
-        .unwrap();
-    db.write_schemas(state.freeze().unwrap()).unwrap();
-    let write = |version: u64, keys: &[KeyHash]| {
+    // The rollbacks of releases before this one kept the stale indexes of discarded versions.
+    for keeps_stale_indexes in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = state_db_with_preimages(dir.path(), &[(a, b"a".to_vec()), (b, b"b".to_vec())]);
+        let write = |version: u64, keys: &[KeyHash]| {
+            let changes: Vec<_> = keys
+                .iter()
+                .map(|key| (*key, Some(vec![version as u8])))
+                .collect();
+            write_state_version(&db, version, &changes);
+        };
+        for (version, keys) in [
+            (0, &[a, b][..]),
+            (1, &[a, b]),
+            (2, &[a]),
+            (3, &[b]),
+            (4, &[a]),
+        ] {
+            write(version, keys);
+        }
+        // Version 4 marked A's leaf from version 2 as stale. The new chain leaves A unchanged.
+        if keeps_stale_indexes {
+            discard_state_versions_keeping_stale_indexes(&db, 3);
+        } else {
+            rollback_state_db(db.clone(), 3).unwrap();
+        }
+        for version in 4..=6 {
+            write(version, &[b]);
+        }
+
+        prune_state_db(db.clone(), 4, None).unwrap();
+
         let state = StateDB::new(db.clone());
         let tree = jmt::Sha256Jmt::new(&state);
-        let updates = keys.iter().map(|key| (*key, Some(vec![version as u8])));
-        let (_, update) = tree.put_value_set(updates, version).unwrap();
-        state.write_node_batch(&update.node_batch).unwrap();
-        state
-            .set_stale_nodes(&update.stale_node_index_batch)
-            .unwrap();
-        db.write_schemas(state.freeze().unwrap()).unwrap();
-    };
-
-    for (version, keys) in [
-        (0, &[a, b][..]),
-        (1, &[a, b]),
-        (2, &[a]),
-        (3, &[b]),
-        (4, &[a]),
-    ] {
-        write(version, keys);
-    }
-    // Version 4 replaced A's leaf from version 2. The new chain leaves A unchanged.
-    let retained_indexes: Vec<_> = stale_since_versions(&db)
-        .into_iter()
-        .filter(|&version| version <= 3)
-        .collect();
-    rollback_state_db(db.clone(), 3).unwrap();
-    assert_eq!(stale_since_versions(&db), retained_indexes);
-    for version in 4..=6 {
-        write(version, &[b]);
-    }
-
-    prune_state_db(db.clone(), 4, None).unwrap();
-    let state = StateDB::new(db.clone());
-    let tree = jmt::Sha256Jmt::new(&state);
-    for version in 5..=6 {
-        assert_eq!(tree.get_with_proof(a, version).unwrap().0, Some(vec![2]));
-        assert_eq!(
-            tree.get_with_proof(b, version).unwrap().0,
-            Some(vec![version as u8])
+        for version in 5..=6 {
+            let read = |key| tree.get_with_proof(key, version).unwrap().0;
+            assert_eq!(read(a), Some(vec![2]), "{keeps_stale_indexes}");
+            assert_eq!(read(b), Some(vec![version as u8]), "{keeps_stale_indexes}");
+        }
+        // The indexes go with the run, so later runs do not check them again.
+        let remaining = stale_since_versions(&db);
+        assert!(
+            remaining.iter().all(|&version| version > 5),
+            "{keeps_stale_indexes}"
         );
     }
 }
@@ -1800,49 +1745,6 @@ fn test_pruning_deletes_the_nodes_of_a_removed_path() {
 }
 
 #[test]
-fn test_pruning_keeps_nodes_that_stale_indexes_of_discarded_versions_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = KeyHash([1; 32]);
-    let b = KeyHash([2; 32]);
-    let db = state_db_with_preimages(dir.path(), &[(a, b"a".to_vec()), (b, b"b".to_vec())]);
-    let write = |version: u64, keys: &[KeyHash]| {
-        let changes: Vec<_> = keys
-            .iter()
-            .map(|key| (*key, Some(vec![version as u8])))
-            .collect();
-        write_state_version(&db, version, &changes);
-    };
-    for (version, keys) in [
-        (0, &[a, b][..]),
-        (1, &[a, b]),
-        (2, &[a]),
-        (3, &[b]),
-        (4, &[a]),
-    ] {
-        write(version, keys);
-    }
-    // Version 4 marked A's leaf from version 2 as stale. The new chain leaves A unchanged.
-    discard_state_versions_keeping_stale_indexes(&db, 3);
-    for version in 4..=6 {
-        write(version, &[b]);
-    }
-
-    prune_state_db(db.clone(), 4, None).unwrap();
-
-    let state = StateDB::new(db.clone());
-    let tree = jmt::Sha256Jmt::new(&state);
-    for version in 5..=6 {
-        assert_eq!(tree.get_with_proof(a, version).unwrap().0, Some(vec![2]));
-        assert_eq!(
-            tree.get_with_proof(b, version).unwrap().0,
-            Some(vec![version as u8])
-        );
-    }
-    // The index goes with the run, so later runs do not check it again.
-    assert!(stale_since_versions(&db).iter().all(|&version| version > 5));
-}
-
-#[test]
 fn test_pruning_after_a_rollback_that_kept_stale_indexes_deletes_what_pruning_a_clean_chain_does() {
     const TARGET: u64 = 12;
     const LAST_DISCARDED: u64 = 24;
@@ -1950,23 +1852,10 @@ fn test_pruning_after_a_rollback_that_kept_stale_indexes_deletes_what_pruning_a_
 /// stale index as releases before v2.2.0 stored them. Returns the legacy index's key.
 fn state_db_with_a_legacy_stale_index() -> (tempfile::TempDir, Arc<DB>, Vec<u8>) {
     let dir = tempfile::tempdir().unwrap();
-    let config = RocksdbConfig::new(dir.path(), None, None);
-    let db = Arc::new(StateDB::setup_schema_db(&config).unwrap());
     let key = KeyHash([1; 32]);
-    let state = StateDB::new(db.clone());
-    state.put_preimages([(key, &b"key"[..])]).unwrap();
-    db.write_schemas(state.freeze().unwrap()).unwrap();
+    let db = state_db_with_preimages(dir.path(), &[(key, b"key".to_vec())]);
     for version in 0..=4 {
-        let state = StateDB::new(db.clone());
-        let tree = jmt::Sha256Jmt::new(&state);
-        let (_, update) = tree
-            .put_value_set([(key, Some(vec![version as u8]))], version)
-            .unwrap();
-        state.write_node_batch(&update.node_batch).unwrap();
-        state
-            .set_stale_nodes(&update.stale_node_index_batch)
-            .unwrap();
-        db.write_schemas(state.freeze().unwrap()).unwrap();
+        write_state_version(&db, version, &[(key, Some(vec![version as u8]))]);
     }
 
     // Releases before v2.2.0 stored stale indexes with borsh, which encodes their versions

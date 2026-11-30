@@ -6,8 +6,8 @@ use citrea_common::utils::shutdown_requested;
 use citrea_common::NodeType;
 use reth_tasks::shutdown::GracefulShutdown;
 use tokio::select;
+use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::broadcast::{self};
 use tokio::time::{sleep_until, Instant};
 use tracing::{debug, error, info, instrument};
 
@@ -27,12 +27,6 @@ pub(crate) struct RetryBackoff {
     retry_at: Option<Instant>,
 }
 
-impl Default for RetryBackoff {
-    fn default() -> Self {
-        Self::new(FIRST_RETRY_DELAY)
-    }
-}
-
 impl RetryBackoff {
     pub(crate) fn new(first_delay: Duration) -> Self {
         Self {
@@ -46,11 +40,6 @@ impl RetryBackoff {
         self.retry_at.is_none_or(|retry_at| now >= retry_at)
     }
 
-    /// When the next run may start, if a run failed.
-    pub(crate) fn retry_at(&self) -> Option<Instant> {
-        self.retry_at
-    }
-
     /// Records a failed run and returns how long to wait before the next one.
     pub(crate) fn record_failure(&mut self, now: Instant) -> Duration {
         let delay = self
@@ -60,10 +49,6 @@ impl RetryBackoff {
         self.failures = self.failures.saturating_add(1);
         self.retry_at = Some(now + delay);
         delay
-    }
-
-    pub(crate) fn failures(&self) -> u32 {
-        self.failures
     }
 
     pub(crate) fn reset(&mut self) {
@@ -95,7 +80,7 @@ impl PrunerService {
             pruner,
             last_pruned_block,
             pending_target,
-            backoff: RetryBackoff::default(),
+            backoff: RetryBackoff::new(FIRST_RETRY_DELAY),
             l2_receiver,
             backup_manager,
         })
@@ -134,7 +119,7 @@ impl PrunerService {
                 error!(
                     "Failed to prune up to block {} ({} consecutive failures), retrying in {}s: {:?}",
                     target,
-                    self.backoff.failures(),
+                    self.backoff.failures,
                     delay.as_secs(),
                     e
                 );
@@ -150,7 +135,7 @@ impl PrunerService {
 
         loop {
             // Retry a failed run once its backoff ends, even if no new block arrives.
-            let retry_at = self.pending_target.and_then(|_| self.backoff.retry_at());
+            let retry_at = self.backoff.retry_at;
             let target = select! {
                 biased;
                 _ = &mut shutdown_signal => return,

@@ -660,34 +660,12 @@ mod tests {
     }
 
     #[test]
-    fn test_registering_a_db_removes_checkpoints_of_interrupted_backups() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = RocksdbConfig::new(dir.path(), None, None);
-        let db = Arc::new(NativeDB::setup_schema_db(&config).unwrap());
-        // A process that dies during a backup never drops its checkpoint.
-        let interrupted = BackupCheckpoint::create(&db).unwrap();
-        let interrupted_dir = interrupted.dir.clone();
-        std::mem::forget(interrupted);
-        let unrelated = db.path().with_extension("backup-checkpoint");
-        std::fs::create_dir(&unrelated).unwrap();
-
-        let manager = BackupManager::new(NodeType::FullNode, None, None);
-        manager
-            .register_database(NativeDB::DB_PATH_SUFFIX.to_string(), db.clone())
-            .unwrap();
-
-        assert!(!interrupted_dir.exists());
-        assert!(unrelated.is_dir());
-        // Checkpoints still work once the leftover is gone.
-        assert!(BackupCheckpoint::create(&db).unwrap().path.is_dir());
-    }
-
-    #[test]
     fn test_registering_a_db_removes_only_checkpoints_it_owns() {
         let dir = tempfile::tempdir().unwrap();
         let config = RocksdbConfig::new(dir.path(), None, None);
         let native_db = Arc::new(NativeDB::setup_schema_db(&config).unwrap());
         let ledger_db = LedgerDB::with_config(&config).unwrap().inner();
+        // A process that dies during a backup never drops its checkpoints.
         let interrupted = |db: &sov_schema_db::DB| {
             let checkpoint = BackupCheckpoint::create(db).unwrap();
             let dir = checkpoint.dir.clone();
