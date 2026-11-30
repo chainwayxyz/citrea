@@ -58,9 +58,13 @@ pub enum ProverRequest {
     ),
 }
 
+/// One in-flight batch proof, tracked until the prover returns it.
 struct ProvingJob {
+    /// Id recorded in the ledger for this job.
     id: Uuid,
+    /// Last L2 height included in the partition being proved.
     last_l2_height: u64,
+    /// Receives the proof and how long proving took.
     proof: oneshot::Receiver<ProofWithDuration>,
 }
 
