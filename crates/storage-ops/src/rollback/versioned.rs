@@ -1,19 +1,16 @@
 use sov_schema_db::rocksdb::{ColumnFamily, ReadOptions, WriteBatch};
 use sov_schema_db::DB;
 
-/// How many versions of a key up to the target the scan steps over before it seeks past the rest.
-/// A seek costs about as much as stepping over dozens of rows, so most keys, which have a few
-/// versions, are cheaper to step over, while the keys that many blocks write are skipped in one
-/// seek. Higher values speed up keys with a few versions and slow down keys with many.
+/// How many kept versions of a key the scan steps over before it seeks past the rest. A seek costs
+/// about as much as dozens of steps, so keys with a few versions are stepped over, and keys that
+/// many blocks write are skipped in one seek.
 const STEPS_BEFORE_SEEK: usize = 8;
 
 /// Adds the deletion of every row of `cf_handle` whose version is above `target_version` to
 /// `batch`, and returns how many there are.
 ///
 /// `JmtValues` and `ModuleAccessoryState` key a row by the borsh-encoded key followed by the
-/// big-endian version, so the versions of a key are adjacent and ascending, and the rows written
-/// after the target are spread over the whole table. The scan reads the keys in place and never
-/// the values.
+/// big-endian version, so the versions of a key are adjacent and ascending. Only keys are read.
 pub(crate) fn delete_versions_above(
     db: &DB,
     cf_handle: &ColumnFamily,

@@ -16,8 +16,7 @@ pub(crate) fn prepare_state_db_rollback(
         target_version
     );
 
-    // Delete values, nodes, and stale indexes in one write so an interrupted rollback cannot
-    // leave stale indexes pointing at discarded nodes.
+    // One batch, so an interrupted rollback cannot leave stale indexes of discarded nodes.
     let mut batch = WriteBatch::default();
     let Some(first_discarded_version) = target_version.checked_add(1) else {
         return Ok(PreparedRollback {
@@ -26,12 +25,10 @@ pub(crate) fn prepare_state_db_rollback(
         });
     };
 
-    // Nodes are keyed by their version and stale indexes by the version they became stale at,
-    // both big-endian first, so each table holds its discarded rows in one key range. Later stale
-    // indexes describe the discarded branch, and keeping them would let pruning delete nodes that
-    // the replayed branch still uses. Releases before v2.2.0 stored stale indexes little-endian,
-    // which orders them after every current one, so the range drops them too. Pruning stops
-    // before it reaches them, so they are never read.
+    // Nodes and stale indexes are keyed by a big-endian version first, so the discarded rows of
+    // each table form one key range. Stale indexes of the discarded branch would let pruning
+    // delete nodes that the replayed branch uses. The range also drops the little-endian stale
+    // indexes of releases before v2.2.0, which sort last and which pruning never reaches.
     let first_discarded_key = first_discarded_version.to_be_bytes();
     for cf_name in [JmtNodes::COLUMN_FAMILY_NAME, StaleNodes::COLUMN_FAMILY_NAME] {
         let cf_handle = state_db.get_cf_handle(cf_name)?;
@@ -44,7 +41,7 @@ pub(crate) fn prepare_state_db_rollback(
         };
 
         if *last_key >= first_discarded_key[..] {
-            // The end of the range is exclusive, and appending a byte orders after the last key.
+            // The range end is exclusive, so extend the last key to sort after it.
             let mut range_end = last_key.into_vec();
             range_end.push(0);
             batch.delete_range_cf(
@@ -55,9 +52,8 @@ pub(crate) fn prepare_state_db_rollback(
         }
     }
 
-    // Values are keyed by state key first, so the values written after the target are spread
-    // over the table. Every write stores a value, even the deletion of an absent key, which
-    // leaves no trace in the tree, so every key is checked.
+    // Every write stores a value, even the deletion of an absent key, which leaves no trace in
+    // the tree, so values are found by scanning the table rather than through the nodes.
     let values_cf_handle = state_db.get_cf_handle(JmtValues::COLUMN_FAMILY_NAME)?;
     let deletions = delete_versions_above(state_db, values_cf_handle, target_version, &mut batch)?;
 

@@ -60,7 +60,6 @@ pub(crate) fn prepare_ledger_rollback(
 }
 
 impl PreparedLedgerRollback {
-    /// Writes the rollback in one atomic, synchronous write.
     pub(crate) fn commit(self, ledger_db: &DB) -> anyhow::Result<()> {
         ledger_db.write_schemas(self.batch)?;
 

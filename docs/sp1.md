@@ -145,7 +145,8 @@ V3's guest after the cutoff. The light client likewise always uses V3's guest.
   L2 state and JMT. The JMT already holds the commitments, proofs, and L1 hashes seen
   up to `L0`. Start the prover on the RISC0 light client prover database: either stop
   the RISC0 prover right after it proves `L0`, or roll its database back to `L0` with
-  `citrea-cli rollback --node-type light-client-prover --l1-target <L0> --initial-da-height <configured initial DA height>`. Keep
+  `citrea-cli rollback --node-type light-client-prover --l1-target <L0>
+  --initial-da-height <INITIAL_DA_HEIGHT>`. Keep
   `initial_da_height` (`INITIAL_DA_HEIGHT`) unchanged: at `L0 + 1` the prover finds the
   RISC0 proof of `L0` and starts the SP1 chain from P0 instead, and it refuses an L0
   without a stored proof.
@@ -179,10 +180,8 @@ V3's guest after the cutoff. The light client likewise always uses V3's guest.
   reports them from those L1 heights. v2 stops
   syncing L2 at the first block whose state root V3's rules change, so a node that
   reaches V3's activation height first waits there until it runs v3. A full node rollback
-  below the last L1 block v2 scanned deletes v2's status rows above its target. It queues
-  the proofs found up to the target but accepted after it again, and it refuses the target
-  if a deleted committed height belongs to a commitment it keeps, as the rescan skips
-  stored commitments.
+  to `L0` requeues the proofs found up to `L0` but accepted after it, and refuses a target
+  that would delete the committed height of a commitment it keeps.
 - Full node syncing from scratch: batch proofs found up to `L0` are RISC0 proofs. They
   are accepted on the batch prover's DA signature without verification. To verify
   them, run v2 up to `L0` and then update to v3.

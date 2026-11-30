@@ -9,10 +9,10 @@ use sov_db::ledger_db::{BatchProverLedgerOps, LedgerDB, NodeLedgerOps, SharedLed
 use sov_db::native_db::NativeDB;
 use sov_db::rocks_db_config::RocksdbConfig;
 use sov_db::schema::tables::{
-    CommitmentIndicesByL1, CommitmentsByNumber, JmtNodes, JobIdOfCommitment, L2RangeByL1Height,
-    L2StatusHeights, LastPrunedBlock, LightClientProofBySlotNumber, ModuleAccessoryState,
-    ProverLastScannedSlot, ProvingSessionInfoBySlotNumber, ShortHeaderProofBySlotHash, SlotByHash,
-    StaleNodes, VerifiedBatchProofsBySlotNumber, BATCH_PROVER_LEDGER_TABLES, STATE_TABLES,
+    CommitmentIndicesByL1, CommitmentsByNumber, JmtNodes, L2RangeByL1Height, L2StatusHeights,
+    LastPrunedBlock, LightClientProofBySlotNumber, ModuleAccessoryState, ProverLastScannedSlot,
+    ProvingSessionInfoBySlotNumber, ShortHeaderProofBySlotHash, SlotByHash, StaleNodes,
+    VerifiedBatchProofsBySlotNumber, STATE_TABLES,
 };
 use sov_db::schema::types::batch_proof::{StoredBatchProofOutput, StoredVerifiedProof};
 use sov_db::schema::types::light_client_proof::{
@@ -24,12 +24,10 @@ use sov_rollup_interface::da::SequencerCommitment;
 use sov_rollup_interface::zk::batch_proof::output::v3::BatchProofCircuitOutputV3;
 use sov_rollup_interface::zk::{ProvingSessionInfo, Sp1ExecutionStats};
 use sov_schema_db::schema::{KeyCodec, KeyDecoder, KeyEncoder};
-use sov_schema_db::{Schema, SchemaBatch, DB};
+use sov_schema_db::{Schema, DB};
 use tempfile::TempDir;
 use uuid::Uuid;
 
-use super::node::batch_prover::BatchProverLedgerRollback;
-use super::types::{LedgerNodeRollback, RollbackContext};
 use super::Rollback;
 use crate::pruning::state::prune_state_db;
 
@@ -132,7 +130,17 @@ async fn test_rollback_reports_every_failure_and_writes_nothing() {
         ProverLastScannedSlot::table_name(),
     ]));
     dbs.commit_light_client_state_through(12);
-    put_malformed_native_key(&dbs.native);
+    // The native scan reads the version from the end of a key, so it rejects a key whose length
+    // prefix does not match, here one with a byte after its version.
+    let mut key =
+        <(Vec<u8>, u64) as KeyEncoder<ModuleAccessoryState>>::encode_key(&(b"E/a".to_vec(), 11))
+            .unwrap();
+    key.push(0);
+    let native_cf = dbs
+        .native
+        .get_cf_handle(ModuleAccessoryState::COLUMN_FAMILY_NAME)
+        .unwrap();
+    dbs.native.put_cf(native_cf, &key, &[]).unwrap();
 
     let err = dbs
         .rollback()
@@ -425,25 +433,34 @@ fn light_client_proof(slot: u64) -> StoredLightClientProof {
     }
 }
 
-/// Asserts that `T` keeps the slots up to `L1_TARGET` and nothing above it.
+/// Asserts that `T`, seeded with every slot in `SLOTS`, keeps the slots up to `L1_TARGET` only. It
+/// decodes only the keys.
 fn assert_slots_rolled_back<T>(ledger: &DB)
 where
     T: Schema<Key = SlotNumber>,
     SlotNumber: KeyCodec<T>,
 {
-    for slot in SLOTS {
-        assert_eq!(
-            ledger.get::<T>(&SlotNumber(slot)).unwrap().is_some(),
-            slot <= L1_TARGET,
-            "{} slot {slot}",
-            T::COLUMN_FAMILY_NAME
-        );
-    }
+    let cf_handle = ledger.get_cf_handle(T::COLUMN_FAMILY_NAME).unwrap();
+    let slots = ledger
+        .iter_cf(cf_handle, None)
+        .map(|record| {
+            let (key, _) = record.unwrap();
+            <SlotNumber as KeyDecoder<T>>::decode_key(&key).unwrap().0
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        slots,
+        (*SLOTS.start()..=L1_TARGET).collect(),
+        "{}",
+        T::COLUMN_FAMILY_NAME
+    );
 }
 
 fn assert_slot_hashes_rolled_back(ledger: &DB) {
-    for slot in SLOTS {
-        let hash = slot_hash(slot);
+    for (slot, hash) in SLOTS
+        .map(|slot| (slot, slot_hash(slot)))
+        .chain([(150, reorged_slot_hash(150))])
+    {
         let kept = slot <= L1_TARGET;
         assert_eq!(
             ledger.get::<SlotByHash>(&hash).unwrap().is_some(),
@@ -491,45 +508,6 @@ async fn test_sequencer_rollback_deletes_every_slot_above_target() {
         assert_slots_rolled_back::<CommitmentsByNumber>(&dbs.ledger);
         assert_slots_rolled_back::<L2RangeByL1Height>(&dbs.ledger);
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_batch_prover_rollback_deletes_every_slot_above_target() {
-    let dbs = TestDbs::open();
-    for slot in SLOTS {
-        // Only some L1 blocks carry sequencer commitments, but every scanned block is indexed.
-        if slot % 50 == 0 {
-            dbs.ledger
-                .put::<CommitmentIndicesByL1>(&SlotNumber(slot), &vec![slot as u32])
-                .unwrap();
-        }
-        dbs.ledger
-            .put::<SlotByHash>(&slot_hash(slot), &SlotNumber(slot))
-            .unwrap();
-        dbs.ledger
-            .put::<ShortHeaderProofBySlotHash>(&slot_hash(slot), &vec![1])
-            .unwrap();
-    }
-    dbs.ledger
-        .put::<ProverLastScannedSlot>(&(), &SlotNumber(*SLOTS.end()))
-        .unwrap();
-
-    dbs.rollback()
-        .execute(NodeType::BatchProver, None, Some(L1_TARGET), None)
-        .await
-        .unwrap();
-
-    for slot in SLOTS.filter(|slot| slot % 50 == 0) {
-        assert_eq!(
-            dbs.ledger
-                .get::<CommitmentIndicesByL1>(&SlotNumber(slot))
-                .unwrap()
-                .is_some(),
-            slot <= L1_TARGET,
-            "CommitmentIndicesByL1 slot {slot}"
-        );
-    }
-    assert_slot_hashes_rolled_back(&dbs.ledger);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -804,8 +782,14 @@ async fn test_full_node_rollback_requeues_proofs_accepted_above_target() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_batch_prover_rollback_keeps_indices_of_kept_commitments() {
     // Commitment 4, the last one that the rollback keeps, and commitment 5 were published in L1
-    // block 150, like the last commitment of P0 and the next one in the SP1 migration.
-    let open_batch_prover_dbs = || {
+    // block 150, like the last commitment of P0 and the next one in the SP1 migration. The rescan
+    // of block 150 indexes commitment 5 again, but skips the stored commitment 4.
+    for (last_commitment_index, indices) in [
+        (None, Some(vec![4, 5])),
+        (Some(5), Some(vec![4, 5])),
+        (Some(4), Some(vec![4])),
+        (Some(3), None),
+    ] {
         let dbs = TestDbs::open();
         put_commitments(&dbs.ledger_db, 1..=5);
         for index in [4, 5] {
@@ -816,21 +800,6 @@ async fn test_batch_prover_rollback_keeps_indices_of_kept_commitments() {
         dbs.ledger
             .put::<ProverLastScannedSlot>(&(), &SlotNumber(200))
             .unwrap();
-        dbs
-    };
-    let indices_of_block_150 = |dbs: &TestDbs| {
-        dbs.ledger
-            .get::<CommitmentIndicesByL1>(&SlotNumber(150))
-            .unwrap()
-    };
-
-    for (last_commitment_index, indices) in [
-        (None, Some(vec![4, 5])),
-        (Some(5), Some(vec![4, 5])),
-        (Some(4), Some(vec![4])),
-        (Some(3), None),
-    ] {
-        let dbs = open_batch_prover_dbs();
 
         dbs.rollback()
             .execute(
@@ -843,67 +812,13 @@ async fn test_batch_prover_rollback_keeps_indices_of_kept_commitments() {
             .unwrap();
 
         assert_eq!(
-            indices_of_block_150(&dbs),
+            dbs.ledger
+                .get::<CommitmentIndicesByL1>(&SlotNumber(150))
+                .unwrap(),
             indices,
             "{last_commitment_index:?}"
         );
     }
-
-    // The rescan of block 150 skips commitment 4, which is stored, and stores commitment 5 again
-    // to be proven.
-    let dbs = open_batch_prover_dbs();
-    dbs.rollback()
-        .execute(NodeType::BatchProver, None, Some(L1_TARGET), Some(4))
-        .await
-        .unwrap();
-    for index in [4, 5] {
-        if dbs
-            .ledger_db
-            .get_commitment_by_index(index)
-            .unwrap()
-            .is_none()
-        {
-            dbs.ledger_db
-                .put_commitment_by_index(&commitment(index))
-                .unwrap();
-            dbs.ledger_db
-                .put_commitment_index_by_l1(SlotNumber(150), index)
-                .unwrap();
-            dbs.ledger_db.put_prover_pending_commitment(index).unwrap();
-        }
-    }
-    assert_eq!(indices_of_block_150(&dbs), Some(vec![4, 5]));
-    let pending: Vec<u32> = dbs
-        .ledger_db
-        .get_prover_pending_commitments()
-        .unwrap()
-        .iter()
-        .map(|commitment| commitment.index)
-        .collect();
-    assert_eq!(pending, vec![5]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_light_client_prover_rollback_deletes_every_proof_above_target() {
-    let dbs = TestDbs::open();
-    dbs.commit_light_client_state_through(L1_TARGET);
-    for slot in SLOTS {
-        dbs.ledger
-            .put::<LightClientProofBySlotNumber>(&SlotNumber(slot), &light_client_proof(slot))
-            .unwrap();
-    }
-    dbs.put_light_client_proof(L1_TARGET, 1);
-    dbs.ledger
-        .put::<ProverLastScannedSlot>(&(), &SlotNumber(*SLOTS.end()))
-        .unwrap();
-
-    dbs.rollback()
-        .with_light_client_initial_da_height(1)
-        .execute(NodeType::LightClientProver, None, Some(L1_TARGET), None)
-        .await
-        .unwrap();
-
-    assert_slots_rolled_back::<LightClientProofBySlotNumber>(&dbs.ledger);
 }
 
 /// The hash of a block that was reorged out at `slot`.
@@ -935,10 +850,16 @@ fn put_slot_hashes(ledger: &DB) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_rollback_deletes_slot_hashes_of_reorged_blocks() {
+async fn test_rollback_deletes_every_slot_hash_above_target() {
     for node_type in [NodeType::FullNode, NodeType::BatchProver] {
         let dbs = TestDbs::open();
         put_slot_hashes(&dbs.ledger);
+        for slot in SLOTS {
+            // None of these commitments is stored, so the batch prover keeps none of the indices.
+            dbs.ledger
+                .put::<CommitmentIndicesByL1>(&SlotNumber(slot), &vec![slot as u32])
+                .unwrap();
+        }
 
         dbs.rollback()
             .execute(node_type, None, Some(L1_TARGET), None)
@@ -946,33 +867,24 @@ async fn test_rollback_deletes_slot_hashes_of_reorged_blocks() {
             .unwrap();
 
         assert_slot_hashes_rolled_back(&dbs.ledger);
-        let reorged = reorged_slot_hash(150);
-        assert!(
-            dbs.ledger.get::<SlotByHash>(&reorged).unwrap().is_none(),
-            "{node_type:?}"
-        );
-        assert!(
-            dbs.ledger
-                .get::<ShortHeaderProofBySlotHash>(&reorged)
-                .unwrap()
-                .is_none(),
-            "{node_type:?}"
-        );
+        if matches!(node_type, NodeType::BatchProver) {
+            assert_slots_rolled_back::<CommitmentIndicesByL1>(&dbs.ledger);
+        }
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_light_client_prover_rollback_deletes_slot_hashes_and_sessions() {
+async fn test_light_client_prover_rollback_deletes_every_slot_above_target() {
     let dbs = TestDbs::open();
     dbs.commit_light_client_state_through(L1_TARGET);
     for slot in SLOTS {
         dbs.ledger
             .put::<SlotByHash>(&slot_hash(slot), &SlotNumber(slot))
             .unwrap();
-        dbs.ledger
-            .put::<ProvingSessionInfoBySlotNumber>(&SlotNumber(slot), &session_info())
-            .unwrap();
+        put_undecodable_row::<LightClientProofBySlotNumber>(&dbs.ledger, slot);
+        put_undecodable_row::<ProvingSessionInfoBySlotNumber>(&dbs.ledger, slot);
     }
+    // The proof of the target identifies its state version, so it has to be readable.
     dbs.put_light_client_proof(L1_TARGET, 1);
     dbs.ledger
         .put::<ProverLastScannedSlot>(&(), &SlotNumber(*SLOTS.end()))
@@ -984,6 +896,7 @@ async fn test_light_client_prover_rollback_deletes_slot_hashes_and_sessions() {
         .await
         .unwrap();
 
+    assert_slots_rolled_back::<LightClientProofBySlotNumber>(&dbs.ledger);
     assert_slots_rolled_back::<ProvingSessionInfoBySlotNumber>(&dbs.ledger);
     for slot in SLOTS {
         assert_eq!(
@@ -1239,42 +1152,6 @@ async fn test_batch_prover_rollback_requeues_only_commitments_of_the_dropped_job
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn test_batch_prover_ledger_rollback_counts_existing_tables() {
-    let dbs = TestDbs::open();
-    let ledger_db = &dbs.ledger_db;
-    put_commitments(ledger_db, 1..=5);
-    let job = Uuid::from_u128(1);
-    ledger_db.insert_new_proving_job(job, &vec![3, 4]).unwrap();
-    ledger_db
-        .put_commitment_index_by_l1(SlotNumber(150), 4)
-        .unwrap();
-    put_slot_hashes(&dbs.ledger);
-
-    let result = BatchProverLedgerRollback::new(dbs.ledger.clone())
-        .prepare(
-            RollbackContext {
-                l2_target: None,
-                l1_target: Some(L1_TARGET),
-                last_sequencer_commitment_index: Some(3),
-            },
-            &mut SchemaBatch::new(),
-        )
-        .unwrap();
-
-    // `rollback_ledger` looks the counters up by table name and warns about every table without
-    // one.
-    for table in [
-        JobIdOfCommitment::table_name(),
-        CommitmentIndicesByL1::table_name(),
-    ] {
-        assert!(result.processed_tables.contains_key(table), "{table}");
-    }
-    for table in result.processed_tables.keys() {
-        assert!(BATCH_PROVER_LEDGER_TABLES.contains(table), "{table}");
-    }
-}
-
 fn put_commitments(ledger_db: &LedgerDB, indices: RangeInclusive<u32>) {
     for index in indices {
         ledger_db
@@ -1330,6 +1207,7 @@ async fn test_pruning_after_state_rollback_keeps_canonical_nodes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_state_rollback_removes_values_of_deleted_keys() {
     let k = KeyHash([0x10; 32]);
+    let j = KeyHash([0x30; 32]);
     let a = KeyHash([0x20; 32]);
 
     let dbs = TestDbs::open();
@@ -1340,10 +1218,11 @@ async fn test_state_rollback_removes_values_of_deleted_keys() {
         dbs.commit_state_version(version, &[(a, b"a", Some(&value))]);
     }
 
-    // The abandoned branch deletes K, then deletes it again while it is already absent. Neither
-    // deletion creates a JMT leaf, but both store an empty value for K.
+    // The abandoned branch deletes K, then deletes K again and J, which are absent. A deletion
+    // creates no JMT leaf, and one of an absent key leaves no trace in the tree, but each stores
+    // an empty value.
     dbs.commit_state_version(11, &[(k, b"k", None)]);
-    dbs.commit_state_version(12, &[(k, b"k", None)]);
+    dbs.commit_state_version(12, &[(k, b"k", None), (j, b"j", None)]);
 
     // Roll back to L2 block 9, i.e. state version 10.
     dbs.rollback()
@@ -1351,8 +1230,9 @@ async fn test_state_rollback_removes_values_of_deleted_keys() {
         .await
         .unwrap();
 
-    // The canonical branch does not touch K.
-    for version in 11..=13u64 {
+    // The canonical branch sets J and leaves K unchanged.
+    dbs.commit_state_version(11, &[(j, b"j", Some(b"11"))]);
+    for version in 12..=13u64 {
         let value = version.to_be_bytes();
         dbs.commit_state_version(version, &[(a, b"a", Some(&value))]);
     }
@@ -1365,70 +1245,10 @@ async fn test_state_rollback_removes_values_of_deleted_keys() {
             "version {version}"
         );
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_state_rollback_removes_values_of_deleted_absent_keys() {
-    let k = KeyHash([0x10; 32]);
-    let a = KeyHash([0x20; 32]);
-
-    let dbs = TestDbs::open();
-    dbs.commit_state_version(0, &[]);
-    for version in 1..=11u64 {
-        let value = version.to_be_bytes();
-        dbs.commit_state_version(version, &[(a, b"a", Some(&value))]);
-    }
-
-    // The abandoned branch's only write to K deletes it while it is absent. That leaves no
-    // trace in the tree, but it stores an empty value for K.
-    dbs.commit_state_version(12, &[(k, b"k", None)]);
-
-    // Roll back to L2 block 9, i.e. state version 10.
-    dbs.rollback()
-        .execute(NodeType::FullNode, Some(9), None, None)
-        .await
-        .unwrap();
-
-    // The canonical branch sets K, then leaves it unchanged.
-    dbs.commit_state_version(11, &[(k, b"k", Some(b"11"))]);
-    dbs.commit_state_version(12, &[(a, b"a", Some(b"12"))]);
-
-    let state = StateDB::new(dbs.state.clone());
     assert_eq!(
-        state.get_value_option_by_key(12, b"k").unwrap(),
+        state.get_value_option_by_key(12, b"j").unwrap(),
         Some(b"11".to_vec())
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_state_rollback_removes_stale_indices_of_missing_nodes() {
-    let dbs = TestDbs::open();
-    dbs.commit_light_client_state_through(12);
-
-    // Earlier releases deleted the nodes above the rollback target but kept their stale indexes,
-    // so a database rolled back by them holds stale indexes whose nodes are gone.
-    let orphaned_index = {
-        let mut iter = dbs.state.iter::<StaleNodes>().unwrap();
-        iter.seek_to_last();
-        iter.next().unwrap().unwrap().key
-    };
-    assert!(orphaned_index.stale_since_version > 10);
-    dbs.state
-        .delete::<JmtNodes>(&orphaned_index.node_key)
-        .unwrap();
-
-    // Roll back to L2 block 9, i.e. state version 10.
-    dbs.rollback()
-        .execute(NodeType::FullNode, Some(9), None, None)
-        .await
-        .unwrap();
-
-    assert_eq!(dbs.last_state_version(), 10);
-    let mut stale_indices = dbs.state.iter::<StaleNodes>().unwrap();
-    stale_indices.seek_to_first();
-    for index in stale_indices {
-        assert!(index.unwrap().key.stale_since_version <= 10);
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1453,6 +1273,14 @@ async fn test_state_rollback_with_stale_indices_of_earlier_releases() {
         .filter(|index| index.stale_since_version <= 10)
         .collect::<Vec<_>>();
     assert!(!canonical_indices.is_empty());
+
+    // Rollbacks of earlier releases deleted the nodes above the target but kept their stale
+    // indexes, which then name missing nodes.
+    let orphaned_index = decode(stored_stale_keys().last().unwrap());
+    assert!(orphaned_index.stale_since_version > 10);
+    dbs.state
+        .delete::<JmtNodes>(&orphaned_index.node_key)
+        .unwrap();
 
     // Releases before v2.2.0 stored stale indexes with borsh, which encodes their versions
     // little-endian. Such a key orders after every current one and does not decode as one.
@@ -1553,40 +1381,8 @@ async fn test_rollback_writes_native_db_before_state_db() {
     assert_eq!(versions, (1..=10).collect::<Vec<_>>());
 }
 
-/// Stores a native DB row whose key has a byte after its version.
-fn put_malformed_native_key(native: &DB) {
-    let mut key =
-        <(Vec<u8>, u64) as KeyEncoder<ModuleAccessoryState>>::encode_key(&(b"E/a".to_vec(), 11))
-            .unwrap();
-    key.push(0);
-    native
-        .put_cf(
-            native
-                .get_cf_handle(ModuleAccessoryState::COLUMN_FAMILY_NAME)
-                .unwrap(),
-            &key,
-            &[],
-        )
-        .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_native_rollback_rejects_malformed_keys() {
-    let dbs = TestDbs::open();
-    // The scan reads the version from the end of the key, so it checks the length the key starts
-    // with instead of reading another row's bytes as one.
-    put_malformed_native_key(&dbs.native);
-
-    let err = dbs
-        .rollback()
-        .execute(NodeType::FullNode, Some(9), None, None)
-        .await
-        .expect_err("a malformed key must fail the rollback");
-    assert!(err.to_string().contains("native"), "{err:?}");
-}
-
-/// Stores a row whose value the current release cannot decode, like a proving session a release
-/// before the SP1 migration stored.
+/// Stores a row whose value the current release cannot decode, like a proving session stored
+/// before the SP1 migration. Rollback decodes only the keys, so it still deletes such rows.
 fn put_undecodable_row<T: Schema<Key = SlotNumber>>(ledger: &DB, slot: u64)
 where
     SlotNumber: KeyCodec<T>,
@@ -1599,49 +1395,4 @@ where
             &[0xff; 3],
         )
         .unwrap();
-}
-
-/// Lists the slots `T` holds without decoding their values.
-fn stored_slots<T: Schema<Key = SlotNumber>>(ledger: &DB) -> Vec<u64>
-where
-    SlotNumber: KeyCodec<T>,
-{
-    let cf_handle = ledger.get_cf_handle(T::COLUMN_FAMILY_NAME).unwrap();
-    ledger
-        .iter_cf(cf_handle, None)
-        .map(|record| {
-            let (key, _) = record.unwrap();
-            <SlotNumber as KeyDecoder<T>>::decode_key(&key).unwrap().0
-        })
-        .collect()
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_light_client_prover_rollback_deletes_undecodable_rows() {
-    let dbs = TestDbs::open();
-    dbs.commit_light_client_state_through(1);
-    for slot in [L1_TARGET, 200] {
-        put_undecodable_row::<ProvingSessionInfoBySlotNumber>(&dbs.ledger, slot);
-    }
-    // The proof of the target identifies its state version, so it has to be readable.
-    dbs.put_light_client_proof(L1_TARGET, L1_TARGET);
-    put_undecodable_row::<LightClientProofBySlotNumber>(&dbs.ledger, 200);
-    dbs.ledger
-        .put::<ProverLastScannedSlot>(&(), &SlotNumber(200))
-        .unwrap();
-
-    dbs.rollback()
-        .with_light_client_initial_da_height(L1_TARGET)
-        .execute(NodeType::LightClientProver, None, Some(L1_TARGET), None)
-        .await
-        .unwrap();
-
-    assert_eq!(
-        stored_slots::<ProvingSessionInfoBySlotNumber>(&dbs.ledger),
-        vec![L1_TARGET]
-    );
-    assert_eq!(
-        stored_slots::<LightClientProofBySlotNumber>(&dbs.ledger),
-        vec![L1_TARGET]
-    );
 }

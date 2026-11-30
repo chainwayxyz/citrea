@@ -82,16 +82,15 @@ impl BatchProverLedgerRollback {
             increment_table_counter!("SequencerCommitmentByIndex", rollback_result);
 
             batch.delete::<JobIdOfCommitment>(&comm_idx)?;
-            increment_table_counter!(JobIdOfCommitment::table_name(), rollback_result);
+            increment_table_counter!("JobIdOfCommitment", rollback_result);
 
             batch.delete::<ProverPendingCommitments>(&comm_idx)?;
             increment_table_counter!("ProverPendingCommitments", rollback_result);
         }
 
-        // Now handle jobs that contain commitments we're rolling back. A job that covers any
-        // rolled back commitment and whose proof is not on DA yet is dropped as a whole: resuming
-        // or submitting it would prove deleted commitments. Its remaining commitments go back to
-        // pending to be proven again.
+        // Drop every job that proves a rolled back commitment and has not sent its proof to DA, as
+        // resuming or submitting it would prove deleted commitments. Its kept commitments are
+        // proven again.
         let mut jobs_iter = self
             .ledger_db
             .iter_with_direction::<CommitmentIndicesByJobId>(
@@ -118,9 +117,8 @@ impl BatchProverLedgerRollback {
                 .filter(|&idx| idx <= last_sequencer_commitment_index)
                 .collect();
 
-            // A proof that was already sent to DA still proves the kept commitments, so proving
-            // them again would only pay for a duplicate. The job keeps the record of the sent
-            // proof and only lists the kept commitments, as the rolled back ones are deleted.
+            // A proof already on DA still proves the kept commitments, so its job stays and lists
+            // only those.
             if !kept_indices.is_empty()
                 && self
                     .ledger_db
@@ -139,16 +137,15 @@ impl BatchProverLedgerRollback {
 
             let mut rescheduled = vec![];
             for idx in kept_indices {
-                // `set_commitments` queues a commitment again without removing it from its job, so
-                // a newer job can own it, and may have published its proof already. Only the
-                // commitments that this job still owns lose their assignment and are proven again.
+                // `set_commitments` requeues a commitment without removing it from its job, so a
+                // newer job may own it now.
                 if self.ledger_db.get::<JobIdOfCommitment>(&idx)? != Some(job_id) {
                     continue;
                 }
                 batch.delete::<JobIdOfCommitment>(&idx)?;
-                increment_table_counter!(JobIdOfCommitment::table_name(), rollback_result);
+                increment_table_counter!("JobIdOfCommitment", rollback_result);
 
-                // The prover reads every pending commitment from the stored commitments.
+                // The prover reads pending commitments from the stored commitments.
                 if self
                     .ledger_db
                     .get::<SequencerCommitmentByIndex>(&idx)?
@@ -190,10 +187,8 @@ impl BatchProverLedgerRollback {
         mut rollback_result: RollbackResult,
     ) -> Result {
         for slot in slots_above::<CommitmentIndicesByL1>(&self.ledger_db, l1_target)? {
-            // The rescan of the block indexes the commitments it stores again, and skips the
-            // stored ones, so the row keeps the commitments that the rollback keeps. The last
-            // commitment that a rollback keeps can share its L1 block with the first one that it
-            // rolls back.
+            // The rescan skips stored commitments, so keep the indices of the commitments that the
+            // rollback keeps. They can share an L1 block with rolled back ones.
             let indices = self
                 .ledger_db
                 .get::<CommitmentIndicesByL1>(&slot)?
@@ -218,7 +213,7 @@ impl BatchProverLedgerRollback {
             } else {
                 batch.put::<CommitmentIndicesByL1>(&slot, &kept_indices)?;
             }
-            increment_table_counter!(CommitmentIndicesByL1::table_name(), rollback_result);
+            increment_table_counter!("CommitmentIndicesByL1", rollback_result);
         }
 
         // Every scanned L1 block is indexed, not only the ones carrying commitments.
