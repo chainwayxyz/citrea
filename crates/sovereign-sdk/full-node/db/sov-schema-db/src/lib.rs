@@ -387,9 +387,9 @@ impl DB {
         Ok(())
     }
 
-    /// Write raw rocksdb WriteBatch
+    /// Write raw rocksdb WriteBatch, synchronously like [`Self::write_schemas`].
     pub fn write(&self, batch: WriteBatch) -> anyhow::Result<()> {
-        Ok(self.inner.write(batch)?)
+        Ok(self.inner.write_opt(batch, &default_write_options())?)
     }
 
     /// Returns the handle for a rocksdb column family.
