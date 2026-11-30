@@ -5,7 +5,7 @@ use sov_db::schema::tables::{
     PendingProofs, PendingSequencerCommitments, ProverLastScannedSlot, SequencerCommitmentByIndex,
     ShortHeaderProofBySlotHash, SlotByHash, VerifiedBatchProofsBySlotNumber,
 };
-use sov_db::schema::types::{L2BlockNumber, SlotNumber};
+use sov_db::schema::types::{L2BlockNumber, L2HeightStatus, SlotNumber};
 use sov_schema_db::{ScanDirection, SchemaBatch, DB};
 
 use super::{keys_above, slot_hashes_above, slots_above};
@@ -85,9 +85,25 @@ impl FullNodeLedgerRollback {
     fn rollback_slots(
         &self,
         l1_target: u64,
+        last_sequencer_commitment_index: Option<u32>,
         batch: &mut SchemaBatch,
         mut rollback_result: RollbackResult,
     ) -> Result {
+        // The rescan of an L1 block skips the commitments that are stored, so it does not write
+        // the rows of the commitments that the rollback keeps again.
+        let ensure_commitment_rolled_back = |index: u32, row: &str| -> anyhow::Result<()> {
+            let kept = last_sequencer_commitment_index.is_none_or(|last| index <= last)
+                && self
+                    .ledger_db
+                    .get::<SequencerCommitmentByIndex>(&index)?
+                    .is_some();
+            anyhow::ensure!(
+                !kept,
+                "Cannot roll back to L1 height {l1_target}: {row} records sequencer commitment {index}, which the rollback keeps, and the rescan would not restore the row as it skips stored commitments. Roll back that commitment too, or roll back to an earlier L1 height"
+            );
+            Ok(())
+        };
+
         // Processing an L1 block writes its rows before it advances the last scanned L1 height,
         // so rows of the block that was in progress when the node stopped lie above it.
         for slot in slots_above::<L2RangeByL1Height>(&self.ledger_db, l1_target)? {
@@ -96,6 +112,16 @@ impl FullNodeLedgerRollback {
         }
 
         for slot in slots_above::<CommitmentsByNumber>(&self.ledger_db, l1_target)? {
+            for commitment in self
+                .ledger_db
+                .get::<CommitmentsByNumber>(&slot)?
+                .unwrap_or_default()
+            {
+                ensure_commitment_rolled_back(
+                    commitment.index,
+                    &format!("The commitments of L1 height {}", slot.0),
+                )?;
+            }
             batch.delete::<CommitmentsByNumber>(&slot)?;
             increment_table_counter!("CommitmentsByNumber", rollback_result);
         }
@@ -108,6 +134,16 @@ impl FullNodeLedgerRollback {
         // The node reads and updates the status row with the highest L1 height, so a row left
         // above the target would keep reporting heights of the discarded L1 blocks.
         for key in keys_above::<L2StatusHeights>(&self.ledger_db, l1_target, |key| key.1)? {
+            // A commitment can be found before the target and committed after it, once the node
+            // has synced its L2 blocks.
+            if key.0 == L2HeightStatus::Committed {
+                if let Some(committed) = self.ledger_db.get::<L2StatusHeights>(&key)? {
+                    ensure_commitment_rolled_back(
+                        committed.commitment_index,
+                        &format!("The committed L2 height at L1 height {}", key.1),
+                    )?;
+                }
+            }
             batch.delete::<L2StatusHeights>(&key)?;
             increment_table_counter!("L2StatusHeights", rollback_result);
         }
@@ -192,7 +228,12 @@ impl LedgerNodeRollback for FullNodeLedgerRollback {
         }
 
         if let Some(l1_target) = context.l1_target {
-            rollback_result = self.rollback_slots(l1_target, batch, rollback_result)?;
+            rollback_result = self.rollback_slots(
+                l1_target,
+                context.last_sequencer_commitment_index,
+                batch,
+                rollback_result,
+            )?;
             rollback_result = self.clear_pending_proofs(l1_target, batch, rollback_result)?;
             rollback_result =
                 self.clear_pending_sequencer_commitments(l1_target, batch, rollback_result)?;

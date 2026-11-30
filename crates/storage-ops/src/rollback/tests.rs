@@ -612,6 +612,93 @@ fn commitment(index: u32) -> SequencerCommitment {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_full_node_rollback_rejects_keeping_commitments_of_deleted_rows() {
+    // Commitment 4 was found and committed at L1 block 100. Commitment 5 was found in block 100
+    // or 121, and committed in block 121, which the node stopped on before it saved 121 as its
+    // last scanned L1 height.
+    let open_full_node_dbs = |found_at: u64| {
+        let dbs = TestDbs::open();
+        put_commitments(&dbs.ledger_db, 4..=5);
+        let found = [
+            (L1_TARGET, vec![commitment(4)]),
+            (found_at, vec![commitment(5)]),
+        ];
+        for (slot, commitments) in found {
+            let mut stored = dbs
+                .ledger
+                .get::<CommitmentsByNumber>(&SlotNumber(slot))
+                .unwrap()
+                .unwrap_or_default();
+            stored.extend(commitments);
+            dbs.ledger
+                .put::<CommitmentsByNumber>(&SlotNumber(slot), &stored)
+                .unwrap();
+        }
+        for (slot, index) in [(L1_TARGET, 4), (121, 5)] {
+            dbs.ledger
+                .put::<L2StatusHeights>(
+                    &(L2HeightStatus::Committed, slot),
+                    &L2HeightAndIndex {
+                        height: u64::from(index) * 10,
+                        commitment_index: index,
+                    },
+                )
+                .unwrap();
+        }
+        dbs.ledger
+            .put::<ProverLastScannedSlot>(&(), &SlotNumber(120))
+            .unwrap();
+        dbs
+    };
+
+    for found_at in [L1_TARGET, 121] {
+        // The rescan of block 121 skips commitment 5 if it is kept, so it would not restore the
+        // rows of block 121.
+        for last_commitment_index in [None, Some(5), Some(6)] {
+            let dbs = open_full_node_dbs(found_at);
+
+            let err = dbs
+                .rollback()
+                .execute(
+                    NodeType::FullNode,
+                    None,
+                    Some(L1_TARGET),
+                    last_commitment_index,
+                )
+                .await
+                .expect_err("keeping a commitment of a deleted row must be rejected");
+
+            let case = format!("found at {found_at}, last commitment {last_commitment_index:?}");
+            assert!(err.to_string().contains("commitment 5"), "{case}: {err:?}");
+            assert_eq!(
+                dbs.ledger.get::<ProverLastScannedSlot>(&()).unwrap(),
+                Some(SlotNumber(120)),
+                "{case}"
+            );
+        }
+    }
+
+    // The rescan finds commitment 5 again in block 121 if it is rolled back too.
+    let dbs = open_full_node_dbs(121);
+    dbs.rollback()
+        .execute(NodeType::FullNode, None, Some(L1_TARGET), Some(4))
+        .await
+        .unwrap();
+    assert!(dbs
+        .ledger
+        .get::<CommitmentsByNumber>(&SlotNumber(121))
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        dbs.ledger_db
+            .get_highest_l2_height_for_status(L2HeightStatus::Committed, None)
+            .unwrap()
+            .map(|committed| committed.commitment_index),
+        Some(4)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_light_client_prover_rollback_deletes_every_proof_above_target() {
     let dbs = TestDbs::open();
     dbs.commit_light_client_state_through(L1_TARGET);
