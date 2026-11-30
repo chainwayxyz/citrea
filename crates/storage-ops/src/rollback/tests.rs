@@ -699,6 +699,88 @@ async fn test_full_node_rollback_rejects_keeping_commitments_of_deleted_rows() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_batch_prover_rollback_keeps_indices_of_kept_commitments() {
+    // Commitment 4, the last one that the rollback keeps, and commitment 5 were published in L1
+    // block 150, like the last commitment of P0 and the next one in the SP1 migration.
+    let open_batch_prover_dbs = || {
+        let dbs = TestDbs::open();
+        put_commitments(&dbs.ledger_db, 1..=5);
+        for index in [4, 5] {
+            dbs.ledger_db
+                .put_commitment_index_by_l1(SlotNumber(150), index)
+                .unwrap();
+        }
+        dbs.ledger
+            .put::<ProverLastScannedSlot>(&(), &SlotNumber(200))
+            .unwrap();
+        dbs
+    };
+    let indices_of_block_150 = |dbs: &TestDbs| {
+        dbs.ledger
+            .get::<CommitmentIndicesByL1>(&SlotNumber(150))
+            .unwrap()
+    };
+
+    for (last_commitment_index, indices) in [
+        (None, Some(vec![4, 5])),
+        (Some(5), Some(vec![4, 5])),
+        (Some(4), Some(vec![4])),
+        (Some(3), None),
+    ] {
+        let dbs = open_batch_prover_dbs();
+
+        dbs.rollback()
+            .execute(
+                NodeType::BatchProver,
+                None,
+                Some(L1_TARGET),
+                last_commitment_index,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            indices_of_block_150(&dbs),
+            indices,
+            "{last_commitment_index:?}"
+        );
+    }
+
+    // The rescan of block 150 skips commitment 4, which is stored, and stores commitment 5 again
+    // to be proven.
+    let dbs = open_batch_prover_dbs();
+    dbs.rollback()
+        .execute(NodeType::BatchProver, None, Some(L1_TARGET), Some(4))
+        .await
+        .unwrap();
+    for index in [4, 5] {
+        if dbs
+            .ledger_db
+            .get_commitment_by_index(index)
+            .unwrap()
+            .is_none()
+        {
+            dbs.ledger_db
+                .put_commitment_by_index(&commitment(index))
+                .unwrap();
+            dbs.ledger_db
+                .put_commitment_index_by_l1(SlotNumber(150), index)
+                .unwrap();
+            dbs.ledger_db.put_prover_pending_commitment(index).unwrap();
+        }
+    }
+    assert_eq!(indices_of_block_150(&dbs), Some(vec![4, 5]));
+    let pending: Vec<u32> = dbs
+        .ledger_db
+        .get_prover_pending_commitments()
+        .unwrap()
+        .iter()
+        .map(|commitment| commitment.index)
+        .collect();
+    assert_eq!(pending, vec![5]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_light_client_prover_rollback_deletes_every_proof_above_target() {
     let dbs = TestDbs::open();
     dbs.commit_light_client_state_through(L1_TARGET);

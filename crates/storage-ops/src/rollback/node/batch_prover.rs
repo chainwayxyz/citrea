@@ -170,11 +170,39 @@ impl BatchProverLedgerRollback {
     fn rollback_slots(
         &self,
         l1_target: u64,
+        last_sequencer_commitment_index: Option<u32>,
         batch: &mut SchemaBatch,
         mut rollback_result: RollbackResult,
     ) -> Result {
         for slot in slots_above::<CommitmentIndicesByL1>(&self.ledger_db, l1_target)? {
-            batch.delete::<CommitmentIndicesByL1>(&slot)?;
+            // The rescan of the block indexes the commitments it stores again, and skips the
+            // stored ones, so the row keeps the commitments that the rollback keeps. The last
+            // commitment that a rollback keeps can share its L1 block with the first one that it
+            // rolls back.
+            let indices = self
+                .ledger_db
+                .get::<CommitmentIndicesByL1>(&slot)?
+                .unwrap_or_default();
+            let mut kept_indices = Vec::with_capacity(indices.len());
+            for &index in &indices {
+                let kept = last_sequencer_commitment_index.is_none_or(|last| index <= last)
+                    && self
+                        .ledger_db
+                        .get::<SequencerCommitmentByIndex>(&index)?
+                        .is_some();
+                if kept {
+                    kept_indices.push(index);
+                }
+            }
+
+            if kept_indices.len() == indices.len() {
+                continue;
+            }
+            if kept_indices.is_empty() {
+                batch.delete::<CommitmentIndicesByL1>(&slot)?;
+            } else {
+                batch.put::<CommitmentIndicesByL1>(&slot, &kept_indices)?;
+            }
             increment_table_counter!(CommitmentIndicesByL1::table_name(), rollback_result);
         }
 
@@ -204,7 +232,12 @@ impl LedgerNodeRollback for BatchProverLedgerRollback {
         }
 
         if let Some(l1_target) = context.l1_target {
-            rollback_result = self.rollback_slots(l1_target, batch, rollback_result)?;
+            rollback_result = self.rollback_slots(
+                l1_target,
+                context.last_sequencer_commitment_index,
+                batch,
+                rollback_result,
+            )?;
 
             // Without a last scanned L1 height, the prover scans from its configured start height.
             if self.ledger_db.get::<ProverLastScannedSlot>(&())?.is_some() {
