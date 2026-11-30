@@ -116,13 +116,18 @@ mod prague_regressions {
             );
             let mut chain = CitreaChain::new(0);
             let mut evm = executor(db, &mut chain);
-            for (nonce, address, data, value, gas_used) in [
-                (0, recipient, vec![], 1, 21_000),
-                (1, recipient, vec![1; 32], 0, 22_280),
-                (2, contract, vec![], 0, 43_105),
-            ] {
+            // Account sequence numbers. Integer literals bound to `nonce` are what
+            // CodeQL reports as hard-coded cryptographic nonces.
+            for (nonce, (address, data, value, gas_used)) in [
+                (recipient, vec![], 1, 21_000),
+                (recipient, vec![1; 32], 0, 22_280),
+                (contract, vec![], 0, 43_105),
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let tx = signer
-                    .sign_default_transaction(TxKind::Call(address), data, nonce, value)
+                    .sign_default_transaction(TxKind::Call(address), data, nonce as u64, value)
                     .unwrap()
                     .try_into()
                     .unwrap();
@@ -202,15 +207,20 @@ mod prague_regressions {
             );
             let mut chain = CitreaChain::new(0);
             let mut evm = executor(db, &mut chain);
-            for (nonce, address, gas_limit, reason) in [
-                (0, contract, 21_008, OutOfGasError::Memory),
-                (1, *P256VERIFY.address(), 24_449, OutOfGasError::Precompile),
-            ] {
+            // Account sequence numbers. Integer literals bound to `nonce` are what
+            // CodeQL reports as hard-coded cryptographic nonces.
+            for (nonce, (address, gas_limit, reason)) in [
+                (contract, 21_008, OutOfGasError::Memory),
+                (*P256VERIFY.address(), 24_449, OutOfGasError::Precompile),
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let tx = signer
                     .sign_default_transaction_with_fee_and_gas_limit(
                         TxKind::Call(address),
                         vec![],
-                        nonce,
+                        nonce as u64,
                         0,
                         10_000_000_000,
                         gas_limit,
