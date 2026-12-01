@@ -27,8 +27,8 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 /// The next step after a failed network request: raise the offer when no prover bid,
 /// resubmit requests the network expired, resubmit unfulfillable ones a few times with
 /// backoff, back off on RPC and upload errors and while a request is held back, poll an
-/// accepted request again after any other failure, and fail when the guest itself cannot be
-/// executed.
+/// accepted request again after any other failure, resubmit one still undelivered a grace
+/// period past its deadline, and fail when the guest itself cannot be executed.
 #[derive(Debug, PartialEq, Eq)]
 enum NetworkRetry {
     NoBid,
@@ -37,6 +37,9 @@ enum NetworkRetry {
     Backoff,
     Hold,
     Poll,
+    /// The request's deadline passed by the node's clock while the network still reports it
+    /// unfulfilled. Polled until its grace period is over, then resubmitted.
+    Overdue,
     Fail,
 }
 
@@ -84,9 +87,9 @@ fn network_retry(error: &anyhow::Error, pending: bool) -> NetworkRetry {
     let status = match network_error {
         Some(Error::RequestAuctionTimedOut { .. }) => return NetworkRetry::NoBid,
         Some(Error::RequestExpired { .. }) => return NetworkRetry::Resubmit,
-        // Only the node's clock says the deadline passed: the network can still settle the
-        // request, and charge for it, so it is polled until the network ends it.
-        Some(Error::RequestTimedOut { .. }) => return NetworkRetry::Poll,
+        // Only the node's clock says the deadline passed: the network still reports the
+        // request unfulfilled, and may never end it, so it is resubmitted after a grace period.
+        Some(Error::RequestTimedOut { .. }) => return NetworkRetry::Overdue,
         Some(Error::RequestUnfulfillable { .. }) => return NetworkRetry::Unfulfillable,
         // Unexecutable guests and reverted settlements end the job. The light client prover
         // retries its L1 block with backoff, from a new job; the batch prover reschedules the
@@ -262,6 +265,10 @@ pub fn prove_on_network(
     // When polling the pending request began to fail with a `Poll` error. A successful poll
     // clears it, so only consecutive failures end the job.
     let mut polls_failing_since = None;
+    // When polling first found the pending request past its deadline and undelivered. Each
+    // new request clears it.
+    let mut overdue_since = None;
+    let overdue_grace = Duration::from_secs(config.overdue_grace_secs);
     // Consecutive auctions without a suggested price.
     let mut missing_suggestions = 0;
     // Requests the network marked unfulfillable.
@@ -316,12 +323,13 @@ pub fn prove_on_network(
                         "Submitted SP1 network proof request"
                     );
                     backoff = MIN_BACKOFF;
+                    overdue_since = None;
                     *pending.insert(request_id)
                 }
             };
             // The SDK's `wait_proof` loop, polling every 2 seconds. `wait_proof` returns only
-            // when polling ends, so a healthy poll could not clear the failure timer. The network
-            // enforces each request's deadline, so only the auction is timed here.
+            // when polling ends, so a healthy poll could not clear the failure timer. The SDK
+            // reports a request past its deadline, so only the auction is timed here.
             let mut requested_since = None;
             loop {
                 let (proof, status) = client.process_proof_status(request_id, None).await?;
@@ -368,7 +376,24 @@ pub fn prove_on_network(
             }
             Err(error) => error,
         };
-        let retry = network_retry(&error, pending.is_some());
+        let retry = match network_retry(&error, pending.is_some()) {
+            NetworkRetry::Overdue => {
+                // The status RPC answered, so this is no failure to poll.
+                polls_failing_since = None;
+                // The network may leave an undelivered request assigned for days past its
+                // deadline instead of expiring it, so waiting for it to end may never resolve.
+                // The grace period only lets a proof submitted just before the deadline, or a
+                // clock ahead of the network's, settle the request first.
+                let since = *overdue_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= overdue_grace {
+                    tracing::warn!(%error, ?overdue_grace, "SP1 network request is still undelivered after the grace period");
+                    NetworkRetry::Resubmit
+                } else {
+                    NetworkRetry::Overdue
+                }
+            }
+            retry => retry,
+        };
         // A prover took the request and did not deliver it, and could win the next auction
         // too. Like the SDK's single fallback, the job then requests only from the network's
         // high-availability provers, but for the rest of the job.
@@ -398,14 +423,16 @@ pub fn prove_on_network(
             NetworkRetry::Resubmit => {
                 pending = None;
                 polls_failing_since = None;
-                // The network expired the request undelivered, so give the next one twice as
-                // long.
+                counter!("sp1_network_undelivered_resubmits").increment(1);
+                // The network expired the request undelivered, or it is a grace period past its
+                // deadline, so give the next one twice as long.
                 timeout_secs = raised(timeout_secs, 200, MAX_REQUEST_TIMEOUT_SECS);
                 tracing::warn!(%error, timeout_secs, "Network proof was not delivered; resubmitting");
             }
             retry @ (NetworkRetry::Backoff
             | NetworkRetry::Hold
             | NetworkRetry::Poll
+            | NetworkRetry::Overdue
             | NetworkRetry::Unfulfillable) => {
                 match retry {
                     NetworkRetry::Unfulfillable => {
@@ -442,6 +469,9 @@ pub fn prove_on_network(
                             ));
                         }
                         tracing::warn!(%error, ?backoff, "Getting the accepted SP1 network request failed; polling it again");
+                    }
+                    NetworkRetry::Overdue => {
+                        tracing::warn!(%error, ?backoff, ?overdue_grace, "SP1 network request is past its deadline and undelivered");
                     }
                     _ => tracing::warn!(%error, ?backoff, "Prover network RPC failed; retrying"),
                 }
@@ -717,8 +747,8 @@ mod tests {
             ),
             (
                 Error::RequestTimedOut { request_id: id() }.into(),
-                Poll,
-                Poll,
+                Overdue,
+                Overdue,
             ),
             (
                 Error::RequestExpired { request_id: id() }.into(),
