@@ -2,6 +2,7 @@
 ## [Unreleased]
 ### Changed
 - fix(rpc): validate all `eth_feeHistory` reward percentiles before reading block history.
+- fix(rpc): return `null` from `citrea_getL2StatusHeightsByL1Height` for L1 heights the full node has not processed yet ([#3376](https://github.com/chainwayxyz/citrea/pull/3376))
 
 
 ## [v3.0.0](2026-11-23)
