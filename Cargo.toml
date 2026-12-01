@@ -48,9 +48,6 @@ homepage = "https://citrea.xyz"
 publish = false
 repository = "https://github.com/chainwayxyz/citrea"
 
-[workspace.lints]
-clippy.doc_overindented_list_items = "allow"
-
 [workspace.dependencies]
 # External dependencies
 async-trait = "0.1.92"
@@ -115,7 +112,6 @@ tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "sy
 tokio-stream = { version = "0.1.19" }
 tower-http = { version = "0.7.1", features = ["cors"] }
 tower = { version = "0.4.13", features = ["util", "timeout"] }
-url = { version = "2.5.8" }
 
 # SP1 dependencies: keep the host, guest, and verifier on the same release.
 sp1-sdk = { version = "=6.10.0", default-features = false, features = ["network"] }
@@ -133,21 +129,16 @@ reth-rpc-eth-types = { git = "https://github.com/paradigmxyz/reth", tag = "v1.3.
 reth-rpc-eth-api = { git = "https://github.com/paradigmxyz/reth", tag = "v1.3.7", default-features = false }
 reth-rpc-server-types = { git = "https://github.com/paradigmxyz/reth", tag = "v1.3.7", default-features = false }
 reth-rpc-types-compat = { git = "https://github.com/paradigmxyz/reth", tag = "v1.3.7", default-features = false }
-reth-node-api = { git = "https://github.com/paradigmxyz/reth", tag = "v1.3.7", default-features = false }
 reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth", tag = "v1.3.7", default-features = false }
 reth-provider = { git = "https://github.com/paradigmxyz/reth", tag = "v1.3.7", default-features = false }
 reth-tasks = { git = "https://github.com/paradigmxyz/reth", tag = "v1.3.7", default-features = false }
 reth-db = { git = "https://github.com/paradigmxyz/reth", tag = "v1.3.7", default-features = false }
 reth-trie = { git = "https://github.com/paradigmxyz/reth", tag = "v1.3.7", default-features = false }
 reth-rpc = { git = "https://github.com/paradigmxyz/reth", tag = "v1.3.7", default-features = false }
-reth-stages = { git = "https://github.com/paradigmxyz/reth", tag = "v1.3.7", default-features = false }
 
 revm = { version = "21.0.0", features = ["serde"], default-features = false }
 revm-precompile = { version = "18.0.0", default-features = false, features = ['secp256r1', 'bn', 'portable'] }
-revm-primitives = { version = "17.0.0", default-features = false }
-revm-bytecode = { version = "2.0.0", default-features = false }
 alloy-genesis = { version = "0.13", default-features = false }
-alloy-trie = { version = "0.7.9", default-features = false }
 alloy-rlp = { version = "0.3.10", default-features = false }
 alloy-rpc-types = { version = "0.13", features = ["eth"], default-features = false }
 alloy-rpc-types-eth = { version = "0.13", default-features = false }
