@@ -1,8 +1,11 @@
 # Changelog
 ## [Unreleased]
-### Changed
-- fix(rpc): validate all `eth_feeHistory` reward percentiles before reading block history.
 
+
+## [v3.0.1](2026-12-1)
+### Changed
+- fix(rpc): validate all `eth_feeHistory` reward percentiles before reading block history. ((#3356)[https://github.com/chainwayxyz/citrea/pull/3356])
+- fix(succinct): resubmit on request timeout error ((#3373)[https://github.com/chainwayxyz/citrea/pull/3373])
 
 ## [v3.0.0](2026-11-23)
 v3.0.0 introduces the Pomelo upgrade and migrates proving from RISC Zero to SP1.
@@ -316,7 +319,8 @@ For a detailed list of changes, see auto generated changelog at [v0.6.0 release 
 - Fix bug where full nodes try verifying sequencer commitments which they have not synced up to. ([#1220](https://github.com/chainwayxyz/citrea/pull/1220))
 - Set default priority fee to 0. ([#1226](https://github.com/chainwayxyz/citrea/pull/1226))
 
-[unreleased]: https://github.com/chainwayxyz/citrea/compare/v3.0.0...HEAD
+[unreleased]: https://github.com/chainwayxyz/citrea/compare/v3.0.1...HEAD
+[v3.0.1]: https://github.com/chainwayxyz/citrea/compare/v3.0.0...v3.0.1
 [v3.0.0]: https://github.com/chainwayxyz/citrea/compare/v2.10.0...v3.0.0
 [v2.10.0]: https://github.com/chainwayxyz/citrea/compare/v2.9.0...v2.10.0
 [v2.9.0]: https://github.com/chainwayxyz/citrea/compare/v2.8.0...v2.9.0
