@@ -836,14 +836,40 @@ impl TestCase for L2StatusTest {
 
         assert!(committed_height.is_none());
 
-        let status_after_rollback = full_node
-            .client
-            .http_client()
-            .get_l2_status_heights_by_l1_height(U64::from(0))
+        let status_at_l1_target = full_node_http_client
+            .get_l2_status_heights_by_l1_height(U64::from(f.initial_da_height))
+            .await?
+            .expect("L1 target height should be processed");
+        assert_eq!(status_at_l1_target.committed.height, 0);
+        assert_eq!(status_at_l1_target.proven.height, 0);
+
+        // After rescanning, the status heights are rebuilt to their pre-rollback values
+        full_node
+            .wait_for_l1_height(second_commitment_l1_height, None)
+            .await?;
+
+        let status_at_commitment_l1_height = full_node_http_client
+            .get_l2_status_heights_by_l1_height(U64::from(commitment_l1_height))
             .await?
             .expect("L1 height should be processed");
-        assert_eq!(status_after_rollback.committed.height, 0);
-        assert_eq!(status_after_rollback.proven.height, 0);
+        assert_eq!(
+            status_at_commitment_l1_height.committed.height,
+            max_l2_blocks_per_commitment
+        );
+        assert_eq!(status_at_commitment_l1_height.proven.height, 0);
+
+        let status_at_proof_l1_height = full_node_http_client
+            .get_l2_status_heights_by_l1_height(U64::from(batch_proof_l1_height))
+            .await?
+            .expect("L1 height should be processed");
+        assert_eq!(
+            status_at_proof_l1_height.committed.height,
+            max_l2_blocks_per_commitment
+        );
+        assert_eq!(
+            status_at_proof_l1_height.proven.height,
+            max_l2_blocks_per_commitment
+        );
 
         Ok(())
     }
