@@ -1,17 +1,26 @@
+use std::borrow::Cow;
+
 use alloy_primitives::{Bytes, B256};
 use k256::schnorr::signature::hazmat::PrehashVerifier;
 use k256::schnorr::{Signature, VerifyingKey};
-use revm_precompile::{
-    u64_to_address, PrecompileError, PrecompileOutput, PrecompileResult, PrecompileWithAddress,
+use revm::precompile::{
+    eth_precompile_fn, u64_to_address, EthPrecompileOutput, EthPrecompileResult, Precompile,
+    PrecompileHalt, PrecompileId,
 };
 
 // Benchmarks show that the zk cycle counts for schnorr verification is
 // %33 more than p256r1 verification. So we set the base gas cost
 // to be 4600 as 4600 ~ 1.33 * 3450 (p256r1 base gas cost).
 const SCHNORRVERIFY_BASE: u64 = 4600;
+
+eth_precompile_fn!(schnorr_precompile, schnorr_verify);
+
 /// Precompile for verifying Schnorr signatures.
-pub const SCHNORRVERIFY: PrecompileWithAddress =
-    PrecompileWithAddress(u64_to_address(0x200), schnorr_verify);
+pub const SCHNORRVERIFY: Precompile = Precompile::new(
+    PrecompileId::Custom(Cow::Borrowed("SCHNORRVERIFY")),
+    u64_to_address(0x200),
+    schnorr_precompile,
+);
 
 /// Schnorr signature verification over secp256k1 curve as described in [BIP340](https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki).
 ///
@@ -22,16 +31,16 @@ pub const SCHNORRVERIFY: PrecompileWithAddress =
 /// - 32 bytes: public key
 /// - 32 bytes: message hash
 /// - 64 bytes: signature
-pub fn schnorr_verify(input: &Bytes, gas_limit: u64) -> PrecompileResult {
+pub fn schnorr_verify(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
     if SCHNORRVERIFY_BASE > gas_limit {
-        return Err(PrecompileError::OutOfGas);
+        return Err(PrecompileHalt::OutOfGas);
     }
     let result = verify_sig(input).map_or_else(Bytes::new, |_| B256::with_last_byte(1).into());
 
-    Ok(PrecompileOutput::new(SCHNORRVERIFY_BASE, result))
+    Ok(EthPrecompileOutput::new(SCHNORRVERIFY_BASE, result))
 }
 
-fn verify_sig(input: &Bytes) -> Option<()> {
+fn verify_sig(input: &[u8]) -> Option<()> {
     if input.len() != 128 {
         return None;
     }
@@ -44,8 +53,9 @@ fn verify_sig(input: &Bytes) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use alloy::hex::FromHex;
+    use rand::RngCore;
     use rstest::rstest;
-    use secp256k1::{Keypair, XOnlyPublicKey, SECP256K1};
+    use secp256k1::{Keypair, SecretKey, XOnlyPublicKey, SECP256K1};
 
     use super::*;
 
@@ -55,7 +65,15 @@ mod tests {
     ];
 
     fn random_signature() -> (XOnlyPublicKey, [u8; 32], secp256k1::schnorr::Signature) {
-        let keypair = Keypair::new(SECP256K1, &mut rand::thread_rng());
+        let mut rng = rand::thread_rng();
+        let secret_key = loop {
+            let mut candidate = [0u8; 32];
+            rng.fill_bytes(&mut candidate);
+            if let Ok(secret_key) = SecretKey::from_slice(&candidate) {
+                break secret_key;
+            }
+        };
+        let keypair = Keypair::from_secret_key(SECP256K1, &secret_key);
         let message = [1; 32];
         let signature = SECP256K1.sign_schnorr_no_aux_rand(&message, &keypair);
         let public_key = XOnlyPublicKey::from_keypair(&keypair).0;
@@ -70,7 +88,7 @@ mod tests {
     fn test_invalid_signature() {
         assert_eq!(
             schnorr_verify(&Bytes::from([0; 128]), SCHNORRVERIFY_BASE),
-            Ok(PrecompileOutput::new(SCHNORRVERIFY_BASE, Bytes::new()))
+            Ok(EthPrecompileOutput::new(SCHNORRVERIFY_BASE, Bytes::new()))
         );
 
         let (public_key, message, signature) = random_signature();
@@ -85,7 +103,7 @@ mod tests {
 
         assert_eq!(
             schnorr_verify(&Bytes::from(input), SCHNORRVERIFY_BASE),
-            Ok(PrecompileOutput::new(SCHNORRVERIFY_BASE, Bytes::new()))
+            Ok(EthPrecompileOutput::new(SCHNORRVERIFY_BASE, Bytes::new()))
         );
 
         let (public_key, _, _) = random_signature();
@@ -97,7 +115,7 @@ mod tests {
 
         assert_eq!(
             schnorr_verify(&Bytes::from(input), SCHNORRVERIFY_BASE),
-            Ok(PrecompileOutput::new(SCHNORRVERIFY_BASE, Bytes::new()))
+            Ok(EthPrecompileOutput::new(SCHNORRVERIFY_BASE, Bytes::new()))
         )
     }
 
@@ -105,11 +123,11 @@ mod tests {
     fn invalid_input_len() {
         assert_eq!(
             schnorr_verify(&Bytes::from([0; 127]), SCHNORRVERIFY_BASE),
-            Ok(PrecompileOutput::new(SCHNORRVERIFY_BASE, Bytes::new()))
+            Ok(EthPrecompileOutput::new(SCHNORRVERIFY_BASE, Bytes::new()))
         );
         assert_eq!(
             schnorr_verify(&Bytes::from([0; 129]), SCHNORRVERIFY_BASE),
-            Ok(PrecompileOutput::new(SCHNORRVERIFY_BASE, Bytes::new()))
+            Ok(EthPrecompileOutput::new(SCHNORRVERIFY_BASE, Bytes::new()))
         );
     }
 
@@ -123,7 +141,7 @@ mod tests {
 
         assert_eq!(
             schnorr_verify(&Bytes::from(input), SCHNORRVERIFY_BASE - 1),
-            Err(PrecompileError::OutOfGas)
+            Err(PrecompileHalt::OutOfGas)
         );
     }
 
@@ -152,7 +170,7 @@ mod tests {
 
             assert_eq!(
                 schnorr_verify(&Bytes::from(input), SCHNORRVERIFY_BASE),
-                Ok(PrecompileOutput::new(
+                Ok(EthPrecompileOutput::new(
                     SCHNORRVERIFY_BASE,
                     Bytes::from(TRUE_32_BYTES)
                 ))

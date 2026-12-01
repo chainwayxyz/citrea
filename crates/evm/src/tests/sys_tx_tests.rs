@@ -3,10 +3,9 @@ use std::str::FromStr;
 
 use alloy_eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M;
 use alloy_eips::{BlockNumberOrTag, Encodable2718};
-use alloy_primitives::{address, b256, hex, FixedBytes, LogData, TxKind, U64};
+use alloy_primitives::{address, b256, hex, FixedBytes, Log, LogData, TxKind, U64};
 use alloy_rpc_types::{TransactionInput, TransactionRequest};
 use jsonrpsee::core::RpcResult;
-use reth_primitives::Log;
 use revm::primitives::{Bytes, KECCAK_EMPTY, U256};
 use short_header_proof_provider::{
     ShortHeaderProofProvider, ShortHeaderProofProviderError, SHORT_HEADER_PROOF_PROVIDER,
@@ -202,8 +201,8 @@ fn test_sys_bitcoin_light_client() {
             .collect::<Vec<_>>(),
         [
             CitreaReceiptWithBloom { // BitcoinLightClient::initializeBlockNumber(U256)
-                receipt: reth_primitives::Receipt {
-                    tx_type: reth_primitives::TxType::Eip1559,
+                receipt: reth_ethereum_primitives::Receipt {
+                    tx_type: reth_ethereum_primitives::TxType::Eip1559,
                     success: true,
                     cumulative_gas_used: 50737,
                     logs: vec![]
@@ -213,8 +212,8 @@ fn test_sys_bitcoin_light_client() {
                 l1_diff_size: 46,
             },
             CitreaReceiptWithBloom { // BitcoinLightClient::setBlockInfo(U256, U256)
-                receipt: reth_primitives::Receipt {
-                    tx_type: reth_primitives::TxType::Eip1559,
+                receipt: reth_ethereum_primitives::Receipt {
+                    tx_type: reth_ethereum_primitives::TxType::Eip1559,
                     success: true,
                     cumulative_gas_used: 134059,
                     logs: vec![
@@ -232,8 +231,8 @@ fn test_sys_bitcoin_light_client() {
                 l1_diff_size: 74,
             },
             CitreaReceiptWithBloom {
-                receipt: reth_primitives::Receipt {
-                    tx_type: reth_primitives::TxType::Eip1559,
+                receipt: reth_ethereum_primitives::Receipt {
+                    tx_type: reth_ethereum_primitives::TxType::Eip1559,
                     success: true,
                     cumulative_gas_used: 349952,
                     logs: vec![
@@ -368,8 +367,8 @@ fn test_sys_bitcoin_light_client() {
     assert_eq!(receipts,
         [
             CitreaReceiptWithBloom { // BitcoinLightClient::setBlockInfo(U256, U256)
-                receipt: reth_primitives::Receipt {
-                    tx_type: reth_primitives::TxType::Eip1559,
+                receipt: reth_ethereum_primitives::Receipt {
+                    tx_type: reth_ethereum_primitives::TxType::Eip1559,
                     success: true,
                     cumulative_gas_used: 83322,
                     logs: vec![
@@ -387,8 +386,8 @@ fn test_sys_bitcoin_light_client() {
                 l1_diff_size: 74,
             },
             CitreaReceiptWithBloom {
-                receipt: reth_primitives::Receipt {
-                    tx_type: reth_primitives::TxType::Eip1559,
+                receipt: reth_ethereum_primitives::Receipt {
+                    tx_type: reth_ethereum_primitives::TxType::Eip1559,
                     success: true,
                     cumulative_gas_used: 197557,
                     logs: vec![]

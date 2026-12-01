@@ -1,7 +1,8 @@
 use core::panic;
 
 use alloy_consensus::TxReceipt;
-use reth_primitives::{Recovered, TransactionSigned};
+use reth_ethereum_primitives::TransactionSigned;
+use reth_primitives_traits::Recovered;
 use revm::context::CfgEnv;
 use revm::primitives::hardfork::SpecId;
 use sov_modules_api::prelude::*;
@@ -117,7 +118,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let l1_fee_rate = context.l1_fee_rate();
         let mut citrea_handler_ext = CitreaChain::new(l1_fee_rate);
 
-        let block_number = self.block_env.number;
+        let block_number = self.block_env.number.to::<u64>();
         let mut cumulative_gas_used = 0;
         let mut log_index_start = 0;
 
@@ -155,7 +156,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         // Create a PendingTransaction for each pair
         // Push each PendingTransaction to pending_transactions
         for (evm_tx_recovered, result) in users_txs.into_iter().zip(results) {
-            let gas_used = result.gas_used();
+            let gas_used = result.tx_gas_used();
             cumulative_gas_used += gas_used;
             let tx_hash = evm_tx_recovered.hash();
             let tx_info = citrea_handler_ext
@@ -168,7 +169,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             let logs_len = logs.len() as u64;
 
             let receipt = CitreaReceiptWithBloom {
-                receipt: reth_primitives::Receipt {
+                receipt: reth_ethereum_primitives::Receipt {
                     tx_type: evm_tx_recovered.tx_type(),
                     success,
                     cumulative_gas_used,
@@ -205,5 +206,12 @@ pub(crate) fn get_cfg_env(cfg: EvmChainConfig, spec_id: SpecId) -> CfgEnv {
     let mut cfg_env = CfgEnv::new_with_spec(spec_id);
     cfg_env.chain_id = cfg.chain_id;
     cfg_env.limit_contract_code_size = cfg.limit_contract_code_size;
+    // reth's RPC crates enable revm's memory limit in native builds. Disable that cap so
+    // native execution follows the same rule as the circuit, where revm limits memory growth
+    // by charging gas before it allocates.
+    #[cfg(feature = "native")]
+    {
+        cfg_env.memory_limit = u64::MAX;
+    }
     cfg_env
 }

@@ -35,6 +35,7 @@ crypto-bigint = { package = "crypto-bigint", git = "https://github.com/sp1-patch
 p256 = { package = "p256", git = "https://github.com/sp1-patches/elliptic-curves", tag = "patch-p256-13.2-sp1-6.10.0" }
 sha3 = { package = "sha3", git = "https://github.com/sp1-patches/RustCrypto-hashes", tag = "patch-sha3-0.10.8-sp1-6.10.0" }
 substrate-bn = { package = "substrate-bn", git = "https://github.com/sp1-patches/bn", tag = "patch-0.6.0-sp1-6.10.0-substrate-bn" }
+sha2_011 = { package = "sha2", git = "https://github.com/sp1-patches/RustCrypto-hashes", tag = "patch-sha2-0.11.0-sp1-6.10.0" }
 sha2 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", tag = "patch-sha2-0.10.9-sp1-6.10.0" }
 tiny-keccak = { git = "https://github.com/sp1-patches/tiny-keccak", tag = "patch-2.0.2-sp1-6.10.0" }
 k256 = { git = "https://github.com/sp1-patches/elliptic-curves", tag = "patch-k256-13.4-sp1-6.10.0" }

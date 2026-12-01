@@ -5,7 +5,6 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_network::BlockResponse;
 use alloy_rpc_types::{Filter, FilterBlockOption, FilterSet};
 use jsonrpsee::types::error::INVALID_PARAMS_CODE;
-use reth_rpc::eth::filter::EthFilterError;
 use reth_rpc_eth_types::EthApiError;
 use revm::primitives::{B256, U256};
 use sov_modules_api::default_context::DefaultContext;
@@ -21,6 +20,7 @@ use crate::tests::queries::init_evm;
 use crate::tests::utils::{
     create_contract_message, get_evm, get_evm_config, publish_event_message,
 };
+use crate::EthFilterError;
 
 type C = DefaultContext;
 

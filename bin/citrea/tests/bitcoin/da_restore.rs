@@ -23,7 +23,7 @@ use citrea_e2e::test_case::{TestCase, TestCaseRunner};
 use citrea_e2e::traits::NodeT;
 use citrea_e2e::Result;
 use citrea_primitives::REVEAL_TX_PREFIX;
-use reth_tasks::TaskManager;
+use reth_tasks::TaskExecutor as TaskManager;
 use sov_rollup_interface::da::{DaTxRequest, SequencerCommitment};
 
 use super::get_citrea_path;
@@ -133,7 +133,7 @@ impl TestCase for DaRestoreWithHostileUtxosTest {
     }
 
     async fn run_test(&mut self, f: &mut TestFramework) -> Result<()> {
-        let task_executor = self.task_manager.executor();
+        let task_executor = self.task_manager.clone();
         let da = f.bitcoin_nodes.get(0).unwrap();
 
         let victim = Self::wallet_client(da, &NodeKind::Bitcoin.to_string()).await?;
@@ -259,7 +259,7 @@ impl TestCase for DaRestoreWithHostileUtxosTest {
 #[tokio::test]
 async fn test_da_restore_with_hostile_utxos() -> Result<()> {
     TestCaseRunner::new(DaRestoreWithHostileUtxosTest {
-        task_manager: TaskManager::current(),
+        task_manager: TaskManager::test(),
     })
     .set_citrea_path(get_citrea_path())
     .run()

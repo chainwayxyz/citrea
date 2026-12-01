@@ -2,7 +2,7 @@
 //! This module implements the `Prover` struct which handles batch proving operations
 //! It manages proving jobs, partitions commitments, creates circuit inputs, and interacts with the DA service.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,7 +10,7 @@ use anyhow::Context;
 use citrea_common::utils::{get_tangerine_activation_height_non_zero, merge_state_diffs};
 use citrea_common::{BatchProverConfig, ProverGuestRunConfig};
 use citrea_primitives::compression::compress_blob;
-use citrea_primitives::forks::{fork_from_block_number, proof_guest_spec_id};
+use citrea_primitives::forks::fork_from_block_number;
 use citrea_primitives::risc0_cutoff::{risc0_cutoff, Risc0Cutoff};
 use citrea_primitives::{network_to_dev_mode, MAX_TX_BODY_SIZE, MAX_WITNESS_CACHE_SIZE};
 use citrea_stf::runtime::{CitreaRuntime, DefaultContext};
@@ -23,7 +23,7 @@ use short_header_proof_provider::SHORT_HEADER_PROOF_PROVIDER;
 use sov_db::ledger_db::BatchProverLedgerOps;
 use sov_db::schema::types::L2BlockNumber;
 use sov_keys::default_signature::K256PublicKey;
-use sov_modules_api::{L2Block, SpecId, StateDiff, Zkvm};
+use sov_modules_api::{L2Block, StateDiff, Zkvm};
 use sov_modules_stf_blueprint::StfBlueprint;
 use sov_prover_storage_manager::ProverStorageManager;
 use sov_rollup_interface::da::SequencerCommitment;
@@ -58,6 +58,16 @@ pub enum ProverRequest {
     ),
 }
 
+/// One in-flight batch proof, tracked until the prover returns it.
+struct ProvingJob {
+    /// Id recorded in the ledger for this job.
+    id: Uuid,
+    /// Last L2 height included in the partition being proved.
+    last_l2_height: u64,
+    /// Receives the proof and how long proving took.
+    proof: oneshot::Receiver<ProofWithDuration>,
+}
+
 /// Handler for batch proving operations.
 ///
 /// This component is responsible for:
@@ -84,10 +94,10 @@ where
     prover_service: Arc<ParallelProverService<Da, Vm>>,
     /// Sequencer's public key used for verifying commitments
     sequencer_pub_key: K256PublicKey,
-    /// Map of ELF binaries by spec ID, used for proving
-    elfs_by_spec: HashMap<SpecId, Vec<u8>>,
-    /// Map of code commitments by spec ID, used for verifying proofs before submitting to DA
-    code_commitments_by_spec: HashMap<SpecId, <Vm as Zkvm>::CodeCommitment>,
+    /// ELF binaries for proving, keyed by the L2 height at which each guest activates.
+    elfs_by_height: BTreeMap<u64, Vec<u8>>,
+    /// Code commitments keyed by L2 activation height for verification before DA submission.
+    code_commitments_by_height: BTreeMap<u64, <Vm as Zkvm>::CodeCommitment>,
     /// Signal receiver from L1 syncer to try proving
     l1_signal_rx: mpsc::Receiver<()>,
     /// Signal receiver from L2 syncer to try proving
@@ -118,8 +128,8 @@ where
     /// * `storage_manager` - Manager for prover storage
     /// * `prover_service` - Service for parallel proving operations
     /// * `sequencer_pub_key` - Sequencer's public key used for verifying commitments
-    /// * `elfs_by_spec` - Map of ELF binaries by spec ID, used for proving
-    /// * `code_commitments_by_spec` - Map of code commitments by spec ID, used for verifying proofs before submitting to DA
+    /// * `elfs_by_height` - Proving binaries keyed by L2 activation height.
+    /// * `code_commitments_by_height` - Verification commitments keyed by L2 activation height.
     /// * `l1_signal_rx` - Signal receiver from L1 syncer to try proving
     /// * `l2_block_rx` - Signal receiver from L2 syncer to try proving
     /// * `request_rx` - Channel for RPC requests to trigger manual proving operations
@@ -131,8 +141,8 @@ where
         storage_manager: ProverStorageManager,
         prover_service: Arc<ParallelProverService<Da, Vm>>,
         sequencer_pub_key: Vec<u8>,
-        elfs_by_spec: HashMap<SpecId, Vec<u8>>,
-        code_commitments_by_spec: HashMap<SpecId, <Vm as Zkvm>::CodeCommitment>,
+        elfs_by_height: BTreeMap<u64, Vec<u8>>,
+        code_commitments_by_height: BTreeMap<u64, <Vm as Zkvm>::CodeCommitment>,
         l1_signal_rx: mpsc::Receiver<()>,
         l2_block_rx: broadcast::Receiver<u64>,
         request_rx: mpsc::Receiver<ProverRequest>,
@@ -144,8 +154,8 @@ where
             prover_service,
             sequencer_pub_key: K256PublicKey::try_from(sequencer_pub_key.as_slice())
                 .expect("Invalid sequencer public key"),
-            elfs_by_spec,
-            code_commitments_by_spec,
+            elfs_by_height,
+            code_commitments_by_height,
             l1_signal_rx,
             l2_block_rx,
             request_rx,
@@ -338,8 +348,12 @@ where
                 .create_circuit_input(&partition, id)
                 .context("Failed to create circuit input")?;
 
-            // start the proving job in the background
-            let rx = self.start_proving(input, id).await?;
+            let last_l2_height = partition
+                .commitments
+                .last()
+                .context("Empty batch proof partition")?
+                .l2_end_block_number;
+            let proof = self.start_proving(input, id, last_l2_height).await?;
 
             let commitment_indices = partition
                 .commitments
@@ -356,7 +370,11 @@ where
                 .context("Failed to delete pending commitments")?;
 
             proving_jobs_tx
-                .send((id, rx))
+                .send(ProvingJob {
+                    id,
+                    last_l2_height,
+                    proof,
+                })
                 .context("Failed to send proving job to watcher")?;
             job_ids.push(id);
         }
@@ -677,13 +695,14 @@ where
         })
     }
 
-    /// This function starts the proving process for a given input and job ID.
-    /// It will fetch the appropriate ELF binary for the current spec,
-    /// serialize the input, and then call the prover service to start the proving job.
+    /// Starts a batch proving job with the guest active at the last L2 block in the job.
+    /// Uses the latest activation at or before that block to select the ELF and code commitment,
+    /// then sends them and the serialized input to the prover service.
     ///
     /// # Arguments
     /// * `input` - The input for the batch proof circuit
     /// * `job_id` - The unique identifier for the proving job
+    /// * `last_l2_height` - Last L2 height covered by the job
     ///
     /// # Returns
     /// A `oneshot::Receiver<Proof>` that will resolve once the proving job is completed.
@@ -692,22 +711,21 @@ where
         &self,
         input: BatchProofCircuitInputV3,
         job_id: Uuid,
+        last_l2_height: u64,
     ) -> anyhow::Result<oneshot::Receiver<ProofWithDuration>> {
-        let guest_spec = proof_guest_spec_id();
-
+        let (activation_height, code_commitment) = self
+            .code_commitments_by_height
+            .range(..=last_l2_height)
+            .next_back()
+            .context("No batch proof guest for the job's last L2 height")?;
         let elf = self
-            .elfs_by_spec
-            .get(&guest_spec)
-            .expect("Proof guest spec must have an elf")
+            .elfs_by_height
+            .get(activation_height)
+            .context("Active batch proof guest has no ELF")?
             .clone();
-        let program = self
-            .code_commitments_by_spec
-            .get(&guest_spec)
-            .expect("Proof guest spec must have a code commitment")
-            .clone()
-            .into();
+        let program = code_commitment.clone().into();
 
-        tracing::info!("Starting proving with ELF of spec: {:?}", guest_spec);
+        info!(activation_height, last_l2_height, "Starting batch proof");
 
         let input = borsh::to_vec(&input.into_v3_parts()).expect("Input serialization cannot fail");
 
@@ -735,21 +753,25 @@ where
     /// and removes job from pending da submission.
     ///
     /// # Arguments
-    /// * `proving_jobs` - A vector of tuples containing the job ID and the signal receiver for each proving job.
-    /// * Each job ID is a unique identifier for the proving job, and the signal receiver is used to get the proof once the job is completed.
+    /// * `proving_jobs` - Receives jobs with their final L2 height and proof receiver.
     #[instrument(skip_all)]
     fn watch_proving_jobs(
         &self,
-        mut proving_jobs: mpsc::UnboundedReceiver<(Uuid, oneshot::Receiver<ProofWithDuration>)>,
+        mut proving_jobs: mpsc::UnboundedReceiver<ProvingJob>,
     ) -> tokio::task::JoinHandle<()> {
         let ledger_db = self.ledger_db.clone();
         let prover_service = self.prover_service.clone();
-        let code_commitments_by_spec = self.code_commitments_by_spec.clone();
+        let code_commitments_by_height = self.code_commitments_by_height.clone();
         let network = self.network;
 
         // start watching the proving jobs to finish in the background
         tokio::spawn(async move {
-            while let Some((job_id, rx)) = proving_jobs.recv().await {
+            while let Some(ProvingJob {
+                id: job_id,
+                last_l2_height,
+                proof: rx,
+            }) = proving_jobs.recv().await
+            {
                 let Ok(ProofWithDuration {
                     proof,
                     duration,
@@ -767,8 +789,13 @@ where
                     job_id, duration
                 );
 
-                let output =
-                    extract_proof_output::<Vm>(&job_id, &proof, &code_commitments_by_spec, network);
+                let output = extract_proof_output::<Vm>(
+                    &job_id,
+                    &proof,
+                    last_l2_height,
+                    &code_commitments_by_height,
+                    network,
+                );
 
                 // stores proof and marks job as waiting for da
                 ledger_db
@@ -1216,31 +1243,34 @@ fn get_prev_hash_proof<DB: BatchProverLedgerOps>(
     }
 }
 
-/// This function extracts the proof output from the given proof and verifies it using the provided code commitments.
-/// It uses the `Vm` trait to extract the output and verify the proof.
-/// It verifies against the code commitment of [`proof_guest_spec_id`] from the
-/// `code_commitments_by_spec` map.
-/// If the proof verification fails, it panics with an error message containing the job ID.
+/// Extracts the batch proof output and verifies the proof against the code commitment
+/// active at the last L2 block in the job. Checks that the proof reports that same height.
+///
+/// If proof verification fails, the function panics with the job ID.
 ///
 /// # Arguments
 /// * `job_id` - The unique identifier for the proving job.
 /// * `proof` - The proof to extract the output from.
-/// * `code_commitments_by_spec` - A map containing code commitments indexed by spec ID.
+/// * `last_l2_height` - Last L2 height the job was asked to prove.
+/// * `code_commitments_by_height` - Code commitments keyed by L2 activation height.
 ///
 /// # Returns
 /// A `BatchProofCircuitOutput` that contains the extracted output from the proof.
 fn extract_proof_output<Vm: ZkvmHost>(
     job_id: &Uuid,
     proof: &Proof,
-    code_commitments_by_spec: &HashMap<SpecId, Vm::CodeCommitment>,
+    last_l2_height: u64,
+    code_commitments_by_height: &BTreeMap<u64, Vm::CodeCommitment>,
     network: Network,
 ) -> BatchProofCircuitOutput {
     let output = Vm::extract_output::<BatchProofCircuitOutput>(proof)
         .expect("Failed to extract batch proof output");
 
-    let code_commitment = code_commitments_by_spec
-        .get(&proof_guest_spec_id())
-        .expect("Proof guest spec must have a code commitment");
+    let code_commitment = code_commitments_by_height
+        .range(..=last_l2_height)
+        .next_back()
+        .map(|(_, commitment)| commitment)
+        .expect("No batch proof guest for the job's last L2 height");
 
     info!(
         "Verifying proof with job_id={} using image ID: {:?}",
@@ -1254,6 +1284,11 @@ fn extract_proof_output<Vm: ZkvmHost>(
     )
     .unwrap_or_else(|_| panic!("Failed to verify proof with job_id={job_id}"));
 
+    assert_eq!(
+        output.last_l2_height(),
+        last_l2_height,
+        "Unexpected proof output height for job_id={job_id}"
+    );
     debug!("circuit output: {:?}", output);
     output
 }
@@ -1280,7 +1315,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio::sync::{broadcast, mpsc};
 
-    use super::{Prover, ProverRequest, Risc0Cutoff};
+    use super::{Prover, ProverRequest, ProvingJob, Risc0Cutoff};
     use crate::partition::{Partition, PartitionMode};
 
     // This might be a bit problematic if another unit test in this crate wants
@@ -1358,7 +1393,13 @@ mod tests {
         let watcher = data.prover.watch_proving_jobs(jobs_rx);
         for _ in 0..2 {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            jobs_tx.send((uuid::Uuid::new_v4(), rx)).unwrap();
+            jobs_tx
+                .send(ProvingJob {
+                    id: uuid::Uuid::new_v4(),
+                    last_l2_height: 0,
+                    proof: rx,
+                })
+                .unwrap();
             drop(tx);
         }
         drop(jobs_tx);

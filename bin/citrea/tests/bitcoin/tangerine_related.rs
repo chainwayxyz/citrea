@@ -16,7 +16,7 @@ use citrea_evm::smart_contracts::{
     KZGPointEvaluationCallerContract, P256VerifyCallerContract, SchnorrVerifyCallerContract,
     SimpleStorageContract,
 };
-use revm::bytecode::eip7702::Eip7702Bytecode;
+use revm::bytecode::Bytecode;
 use sha2::Digest;
 use sov_ledger_rpc::LedgerRpcClient;
 
@@ -196,7 +196,7 @@ impl TestCase for PrecompilesAndEip7702 {
 
         assert_eq!(
             authority_code,
-            *Eip7702Bytecode::new(delegate_to_address).raw()
+            Bytecode::new_eip7702(delegate_to_address).original_bytes()
         );
 
         // all precompile call txs succeeded

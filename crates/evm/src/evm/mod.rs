@@ -13,6 +13,8 @@ pub(crate) mod handler;
 /// Precompiles for Citrea
 pub mod precompiles;
 pub(crate) mod primitive_types;
+/// Offchain storage format of contract code
+pub mod stored_bytecode;
 /// System contracts used for system transactions
 pub mod system_contracts;
 /// System events used for creating system transactions

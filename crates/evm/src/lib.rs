@@ -108,7 +108,11 @@ pub struct Evm<C: sov_modules_api::Context> {
 
     /// Mapping from code hash to code. Used for lazy-loading code into a contract account.
     #[state(rename = "c")]
-    pub offchain_code: sov_modules_api::OffchainStateMap<B256, revm::state::Bytecode, BcsCodec>,
+    pub offchain_code: sov_modules_api::OffchainStateMap<
+        B256,
+        crate::evm::stored_bytecode::StoredBytecode,
+        BcsCodec,
+    >,
 
     /// Chain configuration. This field is set in genesis.
     #[state(rename = "S")]

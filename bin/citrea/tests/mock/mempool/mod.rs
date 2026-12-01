@@ -7,7 +7,7 @@ use alloy_primitives::Address;
 use alloy_rpc_types::BlockNumberOrTag;
 use citrea_common::SequencerConfig;
 use citrea_stf::genesis_config::GenesisPaths;
-use reth_tasks::TaskManager;
+use reth_tasks::TaskExecutor as TaskManager;
 
 use crate::common::client::{TestClient, MAX_FEE_PER_GAS};
 use crate::common::helpers::{
@@ -481,6 +481,74 @@ async fn test_same_nonce_tx_replacement() {
     assert!(!block_transactions.contains(tx_hash_11_bump.tx_hash()));
     assert!(!block_transactions.contains(tx_hash_25_bump.tx_hash()));
     assert!(block_transactions.contains(tx_hash_ultra_bump.tx_hash()));
+
+    seq_task.graceful_shutdown();
+}
+
+/// Under Prague rules, the pool accepts and the sequencer includes transactions above Osaka's
+/// EIP-7825 cap of 2^24 gas as long as they fit within the block gas limit.
+///
+/// reth reads fork rules at genesis and refreshes them on each new head. Sending the second
+/// transaction after the first block checks that the validator still applies Prague rules.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tx_above_eip7825_gas_cap_is_accepted() {
+    let db_dir = tempdir_with_children(&["DA", "sequencer"]);
+    let da_db_dir = db_dir.path().join("DA").to_path_buf();
+    let sequencer_db_dir = db_dir.path().join("sequencer").to_path_buf();
+    let (seq_task, test_client) = initialize_test(sequencer_db_dir, da_db_dir).await;
+
+    let addr = Address::from_str("0xd39Fd6e51aad88F6F4ce6aB8827279cffFb92266").unwrap();
+    for height in 1..=2 {
+        // This transaction exceeds the 2^24 gas cap and fits the 30 million gas block limit.
+        let tx = test_client
+            .send_eth_with_gas(addr, None, None, (1 << 24) + 1, 1u128)
+            .await
+            .unwrap();
+
+        test_client.send_publish_batch_request().await;
+        wait_for_l2_block(&test_client, height, None).await;
+
+        let receipt = tx.get_receipt().await.unwrap();
+        assert!(receipt.status());
+    }
+
+    seq_task.graceful_shutdown();
+}
+
+/// The mempool rejects EIP-4844 blob transactions.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_blob_tx_is_rejected() {
+    use alloy::consensus::{SignableTransaction, TxEip4844, TxEnvelope};
+    use alloy::eips::eip2718::Encodable2718;
+    use alloy::signers::SignerSync;
+    use alloy_primitives::{B256, U256};
+
+    let db_dir = tempdir_with_children(&["DA", "sequencer"]);
+    let da_db_dir = db_dir.path().join("DA").to_path_buf();
+    let sequencer_db_dir = db_dir.path().join("sequencer").to_path_buf();
+    let (seq_task, test_client) = initialize_test(sequencer_db_dir, da_db_dir).await;
+
+    let key = PrivateKeySigner::from_str(
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+    )
+    .unwrap();
+    let tx = TxEip4844 {
+        chain_id: test_client.chain_id,
+        nonce: 0,
+        gas_limit: 21_000,
+        max_fee_per_gas: MAX_FEE_PER_GAS,
+        max_priority_fee_per_gas: 10,
+        to: Address::repeat_byte(0x11),
+        value: U256::from(1),
+        max_fee_per_blob_gas: 1,
+        blob_versioned_hashes: vec![B256::with_last_byte(1)],
+        ..Default::default()
+    };
+    let signature = key.sign_hash_sync(&tx.signature_hash()).unwrap();
+    let raw = TxEnvelope::from(tx.into_signed(signature)).encoded_2718();
+
+    let res = test_client.client.send_raw_transaction(&raw).await;
+    assert!(res.is_err(), "blob transaction must be rejected");
 
     seq_task.graceful_shutdown();
 }

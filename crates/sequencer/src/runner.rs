@@ -23,15 +23,18 @@ use citrea_primitives::merkle::{compute_tx_hashes, compute_tx_merkle_root};
 use citrea_primitives::types::L2BlockHash;
 use citrea_stf::runtime::{CitreaRuntime, DefaultContext};
 use parking_lot::Mutex;
+use reth_chain_state::CanonStateNotification;
+use reth_ethereum_primitives::Receipt;
 use reth_execution_types::{Chain, ExecutionOutcome};
-use reth_primitives::{Receipt, RecoveredBlock, SealedBlock};
-use reth_provider::{BlockReaderIdExt, CanonStateNotification};
+use reth_primitives_traits::{RecoveredBlock, SealedBlock};
+use reth_storage_api::BlockReaderIdExt;
 use reth_tasks::shutdown::GracefulShutdown;
 use reth_tasks::TaskExecutor;
 use reth_transaction_pool::error::InvalidPoolTransactionError;
 use reth_transaction_pool::{
     BestTransactions, BestTransactionsAttributes, EthPooledTransaction, ValidPoolTransaction,
 };
+use reth_trie::LazyTrieData;
 use revm::database::{AccountStatus, BundleAccount, BundleState};
 use revm::state::AccountInfo as ReVmAccountInfo;
 use sov_accounts::Accounts;
@@ -810,7 +813,7 @@ where
         &self,
         _l2_height: u64,
         working_set: &mut WorkingSet<ProverStorage>,
-    ) -> Vec<reth_primitives::Receipt> {
+    ) -> Vec<reth_ethereum_primitives::Receipt> {
         let block = self
             .db_provider
             .evm
@@ -964,6 +967,7 @@ where
                 let revm_info = ReVmAccountInfo {
                     balance: account_info.balance,
                     nonce: account_info.nonce,
+                    account_id: None,
                     code_hash: account_info.code_hash.unwrap_or_else(|| keccak256([])),
                     code: None,
                 };
@@ -994,8 +998,12 @@ where
         l2_height: u64,
         txs: &[RlpEvmTransaction],
         _senders: &[alloy_primitives::Address],
-        receipts: &[reth_primitives::Receipt],
-    ) -> (reth_primitives::Block, Vec<Receipt>, alloy_primitives::B256) {
+        receipts: &[reth_ethereum_primitives::Receipt],
+    ) -> (
+        reth_ethereum_primitives::Block,
+        Vec<Receipt>,
+        alloy_primitives::B256,
+    ) {
         // For now, we still need one DB read to get the block header
         // In a future optimization, we could cache this in memory too
         let mut working_set = WorkingSet::new(self.db_provider.storage.clone());
@@ -1010,11 +1018,11 @@ where
 
         let header = citrea_block.header.clone().unseal();
 
-        let reth_transactions: Vec<reth_primitives::TransactionSigned> = txs
+        let reth_transactions: Vec<reth_ethereum_primitives::TransactionSigned> = txs
             .iter()
             .map(|tx| {
                 // Decode RLP bytes to TransactionSigned
-                reth_primitives::TransactionSigned::decode_2718(&mut tx.rlp.as_ref())
+                reth_ethereum_primitives::TransactionSigned::decode_2718(&mut tx.rlp.as_ref())
                     .expect("Transaction decoding should succeed")
             })
             .collect();
@@ -1022,9 +1030,9 @@ where
         // Use receipts directly - no DB reads or serialization needed!
         let reth_receipts = receipts.to_vec();
 
-        let block = reth_primitives::Block {
+        let block = reth_ethereum_primitives::Block {
             header,
-            body: reth_primitives::BlockBody {
+            body: reth_ethereum_primitives::BlockBody {
                 transactions: reth_transactions,
                 ommers: Vec::new(),
                 withdrawals: None,
@@ -1039,7 +1047,7 @@ where
         &self,
         l2_height: u64,
         block_hash: alloy_primitives::B256,
-        block: reth_primitives::Block,
+        block: reth_ethereum_primitives::Block,
         senders: Vec<alloy_primitives::Address>,
         receipts: Vec<Receipt>,
         bundle_state: BundleState,
@@ -1050,7 +1058,11 @@ where
         let execution_outcome =
             ExecutionOutcome::new(bundle_state, vec![receipts], l2_height, vec![]);
 
-        Chain::from_block(recovered_block, execution_outcome, None)
+        Chain::from_block(
+            recovered_block,
+            execution_outcome,
+            LazyTrieData::ready(Default::default()),
+        )
     }
 
     /// Handles cleanup for L1 fee failed transactions

@@ -9,9 +9,12 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_rpc_types::{Filter, FilterBlockOption, FilterChanges, FilterId, Log, Transaction};
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::server::IdProvider;
+use jsonrpsee::types::error::{
+    ErrorObject, CALL_EXECUTION_FAILED_CODE, INTERNAL_ERROR_CODE, INVALID_PARAMS_CODE,
+};
 use jsonrpsee::types::SubscriptionId;
-use reth_rpc::eth::filter::EthFilterError;
 use reth_rpc_eth_types::{EthApiError, EthSubscriptionIdProvider};
+use reth_rpc_server_types::result::rpc_error_with_code;
 use reth_tasks::TaskExecutor;
 use sov_modules_api::{StateVecAccessor, WorkingSet};
 use tokio::sync::RwLock;
@@ -25,6 +28,60 @@ pub const DEFAULT_MAX_BLOCKS_PER_FILTER: u64 = 1_000;
 pub const DEFAULT_MAX_LOGS_PER_RESPONSE: usize = 5_000;
 /// Default value for stale filter ttl
 pub const DEFAULT_STALE_FILTER_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// Errors returned by the `eth_` filter and log endpoints.
+///
+/// Copied from reth instead of depending on `reth-rpc`, which pulls in reth's node and
+/// network crates. Only the variants Citrea returns are kept. Messages and error codes match
+/// <https://github.com/paradigmxyz/reth/blob/v2.8.1/crates/rpc/rpc/src/eth/filter.rs#L1001-L1065>.
+#[derive(Debug, thiserror::Error)]
+pub enum EthFilterError {
+    /// Filter not found.
+    #[error("filter not found")]
+    FilterNotFound(FilterId),
+    /// Invalid block range.
+    #[error("invalid block range params")]
+    InvalidBlockRangeParams,
+    /// Query scope is too broad.
+    #[error("query exceeds max block range {0}")]
+    QueryExceedsMaxBlocks(u64),
+    /// Query result is too large.
+    #[error("query exceeds max results {max_logs}, retry with the range {from_block}-{to_block}")]
+    QueryExceedsMaxResults {
+        /// Maximum number of logs allowed per response
+        max_logs: usize,
+        /// Start block of the suggested retry range
+        from_block: u64,
+        /// End block of the suggested retry range (last successfully processed block)
+        to_block: u64,
+    },
+    /// Error serving request in `eth_` namespace.
+    #[error(transparent)]
+    EthAPIError(#[from] EthApiError),
+    /// Error thrown when a spawned task failed to deliver a response.
+    #[error("internal filter error")]
+    InternalError,
+}
+
+impl From<EthFilterError> for ErrorObject<'static> {
+    fn from(err: EthFilterError) -> Self {
+        match err {
+            // geth and Nethermind answer -32000 for unknown filter ids
+            EthFilterError::FilterNotFound(_) => {
+                rpc_error_with_code(CALL_EXECUTION_FAILED_CODE, "filter not found")
+            }
+            err @ EthFilterError::InternalError => {
+                rpc_error_with_code(INTERNAL_ERROR_CODE, err.to_string())
+            }
+            EthFilterError::EthAPIError(err) => err.into(),
+            err @ (EthFilterError::InvalidBlockRangeParams
+            | EthFilterError::QueryExceedsMaxBlocks(_)
+            | EthFilterError::QueryExceedsMaxResults { .. }) => {
+                rpc_error_with_code(INVALID_PARAMS_CODE, err.to_string())
+            }
+        }
+    }
+}
 
 /// Retrieves the maximum number of blocks that can be queried in a single eth_getLogs request.
 /// This value can be configured via the `ETH_RPC_MAX_BLOCKS_PER_FILTER` environment variable.
@@ -133,7 +190,7 @@ impl CitreaFilter {
 
         let this = citrea_filter.clone();
         tracing::trace!("Starting stale filter clearing task ");
-        citrea_filter.task_executor.spawn_critical(
+        citrea_filter.task_executor.spawn_critical_task(
             "eth-filters_stale-filters-clean",
             Box::pin(async move {
                 this.watch_and_clear_stale_filters().await;

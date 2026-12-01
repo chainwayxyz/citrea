@@ -27,7 +27,7 @@ use citrea_stf::genesis_config::GenesisPaths;
 use jsonrpsee::core::client::ClientT;
 use jsonrpsee::http_client::HttpClientBuilder;
 use jsonrpsee::rpc_params;
-use reth_tasks::TaskManager;
+use reth_tasks::TaskExecutor as TaskManager;
 use serde_json::{self, json};
 
 use crate::common::client::{TestClient, MAX_FEE_PER_GAS};
@@ -1534,9 +1534,12 @@ async fn test_mux_tracer() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     opts.tracing_options.tracer_config = MuxConfig(HashMap::from_iter([
-        (GethDebugBuiltInTracerType::FourByteTracer, None),
         (
-            GethDebugBuiltInTracerType::CallTracer,
+            GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::FourByteTracer),
+            None,
+        ),
+        (
+            GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer),
             Some(call_config.into()),
         ),
     ]))
@@ -1585,9 +1588,12 @@ async fn test_mux_tracer() -> Result<(), Box<dyn std::error::Error>> {
         with_log: Some(true),
     };
     opts.tracer_config = MuxConfig(HashMap::from_iter([
-        (GethDebugBuiltInTracerType::FourByteTracer, None),
         (
-            GethDebugBuiltInTracerType::CallTracer,
+            GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::FourByteTracer),
+            None,
+        ),
+        (
+            GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer),
             Some(call_config.into()),
         ),
     ]))
@@ -1920,7 +1926,7 @@ async fn test_debug_trace_call_prestate_memory_limit() -> Result<(), Box<dyn std
         GethDebugBuiltInTracerType::MuxTracer,
     ));
     mux_opts.tracing_options.tracer_config = MuxConfig(HashMap::from_iter([(
-        GethDebugBuiltInTracerType::PreStateTracer,
+        GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::PreStateTracer),
         Some(PreStateConfig::default().into()),
     )]))
     .into();

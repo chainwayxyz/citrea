@@ -1,9 +1,11 @@
 use std::ops::Range;
 
+use alloy_consensus::Header as AlloyHeader;
 use alloy_primitives::{Address, Sealable};
 use alloy_rlp::bytes::BufMut;
 use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
-use reth_primitives::{Header as AlloyHeader, SealedHeader, TransactionSigned};
+use reth_ethereum_primitives::TransactionSigned;
+use reth_primitives_traits::SealedHeader;
 
 /// Rlp encoded evm transaction.
 #[derive(
@@ -21,15 +23,7 @@ pub struct RlpEvmTransaction {
 }
 
 #[derive(
-    Debug,
-    PartialEq,
-    Clone,
-    serde::Serialize,
-    serde::Deserialize,
-    RlpEncodable,
-    RlpDecodable,
-    Default,
-    Eq,
+    Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize, RlpEncodable, RlpDecodable, Eq,
 )]
 /// A signed transaction with recovered signer address and associated block number.
 pub struct TransactionSignedAndRecovered {
@@ -200,7 +194,7 @@ impl Decodable for SealedBlock {
 /// Transaction receipt with bloom filter and additional Citrea-specific metadata.
 pub struct CitreaReceiptWithBloom {
     /// The wrapped receipt with bloom filter.
-    pub receipt: reth_primitives::ReceiptWithBloom<reth_primitives::Receipt>,
+    pub receipt: alloy_consensus::ReceiptWithBloom<reth_ethereum_primitives::Receipt>,
     /// Gas used by this transaction.
     pub gas_used: u64,
     /// Starting index for logs emitted by this transaction.

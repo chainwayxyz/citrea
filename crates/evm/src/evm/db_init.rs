@@ -6,6 +6,7 @@ use revm::state::Bytecode;
 use sov_modules_api::StateMapAccessor;
 
 use super::db::EvmDb;
+use super::stored_bytecode::StoredBytecode;
 use super::AccountInfo;
 
 /// Initializes database with a predefined account.
@@ -21,9 +22,11 @@ impl<C: sov_modules_api::Context> InitEvmDb for EvmDb<'_, C> {
     }
 
     fn insert_code(&mut self, code_hash: B256, code: Bytecode) {
-        self.evm
-            .offchain_code
-            .set(&code_hash, &code, &mut self.working_set.offchain_state())
+        self.evm.offchain_code.set(
+            &code_hash,
+            &StoredBytecode::from_runtime(&code),
+            &mut self.working_set.offchain_state(),
+        )
     }
 
     fn insert_storage(&mut self, address: Address, index: U256, value: U256) {

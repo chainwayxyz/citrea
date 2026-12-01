@@ -3,6 +3,7 @@ use sov_keys::default_signature::K256PublicKey;
 
 mod call_tests;
 mod ef_tests;
+mod encoding_golden_tests;
 mod fork_tests;
 mod genesis_tests;
 mod hooks_tests;

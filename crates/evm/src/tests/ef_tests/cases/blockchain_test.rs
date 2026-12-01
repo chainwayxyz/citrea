@@ -9,7 +9,8 @@ use alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
 use alloy_primitives::B256;
 use alloy_rlp::{Decodable, Encodable};
 use rayon::iter::{ParallelBridge, ParallelIterator};
-use reth_primitives::{Block as RethBlock, SealedBlock};
+use reth_ethereum_primitives::Block as RethBlock;
+use reth_primitives_traits::SealedBlock;
 use sov_modules_api::default_context::DefaultContext;
 use sov_modules_api::hooks::HookL2BlockInfo;
 use sov_modules_api::utils::generate_address;
@@ -153,6 +154,8 @@ impl Case for BlockchainTestCase {
                     // EIP-4788 related field
                     // unrelated for rollups
                     parent_beacon_block_root: Some(B256::ZERO),
+                    block_access_list_hash: None,
+                    slot_number: None,
                     requests_hash: Some(EMPTY_REQUESTS_HASH),
                 };
 
