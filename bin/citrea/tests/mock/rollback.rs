@@ -633,8 +633,9 @@ async fn test_fullnode_recovery_from_interrupted_l2_commit_keeps_l1_rows(
     seq_task_manager.graceful_shutdown();
     full_node_task_manager.graceful_shutdown();
 
-    // Recreate a stop in the ledger commit of L2 block 50, after its state commit, while the node
-    // processed L1 block 8, after it stored the block's rows.
+    // Make a copy look like the node stopped while two tasks were mid-way: the L2 sync had
+    // committed the state of L2 block 50 but not its ledger rows, and the L1 scan had stored the
+    // rows of L1 block 8 but not saved 8 as the last scanned L1 height.
     let stopped_full_node_db_dir = storage_dir.path().join("full-node2").to_path_buf();
     copy_db_dir_recursive(&full_node_db_dir, &stopped_full_node_db_dir).unwrap();
     {
@@ -652,16 +653,14 @@ async fn test_fullnode_recovery_from_interrupted_l2_commit_keeps_l1_rows(
     let (seq_task_manager, _, seq_port) =
         start_sequencer(&new_sequencer_db_dir, &da_db_dir, true).await;
 
-    let new_full_node_db_dir = storage_dir.path().join("full-node3").to_path_buf();
-    copy_db_dir_recursive(&stopped_full_node_db_dir, &new_full_node_db_dir).unwrap();
     let (full_node_task_manager, full_node_test_client) =
-        start_full_node(&new_full_node_db_dir, &da_db_dir, seq_port, true).await;
+        start_full_node(&stopped_full_node_db_dir, &da_db_dir, seq_port, true).await;
 
     wait_for_l2_block(&full_node_test_client, 50, None).await;
     wait_for_prover_l1_height(&full_node_test_client, commitment_l1_height, None).await?;
 
-    // The rescan of L1 block 8 skips commitment 5 as it is stored, so only the rows the block
-    // stored before the stop report it.
+    // The rescan of L1 block 8 skips the stored commitment 5, so the node reports it only if the
+    // recovery kept the rows that the block stored before the stop.
     let commitments = full_node_test_client
         .ledger_get_sequencer_commitments_on_slot_by_number(commitment_l1_height)
         .await?;

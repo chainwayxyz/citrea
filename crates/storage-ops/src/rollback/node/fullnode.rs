@@ -100,7 +100,7 @@ impl FullNodeLedgerRollback {
                     .is_some();
             anyhow::ensure!(
                 !kept,
-                "Cannot roll back to L1 height {l1_target}: {row} records sequencer commitment {index}, which the rollback keeps, and the rescan would not restore the row as it skips stored commitments. Roll back that commitment too, or roll back to an earlier L1 height"
+                "Cannot roll back to L1 height {l1_target}: {row} records sequencer commitment {index}, which the rollback keeps, and the rescan would not restore the row as it skips stored commitments. Roll back that commitment too, or roll back to a later L1 height that keeps the row"
             );
             Ok(())
         };
@@ -120,7 +120,7 @@ impl FullNodeLedgerRollback {
             {
                 ensure_commitment_rolled_back(
                     commitment.index,
-                    &format!("The commitments of L1 height {}", slot.0),
+                    &format!("the commitment list of L1 height {}", slot.0),
                 )?;
             }
             batch.delete::<CommitmentsByNumber>(&slot)?;
@@ -139,7 +139,7 @@ impl FullNodeLedgerRollback {
                 if let Some(committed) = self.ledger_db.get::<L2StatusHeights>(&key)? {
                     ensure_commitment_rolled_back(
                         committed.commitment_index,
-                        &format!("The committed L2 height at L1 height {}", key.1),
+                        &format!("the committed L2 height at L1 height {}", key.1),
                     )?;
                 }
             }

@@ -71,7 +71,6 @@ impl Rollback {
         state_db: Arc<sov_schema_db::DB>,
         native_db: Arc<sov_schema_db::DB>,
     ) -> Self {
-        // distance is the only criteria implemented at the moment.
         Self {
             ledger_db,
             state_db,
@@ -107,9 +106,10 @@ impl Rollback {
             "Cannot roll back to L1 height {l1_target} as the initial DA height is {initial_da_height}"
         );
 
-        // A wrong initial DA height maps the target to another version, which cannot be undone, so
-        // a stored proof checks the mapping. The empty tree has no proof, so the initial block's
-        // proof checks it instead, if the prover got that far.
+        // With a wrong initial DA height, the target maps to another version, and a rollback to that
+        // version cannot be undone. So the stored proof of the target checks the mapping. Version 0,
+        // the empty tree, has no proof, so the proof of the initial block checks it instead, if the
+        // prover got that far.
         let Some(block_offset) = l1_target.checked_sub(initial_da_height) else {
             anyhow::ensure!(
                 self.ledger_db
@@ -254,8 +254,10 @@ impl Rollback {
             }
         };
 
-        // On start, a node compares only its ledger and state heights, and rolls back a state
-        // ahead of its ledger. Writing the state last keeps an interrupted rollback detectable.
+        // On start, a full node or batch prover compares only its ledger and state heights. It
+        // rolls back a state one block ahead of its ledger and refuses to start on any other
+        // mismatch. Writing the state last leaves an interrupted rollback with the state ahead, so
+        // the node detects it.
         let ledger_db = self.ledger_db.clone();
         let state_db = self.state_db.clone();
         let native_db = self.native_db.clone();

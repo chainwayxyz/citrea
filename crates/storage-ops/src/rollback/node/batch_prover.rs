@@ -145,7 +145,8 @@ impl BatchProverLedgerRollback {
                 batch.delete::<JobIdOfCommitment>(&idx)?;
                 increment_table_counter!("JobIdOfCommitment", rollback_result);
 
-                // The prover reads pending commitments from the stored commitments.
+                // The prover reads each pending commitment from the stored commitments, so only a
+                // stored commitment can be requeued.
                 if self
                     .ledger_db
                     .get::<SequencerCommitmentByIndex>(&idx)?
@@ -216,7 +217,7 @@ impl BatchProverLedgerRollback {
             increment_table_counter!("CommitmentIndicesByL1", rollback_result);
         }
 
-        // Every scanned L1 block is indexed, not only the ones carrying commitments.
+        // `SlotByHash` indexes every scanned L1 block, including blocks without commitments.
         for slot_hash in slot_hashes_above(&self.ledger_db, l1_target)? {
             batch.delete::<ShortHeaderProofBySlotHash>(&slot_hash)?;
             increment_table_counter!("ShortHeaderProofBySlotHash", rollback_result);

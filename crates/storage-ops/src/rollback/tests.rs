@@ -480,7 +480,8 @@ fn assert_slot_hashes_rolled_back(ledger: &DB) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sequencer_rollback_deletes_every_slot_above_target() {
-    // The sequencer can have committed L2 blocks even if the later marker write failed.
+    // The sequencer saves its last scanned L1 height after it commits an L2 block, and only logs a
+    // failed save, so the height can be unset or behind the stored rows.
     for last_scanned in [None, Some(SlotNumber(L1_TARGET - 1))] {
         let dbs = TestDbs::open();
         for slot in SLOTS {

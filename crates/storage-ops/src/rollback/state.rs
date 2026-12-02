@@ -52,8 +52,8 @@ pub(crate) fn prepare_state_db_rollback(
         }
     }
 
-    // Every write stores a value, even the deletion of an absent key, which leaves no trace in
-    // the tree, so values are found by scanning the table rather than through the nodes.
+    // Every write stores a value, including the deletion of an absent key, which leaves no node in
+    // the tree. So the rollback finds the values by scanning the table instead of following nodes.
     let values_cf_handle = state_db.get_cf_handle(JmtValues::COLUMN_FAMILY_NAME)?;
     let deletions = delete_versions_above(state_db, values_cf_handle, target_version, &mut batch)?;
 
