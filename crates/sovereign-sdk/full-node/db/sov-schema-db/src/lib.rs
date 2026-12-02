@@ -422,28 +422,21 @@ impl DB {
         Ok(())
     }
 
-    /// Backs up the checkpoint at `checkpoint_path` into the backup directory `backup_path`.
-    pub fn backup_checkpoint(
-        checkpoint_path: impl AsRef<Path>,
+    /// Create backup at directory specified by `backup_path`
+    pub fn create_backup(
+        &self,
         backup_path: impl AsRef<Path>,
     ) -> anyhow::Result<Vec<BackupEngineInfo>> {
-        let mut opts = rocksdb::Options::default();
-        // The backup copies files without reading them, so do not open every table up front.
-        opts.set_max_open_files(64);
-        let column_families = rocksdb::DB::list_cf(&opts, &checkpoint_path)?;
-        let checkpoint =
-            rocksdb::DB::open_cf_for_read_only(&opts, &checkpoint_path, column_families, false)?;
-
         std::fs::create_dir_all(&backup_path)?;
 
         let backup_opts = rocksdb::backup::BackupEngineOptions::new(backup_path.as_ref())?;
         let env = rocksdb::Env::new()?;
         let mut backup_engine = rocksdb::backup::BackupEngine::open(&backup_opts, &env)?;
 
-        backup_engine.create_new_backup_flush(&checkpoint, false)?;
+        backup_engine.create_new_backup_flush(&self.inner, false)?;
 
         info!(
-            checkpoint = ?checkpoint_path.as_ref(),
+            db_name = self.name,
             path = ?backup_path.as_ref(),
             "Created database backup"
         );

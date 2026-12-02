@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -55,118 +54,6 @@ pub struct BackupManager {
     backups: Arc<Semaphore>,
     /// Backup configuration. Holds required and optional dirs.
     pub config: BackupConfig,
-}
-
-/// A db checkpoint taken for a backup. Its directory is deleted when dropped.
-struct BackupCheckpoint {
-    /// A new directory next to the db, so that the checkpoint can hard-link the db files.
-    dir: PathBuf,
-    /// The checkpoint inside `dir`.
-    path: PathBuf,
-}
-
-impl BackupCheckpoint {
-    /// A file in every checkpoint directory that holds the name of the db the checkpoint is of.
-    const OWNER_FILE: &'static str = "backup-checkpoint-owner";
-
-    /// The directory that holds `db` and its checkpoints, and the name of the db's directory.
-    fn location(db: &sov_schema_db::DB) -> anyhow::Result<(&Path, &OsStr)> {
-        let path = db.path();
-        let parent = path.parent().context("Database path has no parent")?;
-        let name = path.file_name().context("Database path has no name")?;
-        Ok((parent, name))
-    }
-
-    /// The prefix of the checkpoint directories of the db named `db_name`.
-    fn dir_prefix(db_name: &OsStr) -> OsString {
-        let mut prefix = OsString::from(".");
-        prefix.push(db_name);
-        prefix.push(".backup-checkpoint-");
-        prefix
-    }
-
-    fn create(db: &sov_schema_db::DB) -> anyhow::Result<Self> {
-        let (parent, name) = Self::location(db)?;
-        let dir = tempfile::Builder::new()
-            .prefix(&Self::dir_prefix(name))
-            .tempdir_in(parent)
-            .context("Failed to create a backup checkpoint directory")?
-            .keep();
-        let checkpoint = Self {
-            path: dir.join("checkpoint"),
-            dir,
-        };
-        // Mark the directory before checkpointing into it, so that a checkpoint that a crash
-        // leaves behind can be found and removed.
-        std::fs::write(
-            checkpoint.dir.join(Self::OWNER_FILE),
-            name.as_encoded_bytes(),
-        )
-        .context("Failed to mark the backup checkpoint directory")?;
-        info!("Creating backup checkpoint {}", checkpoint.path.display());
-        db.create_checkpoint(&checkpoint.path)?;
-        Ok(checkpoint)
-    }
-
-    /// Removes the checkpoints that interrupted backups left next to `db`.
-    ///
-    /// A process that dies during a backup never drops its checkpoints. They hard-link the db
-    /// files, so a leftover keeps files that the db has compacted away since, and can take as
-    /// much disk as the db itself. Call it only with `db` open and no backup of it running:
-    /// RocksDB's lock keeps other processes from opening the db, so they cannot be backing it up.
-    ///
-    /// Only removes directories that name `db` in their owner file. Others, such as backups that
-    /// an operator keeps next to the dbs, are left alone, whatever their name.
-    fn remove_interrupted(db: &sov_schema_db::DB) {
-        let Ok((parent, name)) = Self::location(db) else {
-            return;
-        };
-        let prefix = Self::dir_prefix(name);
-        let entries = match std::fs::read_dir(parent) {
-            Ok(entries) => entries,
-            Err(e) => {
-                warn!(
-                    "Failed to look for interrupted backup checkpoints in {}: {e}",
-                    parent.display()
-                );
-                return;
-            }
-        };
-        for entry in entries.flatten() {
-            let has_prefix = entry
-                .file_name()
-                .as_encoded_bytes()
-                .starts_with(prefix.as_encoded_bytes());
-            // `file_type` does not follow symlinks, so a link is never followed and emptied.
-            if !has_prefix || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                continue;
-            }
-            let dir = entry.path();
-            let is_owned = std::fs::read(dir.join(Self::OWNER_FILE))
-                .is_ok_and(|owner| owner == name.as_encoded_bytes());
-            if !is_owned {
-                continue;
-            }
-            info!("Removing interrupted backup checkpoint {}", dir.display());
-            if let Err(e) = std::fs::remove_dir_all(&dir) {
-                warn!(
-                    "Failed to remove interrupted backup checkpoint {}: {e}",
-                    dir.display()
-                );
-            }
-        }
-    }
-}
-
-impl Drop for BackupCheckpoint {
-    fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
-            warn!(
-                "Failed to remove backup checkpoint {}: {e}",
-                self.dir.display()
-            );
-        }
-    }
 }
 
 /// Information about a created backup
@@ -225,7 +112,8 @@ impl BackupManager {
         self.l2_processing_lock.lock().await
     }
 
-    /// Keep backup creation from reading databases during a pruning run.
+    /// Waits for a backup in progress to finish, and keeps new backups from starting until the
+    /// returned permit is dropped, so that no backup copies a pruning run halfway.
     pub async fn start_pruning(&self) -> SemaphorePermit<'_> {
         self.backup_or_prune
             .acquire()
@@ -234,8 +122,6 @@ impl BackupManager {
     }
 
     /// Register a database with the backup manager.
-    ///
-    /// Also removes the checkpoints that backups interrupted by a crash left next to the database.
     ///
     /// # Arguments
     /// * `path` - Identifier/path for the database (e.g. "ledger", "state", "native-db")
@@ -256,19 +142,13 @@ impl BackupManager {
             self.config.backup_dirs.contains(&path),
             "Unexpected database identifier"
         );
-        // A backup holds the permit for as long as its checkpoints exist, so holding it here
-        // keeps the cleanup away from the checkpoints of a backup in progress.
-        if let Ok(_permit) = self.backup_or_prune.try_acquire() {
-            BackupCheckpoint::remove_interrupted(&db);
-        }
         self.databases.write().unwrap().insert(path, db);
         Ok(())
     }
 
     /// Creates a backup of all the databases held in config at the specified path.
     ///
-    /// Holds both L1 and L2 processing locks while it checkpoints the dbs, so that they are
-    /// backed up at the same height.
+    /// Acquires both L1 and L2 processing locks to ensure consistency between dbs
     ///
     /// # Arguments
     /// * `path`      - Base directory where the backup will be created
@@ -317,29 +197,25 @@ impl BackupManager {
             backup_path.display()
         );
 
-        // Checkpoint every db while no blocks are processed, then back up the checkpoints.
-        // Checkpoints hard-link the db files, so this is quick, and blocks processed after
-        // the locks are released cannot reach the backup.
-        let mut checkpoints = Vec::new();
+        let mut handles = Vec::new();
         {
             let dbs = self.databases.read().unwrap();
             for dir in &self.config.backup_dirs {
-                let db = dbs.get(dir).context("Missing required db")?;
-                checkpoints.push((backup_path.join(dir), BackupCheckpoint::create(db)?));
+                let path = backup_path.join(dir);
+                let db = dbs.get(dir).context("Missing required db")?.clone();
+                db.flush()?;
+                let permits = permits.clone();
+                handles.push(tokio::task::spawn_blocking(move || {
+                    // The backup can continue even if its RPC request is cancelled.
+                    let _permits = permits;
+                    db.create_backup(&path)
+                }));
             }
         }
+
+        // Wait for all dbs to start backing up under lock before releasing
         drop(l2_lock);
         drop(l1_lock);
-
-        let mut handles = Vec::new();
-        for (path, checkpoint) in checkpoints {
-            let permits = permits.clone();
-            handles.push(tokio::task::spawn_blocking(move || {
-                // The backup can continue even if its RPC request is cancelled.
-                let _permits = permits;
-                sov_schema_db::DB::backup_checkpoint(&checkpoint.path, &path)
-            }));
-        }
 
         let mut backup_id = None;
         for handle in handles {
@@ -633,79 +509,7 @@ impl BackupManager {
 mod tests {
     use std::time::Duration;
 
-    use sov_db::rocks_db_config::RocksdbConfig;
-    use sov_db::schema::tables::ModuleAccessoryState;
-
     use super::*;
-
-    #[test]
-    fn test_backup_checkpoint_owns_its_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = RocksdbConfig::new(dir.path(), None, None);
-        let db = NativeDB::setup_schema_db(&config).unwrap();
-        let unrelated = db.path().with_extension("backup-checkpoint");
-        std::fs::create_dir(&unrelated).unwrap();
-        std::fs::write(unrelated.join("file"), b"keep").unwrap();
-
-        let first = BackupCheckpoint::create(&db).unwrap();
-        let second = BackupCheckpoint::create(&db).unwrap();
-        assert_eq!(first.dir.parent(), db.path().parent());
-        let checkpoint_dir = first.dir.clone();
-        assert_ne!(checkpoint_dir, second.dir);
-
-        drop(first);
-        assert!(!checkpoint_dir.exists());
-        assert!(second.path.is_dir());
-        assert_eq!(std::fs::read(unrelated.join("file")).unwrap(), b"keep");
-    }
-
-    #[test]
-    fn test_registering_a_db_removes_only_checkpoints_it_owns() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = RocksdbConfig::new(dir.path(), None, None);
-        let native_db = Arc::new(NativeDB::setup_schema_db(&config).unwrap());
-        let ledger_db = LedgerDB::with_config(&config).unwrap().inner();
-        // A process that dies during a backup never drops its checkpoints.
-        let interrupted = |db: &sov_schema_db::DB| {
-            let checkpoint = BackupCheckpoint::create(db).unwrap();
-            let dir = checkpoint.dir.clone();
-            std::mem::forget(checkpoint);
-            dir
-        };
-        let native_leftover = interrupted(&native_db);
-        let ledger_leftover = interrupted(&ledger_db);
-        // An operator may keep backups next to the dbs, under names like the checkpoints'.
-        let storage = native_db.path().parent().unwrap();
-        let backups = [
-            storage.join(".backup-checkpoint-daily"),
-            storage.join(format!(
-                ".{}.backup-checkpoint-daily",
-                NativeDB::DB_PATH_SUFFIX
-            )),
-        ];
-        for backup in &backups {
-            std::fs::create_dir(backup).unwrap();
-            std::fs::write(backup.join("file"), b"keep").unwrap();
-        }
-
-        let manager = BackupManager::new(NodeType::FullNode, None, None);
-        manager
-            .register_database(NativeDB::DB_PATH_SUFFIX.to_string(), native_db)
-            .unwrap();
-        assert!(!native_leftover.exists());
-        assert!(ledger_leftover.is_dir());
-        for backup in &backups {
-            assert_eq!(std::fs::read(backup.join("file")).unwrap(), b"keep");
-        }
-
-        manager
-            .register_database(LedgerDB::DB_PATH_SUFFIX.to_string(), ledger_db)
-            .unwrap();
-        assert!(!ledger_leftover.exists());
-        for backup in &backups {
-            assert_eq!(std::fs::read(backup.join("file")).unwrap(), b"keep");
-        }
-    }
 
     #[tokio::test]
     async fn test_purging_backups_does_not_wait_for_pruning() {
@@ -720,87 +524,5 @@ mod tests {
             .unwrap_err();
         // The directory holds no backups, so the purge stops once it looks for them.
         assert!(error.to_string().contains("Metadata file not found"));
-    }
-
-    #[test]
-    fn test_backup_excludes_blocks_processed_after_the_locks_are_released() {
-        // With one blocking thread, which the test keeps busy, the backup's blocking work
-        // cannot start until a block has been processed after the locks were released.
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let dir = tempfile::tempdir().unwrap();
-            let db_path = dir.path().join("db");
-            let config = RocksdbConfig::new(&db_path, None, None);
-            let ledger_db = LedgerDB::with_config(&config).unwrap();
-            let native_db = Arc::new(NativeDB::setup_schema_db(&config).unwrap());
-            let manager = Arc::new(BackupManager::new(NodeType::FullNode, None, None));
-            for (dir, db) in [
-                (LedgerDB::DB_PATH_SUFFIX, ledger_db.inner()),
-                (
-                    StateDB::DB_PATH_SUFFIX,
-                    Arc::new(StateDB::setup_schema_db(&config).unwrap()),
-                ),
-                (NativeDB::DB_PATH_SUFFIX, native_db.clone()),
-            ] {
-                manager.register_database(dir.to_string(), db).unwrap();
-            }
-            let key = |name: &[u8]| (name.to_vec(), 1);
-            native_db
-                .put::<ModuleAccessoryState>(&key(b"before"), &Some(vec![1]))
-                .unwrap();
-
-            let (release, blocked) = std::sync::mpsc::channel::<()>();
-            let blocker = tokio::task::spawn_blocking(move || blocked.recv());
-            let backup_path = dir.path().join("backup");
-            // Holding the L2 lock keeps the backup from releasing the L1 lock before it is seen.
-            let l2_lock = manager.start_l2_processing().await;
-            let backup = tokio::spawn({
-                let manager = manager.clone();
-                let ledger_db = ledger_db.clone();
-                let backup_path = backup_path.clone();
-                async move { manager.create_backup(Some(backup_path), &ledger_db).await }
-            });
-
-            tokio::time::timeout(Duration::from_secs(10), async {
-                // Let the backup checkpoint after it takes the L1 lock, then process a block.
-                while manager.l1_processing_lock.try_lock().is_ok() {
-                    tokio::task::yield_now().await;
-                }
-                drop(l2_lock);
-                let _lock = manager.start_l1_processing().await;
-                native_db
-                    .put::<ModuleAccessoryState>(&key(b"after"), &Some(vec![2]))
-                    .unwrap();
-            })
-            .await
-            .expect("The backup should acquire and release the L1 lock before copying");
-            release.send(()).unwrap();
-            blocker.await.unwrap().unwrap();
-            let info = backup.await.unwrap().unwrap();
-
-            let restore_path = dir.path().join("restored");
-            manager
-                .restore_dbs_from_backup(&restore_path, &backup_path, info.backup_id)
-                .unwrap();
-            let restored =
-                NativeDB::setup_schema_db(&RocksdbConfig::new(&restore_path, None, None)).unwrap();
-            assert_eq!(
-                restored
-                    .get::<ModuleAccessoryState>(&key(b"before"))
-                    .unwrap(),
-                Some(Some(vec![1]))
-            );
-            assert_eq!(
-                restored
-                    .get::<ModuleAccessoryState>(&key(b"after"))
-                    .unwrap(),
-                None
-            );
-        });
     }
 }

@@ -8,7 +8,7 @@ use reth_tasks::shutdown::GracefulShutdown;
 use sov_db::schema::tables::{JmtNodes, JmtValues, StaleNodes};
 use sov_schema_db::rocksdb::ReadOptions;
 use sov_schema_db::SchemaIterator;
-use tracing::{info, warn};
+use tracing::info;
 
 use super::{BoundedBatch, ShutdownCheck};
 
@@ -99,9 +99,9 @@ fn prune_stale_nodes(
     }
 
     if kept > 0 {
-        warn!(
-            "Kept {kept} JMT nodes that their stale indexes wrongly marked as stale. Rollbacks \
-             of earlier releases left such indexes"
+        info!(
+            "Kept {kept} JMT nodes that are still in use although stale indexes from \
+             rolled-back versions name them"
         );
     }
     Ok(deletions)
@@ -109,9 +109,9 @@ fn prune_stale_nodes(
 
 /// Checks stale indexes against the tree at the version since which they say their node is stale.
 ///
-/// Releases before this one kept the stale indexes of the versions that a rollback discarded. Such
-/// an index can name a node that the chain synced after the rollback still uses, so deleting the
-/// node would break the retained trees.
+/// A rollback that keeps the stale indexes of the versions it discards leaves indexes that can name
+/// a node the chain synced after the rollback still uses. Deleting such a node would break the
+/// retained trees.
 ///
 /// A version writes a new copy of every node on the paths it changes, from its root down, so the
 /// parent of a node that went stale at a version was copied at that version without it, or that

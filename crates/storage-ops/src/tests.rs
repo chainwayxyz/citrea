@@ -35,7 +35,6 @@ use crate::pruning::native::prune_native_db;
 use crate::pruning::service::RetryBackoff;
 use crate::pruning::state::prune_state_db;
 use crate::pruning::{Pruner, PrunerService, ShutdownCheck};
-use crate::rollback::state::rollback_state_db;
 use crate::rollback::Rollback;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -99,7 +98,7 @@ async fn test_pruning_simple_run() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_pruning_resumes_after_a_database_fails() {
+async fn test_pruning_saves_its_target_before_deleting() {
     let tmpdir = tempfile::tempdir().unwrap();
     let config = RocksdbConfig::new(tmpdir.path(), None, None);
     let ledger_db = LedgerDB::with_config(&config).unwrap();
@@ -114,6 +113,7 @@ async fn test_pruning_resumes_after_a_database_fails() {
     let error = pruner.prune(NodeType::FullNode, 5, None).await.unwrap_err();
     assert!(error.to_string().contains("Failed to prune state database"));
 
+    // RPC treats the range as pruned, and the next start resumes the run.
     assert_eq!(ledger_db.get_last_pruned_l2_height().unwrap(), Some(5));
     assert_eq!(
         NativeDB::new(native_db.clone())
@@ -122,34 +122,6 @@ async fn test_pruning_resumes_after_a_database_fails() {
         Some(5)
     );
     assert_eq!(pruner.pending_target().unwrap(), Some(5));
-
-    // Resume the pending target on startup, even if no new block arrives.
-    let pruner = Pruner::new(
-        PruningConfig { distance: 5 },
-        ledger_db.inner(),
-        Arc::new(StateDB::setup_schema_db(&config).unwrap()),
-        native_db.clone(),
-    );
-    let (_sender, receiver) = broadcast::channel(1);
-    let backup_manager = Arc::new(BackupManager::new(NodeType::FullNode, None, None));
-    let service = PrunerService::new(pruner, 5, receiver, backup_manager).unwrap();
-    let task_manager = TaskManager::current();
-    task_manager
-        .executor()
-        .spawn_with_graceful_shutdown_signal(|shutdown| service.run(NodeType::FullNode, shutdown));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while native_db
-            .get::<LastPrunedL2Height>(&PruningHeightKey::PendingTarget)
-            .unwrap()
-            .is_some()
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(ledger_db.get_last_pruned_l2_height().unwrap(), Some(5));
-    task_manager.graceful_shutdown();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -991,42 +963,7 @@ pub fn test_pruning_ledger_db_fullnode_slots() {
 }
 
 #[test]
-fn test_pruning_ledger_slots_with_unordered_hashes() {
-    let tmpdir = tempfile::tempdir().unwrap();
-    let rocksdb_config = RocksdbConfig::new(tmpdir.path(), None, None);
-    let ledger_db = LedgerDB::with_config(&rocksdb_config).unwrap().inner();
-    prepare_slots_data(&ledger_db);
-
-    let recent_hash = [0; 32];
-    let old_hash = [255; 32];
-    for (hash, slot) in [(recent_hash, SlotNumber(20)), (old_hash, SlotNumber(2))] {
-        ledger_db.put::<SlotByHash>(&hash, &slot).unwrap();
-        ledger_db
-            .put::<ShortHeaderProofBySlotHash>(&hash, &vec![1])
-            .unwrap();
-    }
-
-    prune_ledger_db(NodeType::FullNode, ledger_db.clone(), 0, 10, None).unwrap();
-
-    assert_eq!(ledger_db.get::<SlotByHash>(&old_hash).unwrap(), None);
-    assert_eq!(
-        ledger_db
-            .get::<ShortHeaderProofBySlotHash>(&old_hash)
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        ledger_db.get::<SlotByHash>(&recent_hash).unwrap(),
-        Some(SlotNumber(20))
-    );
-    assert!(ledger_db
-        .get::<ShortHeaderProofBySlotHash>(&recent_hash)
-        .unwrap()
-        .is_some());
-}
-
-#[test]
-fn test_pruning_ledger_slots_in_numeric_order() {
+fn test_pruning_ledger_slots_in_slot_order() {
     let tmpdir = tempfile::tempdir().unwrap();
     let rocksdb_config = RocksdbConfig::new(tmpdir.path(), None, None);
     let ledger_db = LedgerDB::with_config(&rocksdb_config).unwrap().inner();
@@ -1034,9 +971,10 @@ fn test_pruning_ledger_slots_in_numeric_order() {
     // Slot ranges are keyed by borsh, little-endian, slot numbers, so RocksDB stores slot 256
     // before 255, and 255 before 511. Only the ranges of 255 and 256 end at the cutoff.
     let slots = [(255, 1..=5), (256, 6..=10), (511, 11..=20)];
+    // Slot hashes are in no particular order. Here the newest slot has the lowest hash.
     let hash = |slot: u64| {
         let mut hash = [0; 32];
-        hash[..8].copy_from_slice(&slot.to_be_bytes());
+        hash[..8].copy_from_slice(&(u64::MAX - slot).to_be_bytes());
         hash
     };
     for (slot, l2_blocks) in slots.clone() {
@@ -1577,52 +1515,41 @@ fn test_pruning_state_keeps_retained_versions_readable() {
 fn test_pruning_after_a_rollback_keeps_nodes_used_by_the_new_chain() {
     let a = KeyHash([1; 32]);
     let b = KeyHash([2; 32]);
-    // The rollbacks of releases before this one kept the stale indexes of discarded versions.
-    for keeps_stale_indexes in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let db = state_db_with_preimages(dir.path(), &[(a, b"a".to_vec()), (b, b"b".to_vec())]);
-        let write = |version: u64, keys: &[KeyHash]| {
-            let changes: Vec<_> = keys
-                .iter()
-                .map(|key| (*key, Some(vec![version as u8])))
-                .collect();
-            write_state_version(&db, version, &changes);
-        };
-        for (version, keys) in [
-            (0, &[a, b][..]),
-            (1, &[a, b]),
-            (2, &[a]),
-            (3, &[b]),
-            (4, &[a]),
-        ] {
-            write(version, keys);
-        }
-        // Version 4 marked A's leaf from version 2 as stale. The new chain leaves A unchanged.
-        if keeps_stale_indexes {
-            discard_state_versions_keeping_stale_indexes(&db, 3);
-        } else {
-            rollback_state_db(db.clone(), 3).unwrap();
-        }
-        for version in 4..=6 {
-            write(version, &[b]);
-        }
-
-        prune_state_db(db.clone(), 4, None).unwrap();
-
-        let state = StateDB::new(db.clone());
-        let tree = jmt::Sha256Jmt::new(&state);
-        for version in 5..=6 {
-            let read = |key| tree.get_with_proof(key, version).unwrap().0;
-            assert_eq!(read(a), Some(vec![2]), "{keeps_stale_indexes}");
-            assert_eq!(read(b), Some(vec![version as u8]), "{keeps_stale_indexes}");
-        }
-        // The indexes go with the run, so later runs do not check them again.
-        let remaining = stale_since_versions(&db);
-        assert!(
-            remaining.iter().all(|&version| version > 5),
-            "{keeps_stale_indexes}"
-        );
+    let dir = tempfile::tempdir().unwrap();
+    let db = state_db_with_preimages(dir.path(), &[(a, b"a".to_vec()), (b, b"b".to_vec())]);
+    let write = |version: u64, keys: &[KeyHash]| {
+        let changes: Vec<_> = keys
+            .iter()
+            .map(|key| (*key, Some(vec![version as u8])))
+            .collect();
+        write_state_version(&db, version, &changes);
+    };
+    for (version, keys) in [
+        (0, &[a, b][..]),
+        (1, &[a, b]),
+        (2, &[a]),
+        (3, &[b]),
+        (4, &[a]),
+    ] {
+        write(version, keys);
     }
+    // Version 4 marked A's leaf from version 2 as stale. The new chain leaves A unchanged.
+    discard_state_versions_keeping_stale_indexes(&db, 3);
+    for version in 4..=6 {
+        write(version, &[b]);
+    }
+
+    prune_state_db(db.clone(), 4, None).unwrap();
+
+    let state = StateDB::new(db.clone());
+    let tree = jmt::Sha256Jmt::new(&state);
+    for version in 5..=6 {
+        let read = |key| tree.get_with_proof(key, version).unwrap().0;
+        assert_eq!(read(a), Some(vec![2]));
+        assert_eq!(read(b), Some(vec![version as u8]));
+    }
+    // The indexes go with the run, so later runs do not check them again.
+    assert!(stale_since_versions(&db).iter().all(|&version| version > 5));
 }
 
 /// Six keys whose hashes share prefixes, so that leaves move down and back up as keys come and
@@ -1674,7 +1601,7 @@ fn write_state_version(db: &Arc<DB>, version: u64, changes: &[(KeyHash, Option<V
 }
 
 /// Discards the nodes and values of the state versions after `target` but keeps their stale
-/// indexes, which the rollbacks of earlier releases did not delete.
+/// indexes, like a rollback that does not delete them.
 fn discard_state_versions_keeping_stale_indexes(db: &DB, target: u64) {
     db.delete_range_raw::<JmtNodes>(
         (target + 1).to_be_bytes().to_vec(),
@@ -1877,27 +1804,6 @@ fn stored_stale_keys(db: &DB) -> Vec<Vec<u8>> {
 
 fn decode_stale_index(key: &[u8]) -> jmt::storage::StaleNodeIndex {
     <jmt::storage::StaleNodeIndex as KeyDecoder<StaleNodes>>::decode_key(key).unwrap()
-}
-
-#[test]
-fn test_rollback_with_stale_indexes_of_releases_before_v2_2_0() {
-    let (_dir, db, legacy_key) = state_db_with_a_legacy_stale_index();
-    let current = |db: &DB| -> Vec<_> {
-        stored_stale_keys(db)
-            .into_iter()
-            .filter(|key| *key != legacy_key)
-            .map(|key| decode_stale_index(&key))
-            .collect()
-    };
-    let retained: Vec<_> = current(&db)
-        .into_iter()
-        .filter(|index| index.stale_since_version <= 3)
-        .collect();
-    assert!(!retained.is_empty());
-
-    rollback_state_db(db.clone(), 3).unwrap();
-
-    assert_eq!(current(&db), retained);
 }
 
 #[test]

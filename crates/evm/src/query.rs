@@ -1475,7 +1475,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let Some(number) = self.transaction_hashes.get(&hash, &mut accessory_state) else {
             return Ok(None);
         };
-        // Older pruning runs may have left an index without its transaction.
+        // Pruning runs of earlier releases kept the hash indexes of the transactions they deleted,
+        // and a run in progress can delete the transaction after its index was read.
         let Some(tx) = self.transactions.get(number as usize, &mut accessory_state) else {
             return Ok(None);
         };
@@ -2076,9 +2077,9 @@ impl<C: sov_modules_api::Context> Evm<C> {
     }
 
     /// Returns `ProviderError::StateAtBlockPruned` if a block that is missing was pruned, which
-    /// may have happened since its pruning was last checked. Older pruning runs deleted the
-    /// genesis block but kept its state, so a missing genesis block counts as pruned once any
-    /// block was.
+    /// may have happened since its pruning was last checked. Pruning runs of earlier releases
+    /// deleted the genesis block but kept its state, so a missing genesis block counts as pruned
+    /// once any block was.
     fn check_if_missing_block_pruned(
         &self,
         block_number: u64,

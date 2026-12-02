@@ -17,7 +17,7 @@ mod ledger;
 mod native;
 mod node;
 pub mod service;
-pub(crate) mod state;
+mod state;
 mod types;
 
 pub struct Rollback {
@@ -57,8 +57,8 @@ impl Rollback {
         );
 
         // The target becomes the head, so it has to be a block that pruning keeps. Otherwise
-        // the node would serve a pruned block as its latest one, and a pending pruning run would
-        // delete the head when it resumes. Light client provers do not hold L2 blocks.
+        // the node would serve a pruned block as its latest one. Light client provers do not
+        // hold L2 blocks.
         if let Some(l2_target) = l2_target {
             if !matches!(node_type, NodeType::LightClientProver) {
                 if let Some(cutoff) = pruned_l2_cutoff(&self.ledger_db, &self.native_db)? {
@@ -83,7 +83,6 @@ impl Rollback {
                 last_sequencer_commitment_index,
             };
             rollback_ledger(node_type, ledger_db.clone(), context);
-            Ok(())
         });
         futures.push(ledger_rollback_handle);
 
@@ -143,17 +142,13 @@ impl Rollback {
 
             futures.push(state_db_rollback_handle);
 
-            let native_db_rollback_handle = tokio::task::spawn_blocking(move || {
-                rollback_native_db(native_db, target_version);
-                Ok(())
-            });
+            let native_db_rollback_handle =
+                tokio::task::spawn_blocking(move || rollback_native_db(native_db, target_version));
 
             futures.push(native_db_rollback_handle);
         };
 
-        for result in future::join_all(futures).await {
-            result??;
-        }
+        future::join_all(futures).await;
 
         Ok(())
     }

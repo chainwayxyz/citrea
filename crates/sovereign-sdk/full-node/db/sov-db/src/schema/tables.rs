@@ -684,7 +684,7 @@ pub enum PruningHeightKey {
 
 impl KeyEncoder<LastPrunedL2Height> for PruningHeightKey {
     fn encode_key(&self) -> sov_schema_db::schema::Result<Vec<u8>> {
-        // Keep the original singleton key for the RPC cutoff.
+        // Earlier releases stored the last pruned height under the empty key.
         Ok(match self {
             Self::RpcCutoff => vec![],
             Self::PendingTarget => vec![1],

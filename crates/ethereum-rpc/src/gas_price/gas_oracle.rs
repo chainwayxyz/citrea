@@ -313,7 +313,8 @@ impl<C: sov_modules_api::Context> GasPriceOracle<C> {
                 self.get_block_values(current_hash, SAMPLE_NUMBER as usize, working_set);
             let (parent_hash, block_values) = match block_values {
                 Ok(Some(block_values)) => block_values,
-                // Pruning can reach the walk after it started. Price from the blocks seen so far.
+                // Pruning may have removed blocks since the walk started. Price from the blocks
+                // seen so far.
                 _ if header.number - offset <= Self::last_pruned_l2_height(working_set)? => break,
                 Ok(None) => return Err(EthApiError::HeaderNotFound(current_hash.into())),
                 Err(error) => return Err(error),
