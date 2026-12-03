@@ -13,6 +13,7 @@ pub(crate) mod handler;
 /// Precompiles for Citrea
 pub mod precompiles;
 pub(crate) mod primitive_types;
+mod revm21_compat;
 /// Offchain storage format of contract code
 pub mod stored_bytecode;
 /// System contracts used for system transactions

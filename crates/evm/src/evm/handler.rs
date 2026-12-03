@@ -15,16 +15,14 @@ use revm::context_interface::journaled_state::entry::SelfdestructionRevertStatus
 use revm::handler::instructions::EthInstructions;
 // use revm::handler::register::{EvmHandler, HandleRegisterBox, HandleRegisters};
 use revm::handler::{
-    EthFrame, EthPrecompiles, EvmTr, EvmTrError, FrameResult, FrameTr, Handler, ItemOrResult,
-    MainnetHandler, PrecompileProvider,
+    EthFrame, EthPrecompiles, EvmTr, EvmTrError, FrameResult, FrameTr, Handler, MainnetHandler,
+    PrecompileProvider,
 };
 #[cfg(feature = "native")]
 use revm::inspector::{InspectEvm, Inspector, InspectorEvmTr, InspectorFrame, InspectorHandler};
 use revm::interpreter::interpreter::EthInterpreter;
-use revm::interpreter::interpreter_action::{FrameInit, FrameInput};
-use revm::interpreter::{
-    CallInputs, CallValue, InitialAndFloorGas, InstructionResult, InterpreterResult,
-};
+use revm::interpreter::interpreter_action::FrameInit;
+use revm::interpreter::{CallInputs, InitialAndFloorGas, InstructionResult, InterpreterResult};
 use revm::precompile::secp256r1::P256VERIFY;
 use revm::precompile::Precompiles;
 use revm::primitives::hardfork::SpecId;
@@ -247,25 +245,8 @@ where
         revm::handler::evm::FrameInitResult<'_, Self::Frame>,
         revm::handler::evm::ContextDbError<Self::Context>,
     > {
-        let self_transfer = self_transfer(&frame_input.frame_input);
-        let result = match self.0.frame_init(frame_input)? {
-            ItemOrResult::Item(_) => None,
-            ItemOrResult::Result(result) => Some(result),
-        };
-
-        if let Some((address, value)) = self_transfer {
-            let committed = result
-                .as_ref()
-                .is_none_or(|result| result.instruction_result().is_ok());
-            if committed {
-                journal_self_transfer(self.0.ctx.journal_mut(), address, value);
-            }
-        }
-
-        Ok(match result {
-            Some(result) => ItemOrResult::Result(result),
-            None => ItemOrResult::Item(self.0.frame_stack.get()),
-        })
+        // Must not be replaced with a plain `self.0.frame_init`: historical blocks depend on it.
+        self.frame_init_with_revm21_self_transfer_compat(frame_input)
     }
 
     fn frame_run(
@@ -286,38 +267,6 @@ where
     > {
         self.0.frame_return_result(result)
     }
-}
-
-/// Returns the account and value of a call that transfers a non-zero value to its own caller:
-/// a `CALL` to the caller's own address or any `CALLCODE` with value.
-fn self_transfer(frame_input: &FrameInput) -> Option<(Address, U256)> {
-    let FrameInput::Call(inputs) = frame_input else {
-        return None;
-    };
-    match inputs.value {
-        CallValue::Transfer(value)
-            if !value.is_zero() && inputs.caller == inputs.target_address =>
-        {
-            Some((inputs.caller, value))
-        }
-        _ => None,
-    }
-}
-
-/// Records a self-transfer the way revm 21 did: the account is touched and a
-/// `BalanceTransfer { from: address, to: address }` entry is journaled. revm 43 skips both, but
-/// `calc_diff_size` charges the L1 fee for every account named by a `BalanceTransfer`, so dropping
-/// the entry would change the L1 fee, and therefore the state root, of historical transactions.
-///
-/// Must run inside the call's checkpoint so the entries are reverted with the call. Reverting
-/// the transfer adds and subtracts the same value on one account, leaving its balance unchanged.
-fn journal_self_transfer<DB>(journal: &mut Journal<DB>, address: Address, value: U256) {
-    journal.touch(address);
-    journal.journal.push(JournalEntry::BalanceTransfer {
-        from: address,
-        to: address,
-        balance: value,
-    });
 }
 
 #[cfg(feature = "native")]
