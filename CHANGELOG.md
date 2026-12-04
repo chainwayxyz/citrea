@@ -1,5 +1,9 @@
 # Changelog
 ## [Unreleased]
+### Changed
+- fix(rpc): validate all `eth_feeHistory` reward percentiles before reading block history.
+- fix(rollback): `citrea-cli rollback` rejects targets it cannot roll back to correctly, builds the rollback of every database before writing any, and exits with an error instead of logging failures. It also deletes rows it used to leave behind, such as the stale node indexes that let pruning delete live state, and requeues the batch prover commitments and full node proofs that depended on rolled-back rows.\
+  **New flag:** `--initial-da-height` (env `INITIAL_DA_HEIGHT`) is required to roll back the light client prover to an L1 height. Pass the prover's configured value.
 
 
 ## [v3.0.1](2026-12-1)

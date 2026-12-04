@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use sov_db::schema::tables::{
@@ -6,9 +5,11 @@ use sov_db::schema::tables::{
     PendingProofs, PendingSequencerCommitments, ProverLastScannedSlot, SequencerCommitmentByIndex,
     ShortHeaderProofBySlotHash, SlotByHash, VerifiedBatchProofsBySlotNumber,
 };
-use sov_db::schema::types::{L2BlockNumber, L2HeightStatus, SlotNumber};
+use sov_db::schema::types::batch_proof::{StoredBatchProofOutput, StoredVerifiedProof};
+use sov_db::schema::types::{L2BlockNumber, L2HeightAndIndex, L2HeightStatus, SlotNumber};
 use sov_schema_db::{ScanDirection, SchemaBatch, DB};
 
+use super::{keys_matching, slot_hashes_above, slots_above};
 use crate::increment_table_counter;
 use crate::rollback::types::{LedgerNodeRollback, Result, RollbackContext, RollbackResult};
 
@@ -21,8 +22,12 @@ impl FullNodeLedgerRollback {
         Self { ledger_db }
     }
 
-    fn rollback_l2(&self, l2_target: u64, mut rollback_result: RollbackResult) -> Result {
-        let mut batch = SchemaBatch::new();
+    fn rollback_l2(
+        &self,
+        l2_target: u64,
+        batch: &mut SchemaBatch,
+        mut rollback_result: RollbackResult,
+    ) -> Result {
         // Begin rollback for L2 tables
         let mut l2_blocks = self
             .ledger_db
@@ -45,16 +50,15 @@ impl FullNodeLedgerRollback {
             increment_table_counter!("L2BlockByHash", rollback_result);
         }
 
-        self.ledger_db.write_schemas(batch)?;
         Ok(rollback_result)
     }
 
     fn rollback_commitments(
         &self,
         last_sequencer_commitment_index: u32,
+        batch: &mut SchemaBatch,
         mut rollback_result: RollbackResult,
     ) -> Result {
-        let mut batch = SchemaBatch::new();
         let mut comm_iter = self
             .ledger_db
             .iter_with_direction::<SequencerCommitmentByIndex>(
@@ -76,68 +80,89 @@ impl FullNodeLedgerRollback {
             increment_table_counter!("PendingSequencerCommitments", rollback_result);
         }
 
-        self.ledger_db.write_schemas(batch)?;
         Ok(rollback_result)
     }
 
-    fn rollback_slots(&self, l1_target: u64, mut rollback_result: RollbackResult) -> Result {
-        let mut batch = SchemaBatch::new();
-        let l1_cache = self.construct_l1_cache()?;
+    fn rollback_slots(
+        &self,
+        l1_target: u64,
+        last_sequencer_commitment_index: Option<u32>,
+        batch: &mut SchemaBatch,
+        mut rollback_result: RollbackResult,
+    ) -> Result {
+        // The rescan of an L1 block skips stored commitments, so it would not restore the rows of
+        // the commitments that the rollback keeps.
+        let ensure_commitment_rolled_back = |index: u32, row: &str| -> anyhow::Result<()> {
+            let kept = last_sequencer_commitment_index.is_none_or(|last| index <= last)
+                && self
+                    .ledger_db
+                    .get::<SequencerCommitmentByIndex>(&index)?
+                    .is_some();
+            anyhow::ensure!(
+                !kept,
+                "Cannot roll back to L1 height {l1_target}: {row} records sequencer commitment {index}, which the rollback keeps, and the rescan would not restore the row as it skips stored commitments. Roll back that commitment too, or roll back to a later L1 height that keeps the row"
+            );
+            Ok(())
+        };
 
-        let last_scanned_l1_height = self
-            .ledger_db
-            .get::<ProverLastScannedSlot>(&())?
-            .unwrap_or_default();
-        for i in l1_target + 1..=last_scanned_l1_height.0 {
-            batch.delete::<L2RangeByL1Height>(&SlotNumber(i))?;
+        // An L1 block's rows are written before the last scanned L1 height moves past it, so the
+        // block in progress when the node stopped can have rows above that height.
+        for slot in slots_above::<L2RangeByL1Height>(&self.ledger_db, l1_target)? {
+            batch.delete::<L2RangeByL1Height>(&slot)?;
             increment_table_counter!("L2RangeByL1Height", rollback_result);
-
-            batch.delete::<CommitmentsByNumber>(&SlotNumber(i))?;
-            increment_table_counter!("CommitmentsByNumber", rollback_result);
-
-            batch.delete::<VerifiedBatchProofsBySlotNumber>(&SlotNumber(i))?;
-            increment_table_counter!("VerifiedBatchProofsBySlotNumber", rollback_result);
-
-            batch.delete::<L2StatusHeights>(&(L2HeightStatus::Committed, i))?;
-            increment_table_counter!("L2StatusHeights", rollback_result);
-
-            batch.delete::<L2StatusHeights>(&(L2HeightStatus::Proven, i))?;
-            increment_table_counter!("L2StatusHeights", rollback_result);
-
-            if let Some(slot_hash) = l1_cache.get(&i) {
-                batch.delete::<ShortHeaderProofBySlotHash>(slot_hash)?;
-                increment_table_counter!("ShortHeaderProofBySlotHash", rollback_result);
-                batch.delete::<SlotByHash>(slot_hash)?;
-                increment_table_counter!("SlotByHash", rollback_result);
-            }
         }
 
-        self.ledger_db.write_schemas(batch)?;
+        for slot in slots_above::<CommitmentsByNumber>(&self.ledger_db, l1_target)? {
+            for commitment in self
+                .ledger_db
+                .get::<CommitmentsByNumber>(&slot)?
+                .unwrap_or_default()
+            {
+                ensure_commitment_rolled_back(
+                    commitment.index,
+                    &format!("the commitment list of L1 height {}", slot.0),
+                )?;
+            }
+            batch.delete::<CommitmentsByNumber>(&slot)?;
+            increment_table_counter!("CommitmentsByNumber", rollback_result);
+        }
+
+        for slot in slots_above::<VerifiedBatchProofsBySlotNumber>(&self.ledger_db, l1_target)? {
+            batch.delete::<VerifiedBatchProofsBySlotNumber>(&slot)?;
+            increment_table_counter!("VerifiedBatchProofsBySlotNumber", rollback_result);
+        }
+
+        // The node reads and updates the status row with the highest L1 height. A commitment found
+        // at or below the target can be committed above it.
+        for key in keys_matching::<L2StatusHeights>(&self.ledger_db, |key| key.1 > l1_target)? {
+            if key.0 == L2HeightStatus::Committed {
+                if let Some(committed) = self.ledger_db.get::<L2StatusHeights>(&key)? {
+                    ensure_commitment_rolled_back(
+                        committed.commitment_index,
+                        &format!("the committed L2 height at L1 height {}", key.1),
+                    )?;
+                }
+            }
+            batch.delete::<L2StatusHeights>(&key)?;
+            increment_table_counter!("L2StatusHeights", rollback_result);
+        }
+
+        for slot_hash in slot_hashes_above(&self.ledger_db, l1_target)? {
+            batch.delete::<ShortHeaderProofBySlotHash>(&slot_hash)?;
+            increment_table_counter!("ShortHeaderProofBySlotHash", rollback_result);
+            batch.delete::<SlotByHash>(&slot_hash)?;
+            increment_table_counter!("SlotByHash", rollback_result);
+        }
+
         Ok(rollback_result)
     }
 
-    fn construct_l1_cache(&self) -> anyhow::Result<HashMap<u64, [u8; 32]>> {
-        let mut cache = HashMap::new();
-        let mut slots = self
-            .ledger_db
-            .iter_with_direction::<SlotByHash>(Default::default(), ScanDirection::Forward)?;
-        slots.seek_to_first();
-
-        // Cache L1 hash by L1 block number
-        for record in slots {
-            let Ok(record) = record else {
-                continue;
-            };
-
-            cache.insert(record.value.0, record.key);
-        }
-
-        Ok(cache)
-    }
-
-    fn clear_pending_proofs(&self, l1_target: u64, mut rollback_result: RollbackResult) -> Result {
-        let mut batch = SchemaBatch::new();
-
+    fn clear_pending_proofs(
+        &self,
+        l1_target: u64,
+        batch: &mut SchemaBatch,
+        mut rollback_result: RollbackResult,
+    ) -> Result {
         // ledger_db.drop_cf requires a mutable ref to DB so we just iterate.
         let mut pending_proofs = self
             .ledger_db
@@ -156,18 +181,94 @@ impl FullNodeLedgerRollback {
             increment_table_counter!("PendingProofs", rollback_result);
         }
 
-        self.ledger_db.write_schemas(batch)?;
+        Ok(rollback_result)
+    }
+
+    /// Moves the proofs found at or below the target, but accepted above it, back to the pending
+    /// proofs.
+    ///
+    /// A pending proof is accepted in a later L1 block, stored as verified under the block it was
+    /// found in, and its proven height is recorded at the accepting block. The rollback deletes
+    /// that height, and the rescan would not find the proof again, so later proofs would wait on it.
+    fn requeue_proofs_accepted_above(
+        &self,
+        l1_target: u64,
+        batch: &mut SchemaBatch,
+        mut rollback_result: RollbackResult,
+    ) -> Result {
+        // If the highest proven row is kept, so is every proof the node accepted.
+        if self
+            .highest_proven_row_at_or_below(u64::MAX)?
+            .is_none_or(|(l1_height, _)| l1_height <= l1_target)
+        {
+            return Ok(rollback_result);
+        }
+
+        // Each accepted proof becomes the proven height, so a verified proof that ends after the
+        // kept proven height was accepted above the target.
+        let kept_proven_index = self
+            .highest_proven_row_at_or_below(l1_target)?
+            .map_or(0, |(_, proven)| proven.commitment_index);
+
+        // Proofs found above the target are deleted by `rollback_slots`, and found again.
+        for slot in keys_matching::<VerifiedBatchProofsBySlotNumber>(&self.ledger_db, |slot| {
+            slot.0 <= l1_target
+        })? {
+            let proofs = self
+                .ledger_db
+                .get::<VerifiedBatchProofsBySlotNumber>(&slot)?
+                .unwrap_or_default();
+            let (kept, requeued): (Vec<_>, Vec<_>) = proofs
+                .into_iter()
+                .partition(|proof| commitment_index_range(proof).1 <= kept_proven_index);
+            if requeued.is_empty() {
+                continue;
+            }
+
+            for proof in requeued {
+                let (min_index, max_index) = commitment_index_range(&proof);
+                tracing::warn!(
+                    "Requeuing the proof of commitments {min_index}-{max_index} found at L1 height {}, as it was accepted after L1 height {l1_target}",
+                    slot.0
+                );
+                // The last write of a key in a batch wins, so this overrides a deletion by
+                // `clear_pending_proofs`.
+                batch.put::<PendingProofs>(&(min_index, max_index), &(proof.proof, slot.0))?;
+            }
+
+            // Accepting the proof again stores it here once more.
+            if kept.is_empty() {
+                batch.delete::<VerifiedBatchProofsBySlotNumber>(&slot)?;
+            } else {
+                batch.put::<VerifiedBatchProofsBySlotNumber>(&slot, &kept)?;
+            }
+            increment_table_counter!("VerifiedBatchProofsBySlotNumber", rollback_result);
+        }
 
         Ok(rollback_result)
+    }
+
+    /// Returns the proven status row with the highest L1 height at or below `l1_height`.
+    fn highest_proven_row_at_or_below(
+        &self,
+        l1_height: u64,
+    ) -> anyhow::Result<Option<(u64, L2HeightAndIndex)>> {
+        let mut rows = self
+            .ledger_db
+            .iter_with_direction::<L2StatusHeights>(Default::default(), ScanDirection::Backward)?;
+        rows.seek_for_prev(&(L2HeightStatus::Proven, l1_height))?;
+        match rows.next().transpose()? {
+            Some(row) if row.key.0 == L2HeightStatus::Proven => Ok(Some((row.key.1, row.value))),
+            _ => Ok(None),
+        }
     }
 
     fn clear_pending_sequencer_commitments(
         &self,
         l1_target: u64,
+        batch: &mut SchemaBatch,
         mut rollback_result: RollbackResult,
     ) -> Result {
-        let mut batch = SchemaBatch::new();
-
         let mut pending_sequencer_commitments = self
             .ledger_db
             .iter_with_direction::<PendingSequencerCommitments>(
@@ -187,35 +288,48 @@ impl FullNodeLedgerRollback {
             increment_table_counter!("PendingSequencerCommitments", rollback_result);
         }
 
-        self.ledger_db.write_schemas(batch)?;
         Ok(rollback_result)
     }
 }
 
+/// Returns the first and last sequencer commitment indices that `proof` proves.
+fn commitment_index_range(proof: &StoredVerifiedProof) -> (u32, u32) {
+    match &proof.proof_output {
+        StoredBatchProofOutput::V3(output) => output.sequencer_commitment_index_range,
+    }
+}
+
 impl LedgerNodeRollback for FullNodeLedgerRollback {
-    fn execute(&self, context: RollbackContext) -> Result {
+    fn prepare(&self, context: RollbackContext, batch: &mut SchemaBatch) -> Result {
         let mut rollback_result = RollbackResult::default();
 
         if let Some(l2_target) = context.l2_target {
-            rollback_result = self.rollback_l2(l2_target, rollback_result)?;
+            rollback_result = self.rollback_l2(l2_target, batch, rollback_result)?;
         }
 
         if let Some(last_sequencer_commitment_index) = context.last_sequencer_commitment_index {
             rollback_result =
-                self.rollback_commitments(last_sequencer_commitment_index, rollback_result)?;
+                self.rollback_commitments(last_sequencer_commitment_index, batch, rollback_result)?;
         }
 
         if let Some(l1_target) = context.l1_target {
-            rollback_result = self.rollback_slots(l1_target, rollback_result)?;
-            rollback_result = self.clear_pending_proofs(l1_target, rollback_result)?;
+            rollback_result = self.rollback_slots(
+                l1_target,
+                context.last_sequencer_commitment_index,
+                batch,
+                rollback_result,
+            )?;
+            rollback_result = self.clear_pending_proofs(l1_target, batch, rollback_result)?;
             rollback_result =
-                self.clear_pending_sequencer_commitments(l1_target, rollback_result)?;
+                self.requeue_proofs_accepted_above(l1_target, batch, rollback_result)?;
+            rollback_result =
+                self.clear_pending_sequencer_commitments(l1_target, batch, rollback_result)?;
 
-            let _ = self
-                .ledger_db
-                .put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target));
+            // Without a last scanned L1 height, the node scans from its configured start height.
+            if self.ledger_db.get::<ProverLastScannedSlot>(&())?.is_some() {
+                batch.put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target))?;
+            }
         }
-        let _ = self.ledger_db.flush();
         Ok(rollback_result)
     }
 }

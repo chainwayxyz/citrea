@@ -1,96 +1,61 @@
-use std::sync::Arc;
+use sov_db::schema::tables::{JmtNodes, JmtValues, StaleNodes};
+use sov_schema_db::rocksdb::{IteratorMode, WriteBatch};
+use sov_schema_db::{Schema, DB};
+use tracing::info;
 
-use jmt::storage::Node;
-use sov_db::schema::tables::{JmtNodes, JmtValues, KeyHashToKey};
-use sov_schema_db::{ScanDirection, SchemaBatch};
-use tracing::{error, info};
+use super::versioned::delete_versions_above;
+use super::PreparedRollback;
 
-pub(crate) fn rollback_state_db(state_db: Arc<sov_schema_db::DB>, target_version: u64) {
+/// Builds the rollback of the state DB to `target_version`, without writing it.
+pub(crate) fn prepare_state_db_rollback(
+    state_db: &DB,
+    target_version: u64,
+) -> anyhow::Result<PreparedRollback> {
     info!(
         "Rolling back state DB, down to target version {}",
         target_version
     );
 
-    let mut indices = state_db
-        .iter_with_direction::<JmtNodes>(Default::default(), ScanDirection::Backward)
-        .expect("Tried to rollback state DB but could not obtain an iterator");
+    // One batch, so an interrupted rollback cannot leave stale indexes of discarded nodes.
+    let mut batch = WriteBatch::default();
+    let Some(first_discarded_version) = target_version.checked_add(1) else {
+        return Ok(PreparedRollback {
+            batch,
+            deletions: 0,
+        });
+    };
 
-    indices.seek_to_last();
-
-    let mut iter = indices.peekable();
-
-    let last_version = iter.peek().and_then(|r| r.as_ref().ok());
-    let last_version = last_version.unwrap().key.version() + 1;
-
-    let mut deletions = 0;
-
-    let mut batch = SchemaBatch::new();
-    for node in iter {
-        let Ok(node) = node else {
-            break;
+    // Nodes and stale indexes are keyed by a big-endian version first, so the discarded rows of
+    // each table form one key range. Stale indexes of the discarded branch would let pruning
+    // delete nodes that the replayed branch uses. The range also drops the little-endian stale
+    // indexes of releases before v2.2.0, which sort last and which pruning never reaches.
+    let first_discarded_key = first_discarded_version.to_be_bytes();
+    for cf_name in [JmtNodes::COLUMN_FAMILY_NAME, StaleNodes::COLUMN_FAMILY_NAME] {
+        let cf_handle = state_db.get_cf_handle(cf_name)?;
+        let Some((last_key, _)) = state_db
+            .iter_cf(cf_handle, Some(IteratorMode::End))
+            .next()
+            .transpose()?
+        else {
+            continue;
         };
 
-        let node_key = node.key;
-        let node_value = node.value;
-
-        // Exit loop if we go down below the target block
-        if node_key.version() <= target_version {
-            break;
-        }
-
-        let key_hash = match node_value {
-            Node::Null | Node::Internal(_) => {
-                continue;
-            }
-            Node::Leaf(leaf) => leaf.key_hash(),
-        };
-
-        let key_preimage = match state_db.get::<KeyHashToKey>(&key_hash.0) {
-            Ok(Some(key)) => key,
-            _ => {
-                error!("Could not read key from key hash");
-                continue;
-            }
-        };
-
-        if let Err(e) = batch.delete::<JmtValues>(&(key_preimage, node_key.version())) {
-            error!(
-                "Could not add JMT value deletion to schema batch operation: {:?}",
-                e
-            );
-        }
-
-        deletions += 2;
-    }
-
-    if let Err(e) = state_db.write_schemas(batch) {
-        error!("Could not delete state data: {:?}", e);
-    }
-
-    if last_version > target_version {
-        let mut last_version_output = Vec::with_capacity(8);
-        let last_version_bytes = last_version.to_be_bytes();
-        last_version_output.extend_from_slice(&last_version_bytes);
-
-        let mut target_version_output = Vec::with_capacity(8);
-        // Delete starting from/including the block AFTER `down_to_block`.
-        let target_version_bytes = (target_version + 1).to_be_bytes();
-        target_version_output.extend_from_slice(&target_version_bytes);
-
-        if let Err(e) = state_db.delete_range_raw::<JmtNodes>(
-            target_version_bytes.to_vec(),
-            last_version_bytes.to_vec(),
-        ) {
-            error!(
-                "Could not delete JmtNodes range {:?} to {:?}: {:?}",
-                target_version + 1,
-                last_version,
-                e
+        if *last_key >= first_discarded_key[..] {
+            // The range end is exclusive, so extend the last key to sort after it.
+            let mut range_end = last_key.into_vec();
+            range_end.push(0);
+            batch.delete_range_cf(
+                cf_handle,
+                first_discarded_key.as_slice(),
+                range_end.as_slice(),
             );
         }
     }
 
-    let _ = state_db.flush();
+    // Every write stores a value, including the deletion of an absent key, which leaves no node in
+    // the tree. So the rollback finds the values by scanning the table instead of following nodes.
+    let values_cf_handle = state_db.get_cf_handle(JmtValues::COLUMN_FAMILY_NAME)?;
+    let deletions = delete_versions_above(state_db, values_cf_handle, target_version, &mut batch)?;
 
-    info!("Rolled back {} records from state DB", deletions);
+    Ok(PreparedRollback { batch, deletions })
 }

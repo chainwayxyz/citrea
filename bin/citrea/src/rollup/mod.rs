@@ -161,22 +161,12 @@ pub trait CitreaRollupBlueprint: RollupBlueprint {
                 storage_manager.get_state_db_handle(),
                 storage_manager.get_native_db_handle(),
             );
-            let l1_target = ledger_db
-                .get_last_scanned_l1_height()?
-                .map(|height| height.0)
-                .unwrap_or(0);
-            let last_sequencer_commitment_index = ledger_db
-                .get_last_commitment()?
-                .map(|commitment| commitment.index)
-                .unwrap_or(0);
 
+            // An L2 block commit writes no L1 data, so only L2 is rolled back. An L1 rollback
+            // would delete the rows of the L1 block that was being processed, and its rescan
+            // could not restore them, as it skips the commitments that are already stored.
             rollback
-                .execute(
-                    node_type,
-                    Some(ledger_version), // rollback to ledger version
-                    Some(l1_target),
-                    Some(last_sequencer_commitment_index),
-                )
+                .execute(node_type, Some(ledger_version), None, None)
                 .await?;
         } else if state_version == ledger_version {
             tracing::debug!(

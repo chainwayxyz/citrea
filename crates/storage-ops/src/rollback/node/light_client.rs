@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
-use sov_db::schema::tables::{LightClientProofBySlotNumber, ProverLastScannedSlot};
+use sov_db::schema::tables::{
+    LightClientProofBySlotNumber, ProverLastScannedSlot, ProvingSessionInfoBySlotNumber, SlotByHash,
+};
 use sov_db::schema::types::SlotNumber;
-use sov_schema_db::{ScanDirection, SchemaBatch, DB};
+use sov_schema_db::{SchemaBatch, DB};
 
+use super::{slot_hashes_above, slots_above};
 use crate::increment_table_counter;
 use crate::rollback::types::{LedgerNodeRollback, Result, RollbackContext, RollbackResult};
 
@@ -19,50 +22,43 @@ impl LightClientLedgerRollback {
     fn rollback_slots_by_number(
         &self,
         l1_target: u64,
+        batch: &mut SchemaBatch,
         mut rollback_result: RollbackResult,
     ) -> Result {
-        let mut batch = SchemaBatch::new();
-        let mut proof_by_slot_number = self
-            .ledger_db
-            .iter_with_direction::<LightClientProofBySlotNumber>(
-                Default::default(),
-                ScanDirection::Backward,
-            )?;
-        proof_by_slot_number.seek_to_last();
-
-        for record in proof_by_slot_number {
-            let Ok(record) = record else {
-                continue;
-            };
-
-            let slot_height = record.key;
-
-            if slot_height <= SlotNumber(l1_target) {
-                break;
-            }
-
-            batch.delete::<LightClientProofBySlotNumber>(&slot_height)?;
+        for slot in slots_above::<LightClientProofBySlotNumber>(&self.ledger_db, l1_target)? {
+            batch.delete::<LightClientProofBySlotNumber>(&slot)?;
             increment_table_counter!("LightClientProofBySlotNumber", rollback_result);
         }
 
-        self.ledger_db.write_schemas(batch)?;
+        for slot in slots_above::<ProvingSessionInfoBySlotNumber>(&self.ledger_db, l1_target)? {
+            batch.delete::<ProvingSessionInfoBySlotNumber>(&slot)?;
+            increment_table_counter!("ProvingSessionInfoBySlotNumber", rollback_result);
+        }
+
+        for slot_hash in slot_hashes_above(&self.ledger_db, l1_target)? {
+            batch.delete::<SlotByHash>(&slot_hash)?;
+            increment_table_counter!("SlotByHash", rollback_result);
+        }
+
         Ok(rollback_result)
     }
 }
 
 impl LedgerNodeRollback for LightClientLedgerRollback {
-    fn execute(&self, context: RollbackContext) -> Result {
+    fn prepare(&self, context: RollbackContext, batch: &mut SchemaBatch) -> Result {
         let mut rollback_result = RollbackResult::default();
 
         if let Some(l1_target) = context.l1_target {
-            rollback_result = self.rollback_slots_by_number(l1_target, rollback_result)?;
+            rollback_result = self.rollback_slots_by_number(l1_target, batch, rollback_result)?;
 
-            let _ = self
-                .ledger_db
-                .put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target));
+            // Without a last scanned L1 height, the prover starts at its configured initial DA
+            // height. Saving the target could move that start before it, if the initial DA height
+            // passed to the rollback is too low.
+            if self.ledger_db.get::<ProverLastScannedSlot>(&())?.is_some() {
+                batch.put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target))?;
+            }
         }
 
-        let _ = self.ledger_db.flush();
         Ok(rollback_result)
     }
 }

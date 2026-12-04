@@ -42,6 +42,9 @@ enum Commands {
         /// The target L1 block number to rollback to (non-inclusive)
         #[arg(long)]
         l1_target: Option<u64>,
+        /// The configured initial DA height, required for light-client L1 rollback
+        #[arg(long, env = "INITIAL_DA_HEIGHT")]
+        initial_da_height: Option<u64>,
         /// The target sequencer commitment index to rollback to
         #[arg(long)]
         sequencer_commitment_index: Option<u32>,
@@ -135,6 +138,7 @@ async fn main() -> anyhow::Result<()> {
             db_path,
             l2_target,
             l1_target,
+            initial_da_height,
             sequencer_commitment_index,
         } => {
             if l2_target.is_none() && l1_target.is_none() && sequencer_commitment_index.is_none() {
@@ -148,6 +152,7 @@ async fn main() -> anyhow::Result<()> {
                 db_path.clone(),
                 l2_target,
                 l1_target,
+                initial_da_height,
                 sequencer_commitment_index,
             )
             .await?;

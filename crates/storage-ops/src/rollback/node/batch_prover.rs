@@ -1,15 +1,15 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use sov_db::schema::tables::{
     CommitmentIndicesByJobId, CommitmentIndicesByL1, JobIdOfCommitment, L2BlockByHash,
     L2BlockByNumber, PendingL1SubmissionJobs, ProofByJobId, ProverLastScannedSlot,
-    ProverPendingCommitments, ProverStateDiffs, SequencerCommitmentByIndex,
-    ShortHeaderProofBySlotHash, SlotByHash,
+    ProverPendingCommitments, ProverStateDiffs, ProvingSessionInfoByJobId,
+    SequencerCommitmentByIndex, ShortHeaderProofBySlotHash, SlotByHash,
 };
 use sov_db::schema::types::{L2BlockNumber, SlotNumber};
 use sov_schema_db::{ScanDirection, SchemaBatch, DB};
 
+use super::{slot_hashes_above, slots_above};
 use crate::increment_table_counter;
 use crate::rollback::types::{LedgerNodeRollback, Result, RollbackContext, RollbackResult};
 
@@ -22,9 +22,12 @@ impl BatchProverLedgerRollback {
         Self { ledger_db }
     }
 
-    fn rollback_l2(&self, l2_target: u64, mut rollback_result: RollbackResult) -> Result {
-        let mut batch = SchemaBatch::new();
-
+    fn rollback_l2(
+        &self,
+        l2_target: u64,
+        batch: &mut SchemaBatch,
+        mut rollback_result: RollbackResult,
+    ) -> Result {
         // Begin rollback for L2 tables
         let mut l2_blocks = self
             .ledger_db
@@ -50,18 +53,15 @@ impl BatchProverLedgerRollback {
             increment_table_counter!("L2BlockByHash", rollback_result);
         }
 
-        self.ledger_db.write_schemas(batch)?;
-
         Ok(rollback_result)
     }
 
     fn rollback_commitments(
         &self,
         last_sequencer_commitment_index: u32,
+        batch: &mut SchemaBatch,
         mut rollback_result: RollbackResult,
     ) -> Result {
-        let mut batch = SchemaBatch::new();
-
         // First handle sequencer commitments
         let mut comm_iter = self
             .ledger_db
@@ -82,13 +82,15 @@ impl BatchProverLedgerRollback {
             increment_table_counter!("SequencerCommitmentByIndex", rollback_result);
 
             batch.delete::<JobIdOfCommitment>(&comm_idx)?;
-            increment_table_counter!("JobIdOfCommitments", rollback_result);
+            increment_table_counter!("JobIdOfCommitment", rollback_result);
 
             batch.delete::<ProverPendingCommitments>(&comm_idx)?;
             increment_table_counter!("ProverPendingCommitments", rollback_result);
         }
 
-        // Now handle jobs that might contain commitments we're rolling back
+        // Drop every job that proves a rolled back commitment and has not sent its proof to DA, as
+        // resuming or submitting it would prove deleted commitments. Its kept commitments are
+        // proven again.
         let mut jobs_iter = self
             .ledger_db
             .iter_with_direction::<CommitmentIndicesByJobId>(
@@ -97,24 +99,70 @@ impl BatchProverLedgerRollback {
             )?;
         jobs_iter.seek_to_last();
 
-        // Collect jobs that have any indices above our rollback point
         for job_record in jobs_iter {
             let job_record = job_record?;
             let job_id = job_record.key;
             let commitment_indices = job_record.value;
 
-            if !commitment_indices
+            if commitment_indices
                 .iter()
-                .all(|&idx| idx > last_sequencer_commitment_index)
+                .all(|&idx| idx <= last_sequencer_commitment_index)
             {
-                tracing::warn!(
-                    "Preserving job {}. Job indices: {:?}, rollback target: {}",
-                    job_id,
-                    commitment_indices,
-                    last_sequencer_commitment_index
-                );
                 continue;
             }
+
+            let kept_indices: Vec<u32> = commitment_indices
+                .iter()
+                .copied()
+                .filter(|&idx| idx <= last_sequencer_commitment_index)
+                .collect();
+
+            // A proof already on DA still proves the kept commitments, so its job stays and lists
+            // only those.
+            if !kept_indices.is_empty()
+                && self
+                    .ledger_db
+                    .get::<ProofByJobId>(&job_id)?
+                    .is_some_and(|proof| proof.l1_tx_id.is_some())
+            {
+                tracing::warn!(
+                    "Keeping job {} whose proof was sent to DA. Job indices: {:?}, kept: {:?}",
+                    job_id,
+                    commitment_indices,
+                    kept_indices
+                );
+                batch.put::<CommitmentIndicesByJobId>(&job_id, &kept_indices)?;
+                continue;
+            }
+
+            let mut rescheduled = vec![];
+            for idx in kept_indices {
+                // `set_commitments` requeues a commitment without removing it from its job, so a
+                // newer job may own it now.
+                if self.ledger_db.get::<JobIdOfCommitment>(&idx)? != Some(job_id) {
+                    continue;
+                }
+                batch.delete::<JobIdOfCommitment>(&idx)?;
+                increment_table_counter!("JobIdOfCommitment", rollback_result);
+
+                // The prover reads each pending commitment from the stored commitments, so only a
+                // stored commitment can be requeued.
+                if self
+                    .ledger_db
+                    .get::<SequencerCommitmentByIndex>(&idx)?
+                    .is_some()
+                {
+                    batch.put::<ProverPendingCommitments>(&idx, &())?;
+                    rescheduled.push(idx);
+                }
+            }
+
+            tracing::warn!(
+                "Dropping job {} with rolled back commitments. Job indices: {:?}, rescheduling for proving: {:?}",
+                job_id,
+                commitment_indices,
+                rescheduled
+            );
 
             batch.delete::<CommitmentIndicesByJobId>(&job_id)?;
             increment_table_counter!("CommitmentIndicesByJobId", rollback_result);
@@ -124,96 +172,90 @@ impl BatchProverLedgerRollback {
 
             batch.delete::<ProofByJobId>(&job_id)?;
             increment_table_counter!("ProofByJobId", rollback_result);
-        }
 
-        self.ledger_db.write_schemas(batch)?;
+            batch.delete::<ProvingSessionInfoByJobId>(&job_id)?;
+            increment_table_counter!("ProvingSessionInfoByJobId", rollback_result);
+        }
 
         Ok(rollback_result)
     }
 
-    fn rollback_slots(&self, l1_target: u64, mut rollback_result: RollbackResult) -> Result {
-        let mut batch = SchemaBatch::new();
-
-        let l1_cache = self.construct_l1_cache()?;
-
-        let mut commitment_indices_by_l1 = self
-            .ledger_db
-            .iter_with_direction::<CommitmentIndicesByL1>(
-                Default::default(),
-                ScanDirection::Backward,
-            )?;
-        commitment_indices_by_l1.seek_to_last();
-
-        let mut last_deleted_slot = None;
-        for record in commitment_indices_by_l1 {
-            let l1_height = record?.key;
-
-            if l1_height <= SlotNumber(l1_target) {
-                break;
-            }
-
-            let iter_end = last_deleted_slot.unwrap_or(l1_height.0);
-            for i in l1_height.0..=iter_end {
-                batch.delete::<CommitmentIndicesByL1>(&SlotNumber(i))?;
-                increment_table_counter!("CommitmentIndicesByl1", rollback_result);
-
-                if let Some(slot_hash) = l1_cache.get(&i) {
-                    batch.delete::<ShortHeaderProofBySlotHash>(slot_hash)?;
-                    increment_table_counter!("ShortHeaderProofBySlotHash", rollback_result);
-                    batch.delete::<SlotByHash>(slot_hash)?;
-                    increment_table_counter!("SlotByHash", rollback_result);
+    fn rollback_slots(
+        &self,
+        l1_target: u64,
+        last_sequencer_commitment_index: Option<u32>,
+        batch: &mut SchemaBatch,
+        mut rollback_result: RollbackResult,
+    ) -> Result {
+        for slot in slots_above::<CommitmentIndicesByL1>(&self.ledger_db, l1_target)? {
+            // The rescan skips stored commitments, so keep the indices of the commitments that the
+            // rollback keeps. They can share an L1 block with rolled back ones.
+            let indices = self
+                .ledger_db
+                .get::<CommitmentIndicesByL1>(&slot)?
+                .unwrap_or_default();
+            let mut kept_indices = Vec::with_capacity(indices.len());
+            for &index in &indices {
+                let kept = last_sequencer_commitment_index.is_none_or(|last| index <= last)
+                    && self
+                        .ledger_db
+                        .get::<SequencerCommitmentByIndex>(&index)?
+                        .is_some();
+                if kept {
+                    kept_indices.push(index);
                 }
             }
-            last_deleted_slot = Some(l1_height.0);
+
+            if kept_indices.len() == indices.len() {
+                continue;
+            }
+            if kept_indices.is_empty() {
+                batch.delete::<CommitmentIndicesByL1>(&slot)?;
+            } else {
+                batch.put::<CommitmentIndicesByL1>(&slot, &kept_indices)?;
+            }
+            increment_table_counter!("CommitmentIndicesByL1", rollback_result);
         }
 
-        self.ledger_db.write_schemas(batch)?;
+        // `SlotByHash` indexes every scanned L1 block, including blocks without commitments.
+        for slot_hash in slot_hashes_above(&self.ledger_db, l1_target)? {
+            batch.delete::<ShortHeaderProofBySlotHash>(&slot_hash)?;
+            increment_table_counter!("ShortHeaderProofBySlotHash", rollback_result);
+            batch.delete::<SlotByHash>(&slot_hash)?;
+            increment_table_counter!("SlotByHash", rollback_result);
+        }
 
         Ok(rollback_result)
-    }
-
-    fn construct_l1_cache(&self) -> anyhow::Result<HashMap<u64, [u8; 32]>> {
-        let mut cache = HashMap::new();
-        let mut slots = self
-            .ledger_db
-            .iter_with_direction::<SlotByHash>(Default::default(), ScanDirection::Forward)?;
-        slots.seek_to_first();
-
-        // Cache L1 hash by L1 block number
-        for record in slots {
-            let Ok(record) = record else {
-                continue;
-            };
-
-            cache.insert(record.value.0, record.key);
-        }
-
-        Ok(cache)
     }
 }
 
 impl LedgerNodeRollback for BatchProverLedgerRollback {
-    fn execute(&self, context: RollbackContext) -> Result {
+    fn prepare(&self, context: RollbackContext, batch: &mut SchemaBatch) -> Result {
         let mut rollback_result = RollbackResult::default();
 
         if let Some(l2_target) = context.l2_target {
-            rollback_result = self.rollback_l2(l2_target, rollback_result)?;
+            rollback_result = self.rollback_l2(l2_target, batch, rollback_result)?;
         }
 
         if let Some(last_sequencer_commitment_index) = context.last_sequencer_commitment_index {
             rollback_result =
-                self.rollback_commitments(last_sequencer_commitment_index, rollback_result)?;
+                self.rollback_commitments(last_sequencer_commitment_index, batch, rollback_result)?;
         }
 
         if let Some(l1_target) = context.l1_target {
-            rollback_result = self.rollback_slots(l1_target, rollback_result)?;
+            rollback_result = self.rollback_slots(
+                l1_target,
+                context.last_sequencer_commitment_index,
+                batch,
+                rollback_result,
+            )?;
 
-            let _ = self
-                .ledger_db
-                .put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target));
+            // Without a last scanned L1 height, the prover scans from its configured start height.
+            if self.ledger_db.get::<ProverLastScannedSlot>(&())?.is_some() {
+                batch.put::<ProverLastScannedSlot>(&(), &SlotNumber(l1_target))?;
+            }
         }
 
-        let _ = self.ledger_db.flush();
         Ok(rollback_result)
     }
 }

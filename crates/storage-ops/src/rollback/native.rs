@@ -1,41 +1,25 @@
-use std::sync::Arc;
-
 use sov_db::schema::tables::ModuleAccessoryState;
-use sov_schema_db::ScanDirection;
-use tracing::{debug, error};
+use sov_schema_db::rocksdb::WriteBatch;
+use sov_schema_db::{Schema, DB};
+use tracing::debug;
 
-/// Rollback native DB
-pub(crate) fn rollback_native_db(native_db: Arc<sov_schema_db::DB>, target_version: u64) {
+use super::versioned::delete_versions_above;
+use super::PreparedRollback;
+
+/// Builds the rollback of the native DB to `target_version`, without writing it.
+pub(crate) fn prepare_native_db_rollback(
+    native_db: &DB,
+    target_version: u64,
+) -> anyhow::Result<PreparedRollback> {
     debug!(
         "Rolling back native DB, down to L2 block {}",
         target_version
     );
 
-    let Ok(mut iter) = native_db
-        .iter_with_direction::<ModuleAccessoryState>(Default::default(), ScanDirection::Backward)
-    else {
-        return;
-    };
+    // The version value is always ahead of block number by one.
+    let cf_handle = native_db.get_cf_handle(ModuleAccessoryState::COLUMN_FAMILY_NAME)?;
+    let mut batch = WriteBatch::default();
+    let deletions = delete_versions_above(native_db, cf_handle, target_version, &mut batch)?;
 
-    iter.seek_to_last();
-
-    let mut counter = 0u32;
-    let mut keys_to_delete = vec![];
-    while let Some(Ok(entry)) = iter.next() {
-        let version = entry.key.1;
-        // The version value is always ahead of block number by one.
-        if version > target_version {
-            keys_to_delete.push(entry.key);
-            counter += 1;
-        }
-    }
-
-    if let Err(e) = native_db.delete_batch::<ModuleAccessoryState>(keys_to_delete) {
-        error!("Failed to delete native DB entry {:?}", e);
-        return;
-    }
-
-    let _ = native_db.flush();
-
-    debug!("Rolled back {} native DB records", counter);
+    Ok(PreparedRollback { batch, deletions })
 }

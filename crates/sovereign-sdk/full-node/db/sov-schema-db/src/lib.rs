@@ -312,6 +312,16 @@ impl DB {
             .iterator_cf(cf_handle, iter_mode.unwrap_or(rocksdb::IteratorMode::Start))
     }
 
+    /// Returns a raw iterator over a column family. It reads keys and values in place, without
+    /// copying or decoding them.
+    pub fn raw_iter_cf_opt<'a>(
+        &'a self,
+        cf_handle: &rocksdb::ColumnFamily,
+        opts: ReadOptions,
+    ) -> rocksdb::DBRawIterator<'a> {
+        self.inner.raw_iterator_cf_opt(cf_handle, opts)
+    }
+
     /// Returns a [`RawDbReverseIterator`] which allows to iterate over raw values, backwards
     pub fn raw_iter<S: Schema>(&self) -> anyhow::Result<RawDbReverseIterator<'_>> {
         let cf_handle = self.get_cf_handle(S::COLUMN_FAMILY_NAME)?;
@@ -377,9 +387,9 @@ impl DB {
         Ok(())
     }
 
-    /// Write raw rocksdb WriteBatch
+    /// Write raw rocksdb WriteBatch, synchronously like [`Self::write_schemas`].
     pub fn write(&self, batch: WriteBatch) -> anyhow::Result<()> {
-        Ok(self.inner.write(batch)?)
+        Ok(self.inner.write_opt(batch, &default_write_options())?)
     }
 
     /// Returns the handle for a rocksdb column family.
