@@ -6,12 +6,11 @@ macro_rules! log_result_or_error {
                 tracing::debug!("Deleted {} records from {} group", result, $tables_group);
             }
             Err(e) => {
-                tracing::error!(
-                    "Failed to prune ledger's {} table group: {:?}",
-                    $tables_group,
-                    e
-                );
-                return Err(e);
+                // The pruning service logs the error, at a lower level if it comes from a shutdown.
+                return Err(e.context(format!(
+                    "Failed to prune ledger's {} table group",
+                    $tables_group
+                )));
             }
         }
     }};

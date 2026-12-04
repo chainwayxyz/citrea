@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sov_db::ledger_db::{LedgerDB, SharedLedgerOps};
 use sov_db::native_db::NativeDB;
 use sov_db::state_db::StateDB;
-use tokio::sync::{Mutex, MutexGuard, Semaphore};
+use tokio::sync::{Mutex, MutexGuard, Semaphore, SemaphorePermit};
 use tracing::{info, warn};
 
 use super::utils::{get_backup_engine, restore_from_backup, validate_backup};
@@ -48,8 +48,10 @@ pub struct BackupManager {
     l1_processing_lock: Mutex<()>,
     /// Lock to hold during l2 block processing
     l2_processing_lock: Mutex<()>,
-    /// Semaphore to ensure backup creation is sequential
-    create_backup_semaphore: Semaphore,
+    /// Serializes backup creation and background pruning.
+    backup_or_prune: Arc<Semaphore>,
+    /// Serializes backup creation and purging, which only touch backups.
+    backups: Arc<Semaphore>,
     /// Backup configuration. Holds required and optional dirs.
     pub config: BackupConfig,
 }
@@ -93,7 +95,8 @@ impl BackupManager {
             l1_processing_lock: Mutex::new(()),
             l2_processing_lock: Mutex::new(()),
             config,
-            create_backup_semaphore: Semaphore::new(1),
+            backup_or_prune: Arc::new(Semaphore::new(1)),
+            backups: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -107,6 +110,15 @@ impl BackupManager {
     /// Should be held while any L2 block operation is taken
     pub async fn start_l2_processing(&self) -> MutexGuard<'_, ()> {
         self.l2_processing_lock.lock().await
+    }
+
+    /// Waits for a backup in progress to finish, and keeps new backups from starting until the
+    /// returned permit is dropped, so that no backup copies a pruning run halfway.
+    pub async fn start_pruning(&self) -> SemaphorePermit<'_> {
+        self.backup_or_prune
+            .acquire()
+            .await
+            .expect("backup and pruning semaphore is never closed")
     }
 
     /// Register a database with the backup manager.
@@ -149,7 +161,12 @@ impl BackupManager {
         path: Option<PathBuf>,
         ledger_db: &LedgerDB,
     ) -> anyhow::Result<CreateBackupInfo> {
-        let _permit = self.create_backup_semaphore.acquire().await?;
+        // Pruning goes first, so that a backup waiting for a purge does not hold up pruning for
+        // longer than the purge.
+        let permits = Arc::new((
+            self.backup_or_prune.clone().acquire_owned().await?,
+            self.backups.clone().acquire_owned().await?,
+        ));
 
         let backup_path = path
             .as_ref()
@@ -187,7 +204,12 @@ impl BackupManager {
                 let path = backup_path.join(dir);
                 let db = dbs.get(dir).context("Missing required db")?.clone();
                 db.flush()?;
-                handles.push(tokio::task::spawn_blocking(move || db.create_backup(&path)));
+                let permits = permits.clone();
+                handles.push(tokio::task::spawn_blocking(move || {
+                    // The backup can continue even if its RPC request is cancelled.
+                    let _permits = permits;
+                    db.create_backup(&path)
+                }));
             }
         }
 
@@ -388,7 +410,8 @@ impl BackupManager {
         num_to_keep: Option<u32>,
         backup_id: Option<u32>,
     ) -> anyhow::Result<()> {
-        let _permit = self.create_backup_semaphore.acquire().await?;
+        // Purging does not read the databases, so it can run during a pruning run.
+        let _permit = self.backups.acquire().await?;
 
         if !backup_path.exists() {
             bail!("Backup directory does not exist: {backup_path:?}");
@@ -479,5 +502,27 @@ impl BackupManager {
             info!("Successfully deleted backups in {dir}");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_purging_backups_does_not_wait_for_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BackupManager::new(NodeType::FullNode, None, None);
+        let _pruning = manager.start_pruning().await;
+
+        let purge = manager.purge_backup(dir.path().to_path_buf(), Some(1), None);
+        let error = tokio::time::timeout(Duration::from_secs(10), purge)
+            .await
+            .expect("Purging should not wait for pruning")
+            .unwrap_err();
+        // The directory holds no backups, so the purge stops once it looks for them.
+        assert!(error.to_string().contains("Metadata file not found"));
     }
 }

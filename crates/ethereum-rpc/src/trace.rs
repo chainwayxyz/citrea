@@ -199,6 +199,8 @@ pub fn debug_trace_by_block_number<C: sov_modules_api::Context, Da: DaService>(
             trace_memory_limit_mb,
         );
     }
+    evm.check_if_l2_block_pruned(block_number, working_set)
+        .map_err(EthApiError::from)?;
     let block_hash = evm.block_hash_from_number(block_number, working_set);
 
     // `skip_cache` returned above unless the request names a built-in tracer, so both are set.
@@ -207,6 +209,10 @@ pub fn debug_trace_by_block_number<C: sov_modules_api::Context, Da: DaService>(
     let tracer_config = requested_opts.tracer_config;
 
     if let Some(traces) = ethereum.trace_cache.lock().unwrap().get(&block_number) {
+        if !traces.is_empty() {
+            evm.check_if_l2_block_pruned(block_number.saturating_sub(1), working_set)
+                .map_err(EthApiError::from)?;
+        }
         // Cache hit: convert the cached whole-block callTracer{withLog:true} traces to the
         // requested tracer and config and return.
         let traces = match trace_idx {

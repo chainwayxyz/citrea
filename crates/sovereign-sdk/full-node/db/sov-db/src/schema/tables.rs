@@ -655,8 +655,8 @@ define_table_without_codec!(
 );
 
 define_table_without_codec!(
-    /// last pruned l2 height
-    (LastPrunedL2Height) () => u64
+    /// RPC pruning cutoff and the target of an unfinished pruning run.
+    (LastPrunedL2Height) PruningHeightKey => u64
 );
 
 impl KeyEncoder<ModuleAccessoryState> for (AccessoryKey, Version) {
@@ -673,9 +673,22 @@ impl KeyEncoder<ModuleAccessoryState> for (AccessoryKey, Version) {
     }
 }
 
-impl KeyEncoder<LastPrunedL2Height> for () {
+/// Keys stored in the native pruning metadata table.
+#[derive(Debug)]
+pub enum PruningHeightKey {
+    /// The inclusive cutoff exposed to RPC, including a run in progress.
+    RpcCutoff,
+    /// A pruning run that has yet to finish in all databases.
+    PendingTarget,
+}
+
+impl KeyEncoder<LastPrunedL2Height> for PruningHeightKey {
     fn encode_key(&self) -> sov_schema_db::schema::Result<Vec<u8>> {
-        Ok(vec![])
+        // Earlier releases stored the last pruned height under the empty key.
+        Ok(match self {
+            Self::RpcCutoff => vec![],
+            Self::PendingTarget => vec![1],
+        })
     }
 }
 
@@ -685,9 +698,9 @@ impl SeekKeyEncoder<ModuleAccessoryState> for (AccessoryKey, Version) {
     }
 }
 
-impl SeekKeyEncoder<LastPrunedL2Height> for () {
+impl SeekKeyEncoder<LastPrunedL2Height> for PruningHeightKey {
     fn encode_seek_key(&self) -> sov_schema_db::schema::Result<Vec<u8>> {
-        <() as KeyEncoder<LastPrunedL2Height>>::encode_key(self)
+        <Self as KeyEncoder<LastPrunedL2Height>>::encode_key(self)
     }
 }
 
@@ -700,9 +713,13 @@ impl KeyDecoder<ModuleAccessoryState> for (AccessoryKey, Version) {
     }
 }
 
-impl KeyDecoder<LastPrunedL2Height> for () {
-    fn decode_key(_data: &[u8]) -> sov_schema_db::schema::Result<Self> {
-        Ok(())
+impl KeyDecoder<LastPrunedL2Height> for PruningHeightKey {
+    fn decode_key(data: &[u8]) -> sov_schema_db::schema::Result<Self> {
+        match data {
+            [] => Ok(Self::RpcCutoff),
+            [1] => Ok(Self::PendingTarget),
+            _ => Err(anyhow::anyhow!("Invalid pruning height key").into()),
+        }
     }
 }
 impl ValueCodec<ModuleAccessoryState> for AccessoryStateValue {

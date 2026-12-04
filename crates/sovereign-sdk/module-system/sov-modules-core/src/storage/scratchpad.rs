@@ -698,7 +698,11 @@ impl<S: Storage> WorkingSet<S> {
     }
 
     /// Fetches given value and provides a proof of it presence/absence.
-    pub fn get_with_proof(&mut self, key: StorageKey, version: Version) -> StorageProof
+    pub fn get_with_proof(
+        &mut self,
+        key: StorageKey,
+        version: Version,
+    ) -> anyhow::Result<StorageProof>
     where
         S: NativeStorage,
     {
