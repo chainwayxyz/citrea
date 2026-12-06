@@ -32,16 +32,31 @@ After that, you may either request a task for yourself from the issues, or open 
 
 #### Continuous Integration
 
-We have an integrated CI workflow in our repository, with Rust version set to stable. It runs the following on pull requests and pushes to the nightly branch:
+The [checks workflow](.github/workflows/checks.yml) runs lint and workspace
+tests on pull requests and pushes to `nightly`. From the repository root,
+run these local checks:
 
-| Check   | Command for you to run in local |
-| ------- | ------------------------------- |
-| Lint    | `SKIP_GUEST_BUILD=1 make lint`  |
-| Tests   | `make test`                     |
-| No-std  | `make check-no-std`             |
-| Foundry | `forge test -vvv`               |
+| Check | Command |
+| --- | --- |
+| Lint | `SKIP_GUEST_BUILD=1 make lint` |
+| Workspace tests | `make test` |
 
-We kindly expect you to run these and check everything is correct on your side before opening a ready Pull Request. We do not merge things until these pass, as expected :) If you want to check more about this workflow, feel free the to check it from [here](https://github.com/chainwayxyz/citrea/blob/nightly/.github/workflows/checks.yml).
+Lint uses nightly Rust with `rustfmt` and `clippy`, while the workspace tests
+use the Rust toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml).
+Install the project tools with `make install-dev-tools` as described in
+the [developer setup guide](docs/dev-setup.md).
+
+For system contract changes, install Foundry and run the same test command as
+the Foundry job. Start from the repository root so Git can initialize the
+contract libraries before you enter the Foundry project:
+
+```sh
+git submodule update --init --recursive
+cd crates/evm/src/evm/system_contracts
+forge test -vvv
+```
+
+Run the relevant checks locally before marking your pull request ready for review.
 
 #### Styling
 
