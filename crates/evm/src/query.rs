@@ -2026,6 +2026,9 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 }
             }
             BlockNumberOrTag::Safe => {
+                if !ledger_db.tracks_l2_height_status() {
+                    return Err(safe_and_finalized_unsupported());
+                }
                 let block_number = ledger_db
                     .get_highest_l2_height_for_status(L2HeightStatus::Committed, None)
                     .expect("Failed to get highest L2 height for status Committed");
@@ -2033,6 +2036,9 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 Ok(block_number)
             }
             BlockNumberOrTag::Finalized => {
+                if !ledger_db.tracks_l2_height_status() {
+                    return Err(safe_and_finalized_unsupported());
+                }
                 let block_number = ledger_db
                     .get_highest_l2_height_for_status(L2HeightStatus::Proven, None)
                     .expect("Failed to get highest L2 height for status Proven");
@@ -2100,6 +2106,9 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     .expect("Head block must be set"),
             )),
             Some(BlockNumberOrTag::Safe) => {
+                if !ledger_db.tracks_l2_height_status() {
+                    return Err(safe_and_finalized_unsupported());
+                }
                 let block_number = ledger_db
                     .get_highest_l2_height_for_status(L2HeightStatus::Committed, None)
                     .expect("Failed to get highest L2 height for status Committed");
@@ -2110,6 +2119,9 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     .get(block_number as usize, &mut working_set.accessory_state()))
             }
             Some(BlockNumberOrTag::Finalized) => {
+                if !ledger_db.tracks_l2_height_status() {
+                    return Err(safe_and_finalized_unsupported());
+                }
                 let block_number = ledger_db
                     .get_highest_l2_height_for_status(L2HeightStatus::Proven, None)
                     .expect("Failed to get highest L2 height for status Proven");
@@ -2577,4 +2589,8 @@ fn test_gas_limit_to_return() {
         }),
         U256::from(8_000_005)
     );
+}
+
+fn safe_and_finalized_unsupported() -> EthApiError {
+    EthApiError::Unsupported("safe and finalized block tags are not supported by this node")
 }

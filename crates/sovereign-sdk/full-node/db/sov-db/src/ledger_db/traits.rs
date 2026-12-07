@@ -153,6 +153,9 @@ pub trait NodeLedgerOps: SharedLedgerOps + Send + Sync {
     /// Gets the commitments in the da slot with given height if any
     fn get_commitments_on_da_slot(&self, height: u64) -> Result<Option<Vec<SequencerCommitment>>>;
 
+    /// Whether this ledger records committed and proven L2 heights.
+    fn tracks_l2_height_status(&self) -> bool;
+
     /// Get L2 height by status
     fn get_highest_l2_height_for_status(
         &self,

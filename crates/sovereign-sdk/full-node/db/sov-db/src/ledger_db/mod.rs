@@ -857,6 +857,10 @@ impl NodeLedgerOps for LedgerDB {
         self.db.get::<CommitmentsByNumber>(&SlotNumber(height))
     }
 
+    fn tracks_l2_height_status(&self) -> bool {
+        self.db.get_cf_handle(L2StatusHeights::table_name()).is_ok()
+    }
+
     fn get_highest_l2_height_for_status(
         &self,
         status: L2HeightStatus,
