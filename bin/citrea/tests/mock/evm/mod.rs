@@ -1745,6 +1745,22 @@ async fn test_safe_finalized_tags() {
     // As we have a new commitment with l2 end block 8, the safe block should be 8,
     // and finalized block should be 4, since we haven't proven the new commitment yet
     compare_with_numbered_params(&full_node_client, 8, 4, tx_sender).await;
+    // The sequencer and the batch prover don't support safe and finalized tags
+    for client in [&test_client, &prover_client] {
+        for tag in [BlockNumberOrTag::Safe, BlockNumberOrTag::Finalized] {
+            let err = client
+                .client
+                .get_block(BlockId::Number(tag))
+                .await
+                .unwrap_err();
+            let payload = err.as_error_resp().expect("expected an RPC error response");
+            assert_eq!(payload.code, -32603);
+            assert_eq!(
+                payload.message,
+                "safe and finalized block tags are not supported by this node"
+            );
+        }
+    }
 
     seq_task.graceful_shutdown();
     prover_node_task.graceful_shutdown();
