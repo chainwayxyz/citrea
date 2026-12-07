@@ -11,6 +11,7 @@ use alloy_rpc_types_eth::Block as AlloyRpcBlock;
 use alloy_serde::WithOtherFields;
 use citrea_evm::{Evm, EvmChainConfig};
 use citrea_stf::runtime::DefaultContext;
+use evm2::block::bundle_state::BundleState;
 use jsonrpsee::core::RpcResult;
 use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{Chain, ChainInfo, ChainSpec, ChainSpecBuilder};
@@ -26,7 +27,6 @@ use reth_provider::{
 };
 use reth_trie::updates::TrieUpdates;
 use reth_trie::{HashedPostState, HashedStorage, StorageMultiProof, StorageProof};
-use revm::database::BundleState;
 use sov_db::ledger_db::{LedgerDB, SharedLedgerOps as _};
 use sov_modules_api::{Spec, WorkingSet};
 

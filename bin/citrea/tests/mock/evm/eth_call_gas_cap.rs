@@ -194,8 +194,11 @@ async fn eth_call_with_256gib_memory_offset_is_rejected() -> Result<(), anyhow::
         )
         .await;
     let err = capped.expect_err("a 256 GiB memory expansion must be rejected out of gas");
+    // evm2 at the revision reth v2.11.0 pins reports the memory limit before charging for an
+    // expansion it could never pay for (fixed in evm2 1.0.0). Both halts consume all gas.
+    let err = err.to_string().to_lowercase();
     assert!(
-        err.to_string().to_lowercase().contains("gas"),
+        err.contains("gas") || err.contains("memory limit exceeded"),
         "expected an out-of-gas error, got: {err}"
     );
 
@@ -213,8 +216,9 @@ async fn eth_call_with_256gib_memory_offset_is_rejected() -> Result<(), anyhow::
         .await;
     let err = with_override
         .expect_err("a block override must not lift the gas cap to allow the 256 GiB call");
+    let err = err.to_string().to_lowercase();
     assert!(
-        err.to_string().to_lowercase().contains("gas"),
+        err.contains("gas") || err.contains("memory limit exceeded"),
         "expected an out-of-gas error, got: {err}"
     );
 

@@ -6,12 +6,10 @@
 //! an unbounded trace can retain multiple gigabytes.
 //!
 //! [`TraceMemoryLimiter`] wraps the real inspector and charges every recorded step and call frame
-//! against a byte budget. Once the budget is exhausted, execution is aborted the same way a
-//! database error aborts it: by setting [`ContextError::Custom`] on the context and returning
-//! [`InstructionResult::FatalExternalError`] from the inspector. The revm interpreter loop breaks
-//! out as soon as the inspector returns, and the handler turns the context error into
-//! `EVMError::Custom` (which maps to `EthApiError::EvmCustom`), so the caller gets a regular RPC
-//! error.
+//! against a byte budget. Once the budget is exhausted, the limiter fails the running frame with a
+//! fatal execution error ([`Interpreter::fail`]), which aborts the transaction. The caller sees the
+//! budget exceeded and returns the trace memory limit error (`EthApiError::EvmCustom`), so the
+//! client gets a regular RPC error.
 //!
 //! The budget is an estimate of the bytes the tracer *retains*, derived from the tracer config and
 //! the interpreter state, not a measurement of the process heap. It does not see allocations we
@@ -21,19 +19,15 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
-use revm::bytecode::opcode;
-use revm::context::{ContextTr, JournalTr};
-use revm::context_interface::context::ContextError;
-use revm::inspector::JournalExt;
-use revm::interpreter::interpreter::EthInterpreter;
-use revm::interpreter::interpreter_types::{Jumps, ReturnData};
-use revm::interpreter::{
-    CallInputs, CallOutcome, CreateInputs, CreateOutcome, InstructionResult, Interpreter,
-};
-use revm::primitives::{Address, Log, U256};
-use revm::{Inspector, JournalEntry};
-use revm_inspectors::tracing::types::{CallLog, CallTraceNode, CallTraceStep};
-use revm_inspectors::tracing::TracingInspectorConfig;
+use alloy_primitives::{Address, Log, U256};
+use evm2::evm::JournalEntry;
+use evm2::interpreter::opcode::OpCode;
+use evm2::interpreter::{op, Interpreter, Message, MessageResult};
+use evm2::{Evm, ExecutionError, Inspector, InspectorConfig};
+use evm2_inspectors::tracing::types::{CallLog, CallTraceNode, CallTraceStep};
+use evm2_inspectors::tracing::TracingInspectorConfig;
+
+use crate::evm::handler::CitreaTypes;
 
 /// Bytes an [`U256`] stack item occupies in a recorded stack snapshot.
 const STACK_ITEM_SIZE: usize = 32;
@@ -119,7 +113,7 @@ impl TraceMemoryUsage {
 /// builds a call trace arena without opcode level steps; or [`TraceMemoryBudget::opaque`] for one
 /// that retains nothing we can attribute to a frame.
 ///
-/// [`TracingInspector`]: revm_inspectors::tracing::TracingInspector
+/// [`TracingInspector`]: evm2_inspectors::tracing::TracingInspector
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TraceMemoryBudget<'a> {
     usage: &'a TraceMemoryUsage,
@@ -236,68 +230,67 @@ impl<'a, I> TraceMemoryLimiter<'a, I> {
             budget,
             // the first step of every frame allocates a snapshot of its own
             memory_dirty: true,
-            current_op: opcode::STOP,
+            current_op: op::STOP,
             selfdestruct_address_depth: 0,
             storage_slots: HashMap::new(),
         }
     }
 }
 
-impl<I, CTX> Inspector<CTX, EthInterpreter> for TraceMemoryLimiter<'_, I>
-where
-    CTX: ContextTr<Journal: JournalExt>,
-    I: Inspector<CTX, EthInterpreter>,
-{
-    fn initialize_interp(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        self.inner.initialize_interp(interp, context)
+impl<I: Inspector<CitreaTypes>> Inspector<CitreaTypes> for TraceMemoryLimiter<'_, I> {
+    fn inspector_config(&self) -> InspectorConfig {
+        // `step` is where the budget is enforced, so it must run even when the wrapped tracer
+        // records no steps.
+        InspectorConfig::new()
     }
 
-    fn step(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        self.inner.step(interp, context);
+    fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, CitreaTypes>) {
+        self.inner.initialize_interp(interp)
+    }
+
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, CitreaTypes>) {
+        self.inner.step(interp);
 
         let mut cost = self.budget.step_base;
         if self.budget.record_stack {
             // once in the arena, once more in the struct log the trace is converted into
-            cost += 2 * interp.stack.len() * STACK_ITEM_SIZE;
+            cost += 2 * interp.stack().len() * STACK_ITEM_SIZE;
         }
         if self.budget.record_memory {
-            let memory = interp.memory.context_memory().len();
+            let memory = interp.memory().len();
             if self.memory_dirty {
                 cost += memory;
             }
             cost += memory / STACK_ITEM_SIZE * MEMORY_STRUCT_LOG_WORD_SIZE;
         }
         if self.budget.record_returndata {
-            cost += interp.return_data.buffer().len();
+            cost += interp.return_data().len();
         }
         self.budget.usage.charge(cost);
 
-        let op = interp.bytecode.opcode();
-        self.current_op = op;
-        if self.budget.record_trace_addresses && op == opcode::SELFDESTRUCT {
-            // The journal counts the executing frame's checkpoint. Its depth therefore
-            // matches the SELFDESTRUCT trace's address, which extends the frame's address by one.
-            self.selfdestruct_address_depth = context.journal_ref().depth();
+        let opcode = interp.opcode();
+        self.current_op = opcode;
+        if self.budget.record_trace_addresses && opcode == op::SELFDESTRUCT {
+            // The SELFDESTRUCT trace's address extends the executing frame's address by one.
+            self.selfdestruct_address_depth = usize::from(interp.message().depth) + 1;
         }
         // mirrors the snapshot reuse in `TracingInspector::start_step`
-        self.memory_dirty =
-            revm::bytecode::opcode::OpCode::new(op).is_some_and(|op| op.modifies_memory());
+        self.memory_dirty = OpCode::new(opcode).is_some_and(|opcode| opcode.modifies_memory());
 
         if let Some(limit) = self.budget.usage.exceeded() {
-            *context.error() = Err(ContextError::Custom(trace_memory_limit_exceeded(limit)));
-            interp.halt(InstructionResult::FatalExternalError);
+            interp.fail(ExecutionError::Fatal(
+                trace_memory_limit_exceeded(limit).into(),
+            ));
         }
     }
 
-    fn step_end(&mut self, interp: &mut Interpreter, context: &mut CTX) {
+    fn step_end(&mut self, interp: &mut Interpreter<'_, '_, CitreaTypes>) {
         // A step that changed storage carries a copy of every slot of its contract seen so far
-        // into the struct log (`geth_call_traces`'s `contract_storage.clone()`), so the cost of
-        // one step grows with the number of storage ops before it. Mirrors the condition in
-        // `TracingInspector::fill_step_on_step_end`, which is the only thing that populates the
-        // map being copied.
-        if self.budget.record_storage && matches!(self.current_op, opcode::SLOAD | opcode::SSTORE) {
-            if let Some(JournalEntry::StorageChanged { address, key, .. }) =
-                context.journal_ref().journal().last()
+        // into the struct log, so the cost of one step grows with the number of storage ops
+        // before it.
+        if self.budget.record_storage && matches!(self.current_op, op::SLOAD | op::SSTORE) {
+            if let Some(JournalEntry::StorageChange { address, key, .. }) =
+                interp.host().state().journal().last()
             {
                 let slots = self.storage_slots.entry(*address).or_default();
                 slots.insert(*key);
@@ -306,10 +299,10 @@ where
             }
         }
 
-        self.inner.step_end(interp, context)
+        self.inner.step_end(interp)
     }
 
-    fn log_full(&mut self, interp: &mut Interpreter, context: &mut CTX, log: Log) {
+    fn log(&mut self, log: &Log, host: &mut Evm<'_, CitreaTypes>) {
         if self.budget.record_logs {
             // A call tracer with `withLog` keeps each log - its data and topics - in the frame for
             // the life of the trace, so a log flood would otherwise exceed the budget uncharged.
@@ -320,72 +313,92 @@ where
                     + log.data.topics().len() * STACK_ITEM_SIZE,
             );
         }
-        self.inner.log_full(interp, context, log)
+        self.inner.log(log, host)
     }
 
-    fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
-        self.charge_frame(inputs.input.len(), context.journal_ref().depth());
-        self.inner.call(context, inputs)
+    fn call(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, CitreaTypes>,
+        message: &mut Message<CitreaTypes>,
+    ) -> Option<MessageResult<CitreaTypes>> {
+        let input_len = interp.host().message_input(message).len();
+        self.charge_frame(input_len, usize::from(message.depth));
+        self.inner.call(interp, message)
     }
 
-    fn call_end(&mut self, context: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
+    fn call_end(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, CitreaTypes>,
+        message: &Message<CitreaTypes>,
+        result: &mut MessageResult<CitreaTypes>,
+    ) {
         if self.budget.record_frames {
-            self.charge(outcome.result.output.len());
+            self.charge(result.output.len());
         }
         // The tracer looks at the last step of the *parent* frame, which is now the call opcode
-        // itself, and the whole call family is in `OpCode::modifies_memory`. So the parent's next
-        // step allocates a fresh snapshot rather than reusing one, whatever this frame executed.
+        // itself, and the whole call family modifies memory. So the parent's next step allocates
+        // a fresh snapshot rather than reusing one, whatever this frame executed.
         self.memory_dirty = true;
-        self.inner.call_end(context, inputs, outcome)
+        self.inner.call_end(interp, message, result)
     }
 
-    fn create(&mut self, context: &mut CTX, inputs: &mut CreateInputs) -> Option<CreateOutcome> {
-        self.charge_frame(inputs.init_code().len(), context.journal_ref().depth());
-        self.inner.create(context, inputs)
+    fn create(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, CitreaTypes>,
+        message: &mut Message<CitreaTypes>,
+    ) -> Option<MessageResult<CitreaTypes>> {
+        let input_len = interp.host().message_input(message).len();
+        self.charge_frame(input_len, usize::from(message.depth));
+        self.inner.create(interp, message)
     }
 
     fn create_end(
         &mut self,
-        context: &mut CTX,
-        inputs: &CreateInputs,
-        outcome: &mut CreateOutcome,
+        interp: &mut Interpreter<'_, '_, CitreaTypes>,
+        message: &Message<CitreaTypes>,
+        result: &mut MessageResult<CitreaTypes>,
     ) {
         if self.budget.record_frames {
-            self.charge(outcome.result.output.len());
+            self.charge(result.output.len());
         }
-        // unlike the call family, `CREATE` and `CREATE2` are not in `OpCode::modifies_memory`, so
-        // the parent's next step reuses the snapshot taken before the create
+        // unlike the call family, `CREATE` and `CREATE2` do not modify memory, so the parent's
+        // next step reuses the snapshot taken before the create
         self.memory_dirty = false;
-        self.inner.create_end(context, inputs, outcome)
+        self.inner.create_end(interp, message, result)
     }
 
-    fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
+    fn selfdestruct(
+        &mut self,
+        contract: &Address,
+        target: &Address,
+        value: &U256,
+        host: &mut Evm<'_, CitreaTypes>,
+    ) {
         if self.budget.record_trace_addresses {
             self.charge(self.selfdestruct_address_depth * std::mem::size_of::<usize>());
         }
-        self.inner.selfdestruct(contract, target, value)
+        self.inner.selfdestruct(contract, target, value, host)
     }
 }
 
 impl<I> TraceMemoryLimiter<'_, I> {
     /// Charges `bytes` without checking the budget. Only [`Inspector::step`] can check it, because
-    /// aborting needs an interpreter to halt; the overshoot is bounded by a single frame since
+    /// aborting needs an interpreter to fail; the overshoot is bounded by a single frame since
     /// every frame is entered and left from a step of its parent.
     fn charge(&mut self, bytes: usize) {
         self.budget.usage.charge(bytes);
     }
 
     /// Charges the trace node a tracer retains for a call frame, along with the `input_len` bytes of
-    /// call data it keeps a reference to. A call sourcing its input from memory allocates a fresh
-    /// copy of it (`Bytes::copy_from_slice` in revm's call helpers) that stays alive for as long as
-    /// the trace does, which is what lets a loop of large calls exhaust memory in frames alone.
+    /// call data it keeps a copy of for as long as the trace lives, which is what lets a loop of
+    /// large calls exhaust memory in frames alone.
     fn charge_frame(&mut self, input_len: usize, depth: usize) {
         if self.budget.record_frames {
             self.charge(std::mem::size_of::<CallTraceNode>() + input_len);
         }
         if self.budget.record_trace_addresses {
-            // At frame entry, the journal counts the frame's ancestors. Charge for that
-            // depth even when the flat-call formatter will omit the frame.
+            // A frame's depth counts its ancestors. Charge for that depth even when the
+            // flat-call formatter will omit the frame.
             self.charge(depth * std::mem::size_of::<usize>());
         }
         // a new frame has its own memory, so its first step allocates a snapshot

@@ -8,12 +8,17 @@ pub(crate) mod conversions;
 pub(crate) mod db;
 mod db_commit;
 pub(crate) mod db_init;
+/// Block and chain environments
+pub mod env;
 pub(crate) mod executor;
 pub(crate) mod handler;
+pub(crate) mod l1_fee;
 /// Precompiles for Citrea
 pub mod precompiles;
 pub(crate) mod primitive_types;
-mod revm21_compat;
+#[cfg(feature = "native")]
+pub(crate) mod rpc_exec;
+pub(crate) mod state_writes;
 /// Offchain storage format of contract code
 pub mod stored_bytecode;
 /// System contracts used for system transactions

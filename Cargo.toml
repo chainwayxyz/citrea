@@ -82,6 +82,7 @@ itertools = { version = "0.15.0", default-features = false }
 jmt = { git = "https://github.com/chainwayxyz/jmt.git", rev = "789491939c3ab5c5fe3f0c50fcd0262d138c92bd" }
 jsonrpsee = { version = "=0.26.0", features = ["jsonrpsee-types"] }
 k256 = { version = "0.13.4" }
+p256 = { version = "0.13.2", default-features = false }
 lru = "0.19.0"
 hex = { version = "0.4.3", default-features = false, features = ["alloc", "serde"] }
 log-panics = { version = "2", features = ["with-backtrace"] }
@@ -123,53 +124,68 @@ sp1-zkvm = { version = "=6.10.0", features = ["verify"] }
 sp1-verifier = { version = "=6.10.0", default-features = false }
 
 # EVM dependencies
-revm-inspectors = { version = "=0.44.3", default-features = false }
-reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
+# reth v2.11.0 is the latest reth release. It runs on evm2 and needs rustc 1.96, the same as the
+# SP1 guest toolchain. It pins evm2 and reth-core to git revisions; the patches at the bottom of
+# this file mirror reth's own so every crate resolves to the same revision.
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false }
+evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false }
+reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
 reth-primitives-traits = { version = "=0.8.2", default-features = false }
-reth-chainspec = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-chain-state = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-execution-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
-reth-rpc-eth-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false, features = ["js-tracer"] }
-reth-rpc-eth-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-rpc-server-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-rpc-types-compat = { package = "reth-rpc-convert", git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-node-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-provider = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-tasks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-db = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-trie = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-rpc = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
-reth-stages = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false }
+reth-chainspec = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
+reth-chain-state = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
+reth-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
+reth-execution-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
+reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
+reth-rpc-eth-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false, features = ["js-tracer"] }
+reth-rpc-eth-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
+reth-rpc-server-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
+reth-rpc-types-compat = { package = "reth-rpc-convert", git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
+reth-node-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
+reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
+reth-provider = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
+reth-tasks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
+reth-db = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
+reth-trie = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
+reth-rpc = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
+reth-stages = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", default-features = false }
 
-revm = { version = "=43.0.3", features = ["serde", "bn"], default-features = false }
-revm-primitives = { version = "=43.0.0", default-features = false }
-revm-bytecode = { version = "=43.0.0", default-features = false }
-alloy-genesis = { version = "=2.5.0", default-features = false }
-# Pin alloy-trie because reth 2.8.1 constructs HashBuilder without the field added in 0.9.9.
-alloy-trie = { version = "=0.9.8", default-features = false }
+alloy-genesis = { version = "=2.7.0", default-features = false }
+alloy-trie = { version = "=0.9.9", default-features = false }
 alloy-rlp = { version = "0.3.10", default-features = false }
-alloy-rpc-types = { version = "=2.5.0", features = ["eth"], default-features = false }
-alloy-rpc-types-eth = { version = "=2.5.0", default-features = false }
-alloy-rpc-types-trace = { version = "=2.5.0", default-features = false }
-alloy-rpc-types-txpool = { version = "=2.5.0", default-features = false }
+alloy-rpc-types = { version = "=2.7.0", features = ["eth"], default-features = false }
+alloy-rpc-types-eth = { version = "=2.7.0", default-features = false }
+alloy-rpc-types-trace = { version = "=2.7.0", default-features = false }
+alloy-rpc-types-txpool = { version = "=2.7.0", default-features = false }
 # Keep older alloy versions in the light-client guest lockfiles to preserve the pinned ELFs.
-alloy-primitives = { version = ">=0.8.26, <=1.6.1", default-features = false, features = ["serde", "tiny-keccak", "k256"] }
-alloy-serde = { version = "=2.5.0", default-features = false }
-alloy-sol-types = { version = "=1.6.1", default-features = false, features = ["json"] }
-alloy = { version = "=2.5.0", default-features = false }
-alloy-eips = { version = ">=0.13.0, <=2.5.0", default-features = false }
-alloy-consensus = { version = "=2.5.0", default-features = false, features = ["serde", "serde-bincode-compat"] }
-alloy-network = { version = "=2.5.0", default-features = false }
-alloy-signer = { version = "=2.5.0", default-features = false }
-alloy-signer-local = { version = "=2.5.0", default-features = false }
+# The alloy-eips range also admits alloy-eips 1.x, which sp1-sdk pulls in. After any
+# `cargo update`, check that the citrea crates in Cargo.lock still use alloy-eips 2.x.
+alloy-primitives = { version = ">=0.8.26, <=1.7.3", default-features = false, features = ["serde", "tiny-keccak", "k256"] }
+alloy-serde = { version = "=2.7.0", default-features = false }
+alloy-sol-types = { version = "=1.7.3", default-features = false, features = ["json"] }
+alloy = { version = "=2.7.0", default-features = false }
+alloy-eips = { version = ">=0.13.0, <=2.7.0", default-features = false }
+alloy-consensus = { version = "=2.7.0", default-features = false, features = ["serde", "serde-bincode-compat"] }
+alloy-network = { version = "=2.7.0", default-features = false }
+alloy-signer = { version = "=2.7.0", default-features = false }
+alloy-signer-local = { version = "=2.7.0", default-features = false }
 
 citrea-e2e = { git = "https://github.com/chainwayxyz/citrea-e2e", rev = "d3789e3" }
 
 [patch.crates-io]
 bitcoincore-rpc = { version = "0.18.0", git = "https://github.com/chainwayxyz/rust-bitcoincore-rpc.git", rev = "a6e011a" }
+# reth-core at the revision reth v2.11.0 patches in (its reth-primitives-traits is built on evm2).
+reth-codecs = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-codecs-derive = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-primitives-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-rpc-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-zstd-compressors = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+
+# Same as reth v2.11.0: route every alloy-rs/evm2 revision (reth-core asks for an older one) to the
+# revision reth pins. Cargo rejects a patch from the same source, so it goes through evm2's
+# pre-transfer URL.
+[patch."https://github.com/alloy-rs/evm2"]
+evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+evm2-inspectors = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
 
 [profile.release]
 opt-level = 3

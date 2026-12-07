@@ -3,15 +3,20 @@
 //! Node databases and batch-proof witnesses store `Evm::offchain_code` values in the BCS layout
 //! of revm 21's `Bytecode`. The layout includes legacy code with 33 zero bytes of padding and a
 //! jump table spanning the padded code, an unused EOF variant, and EIP-7702 delegation values.
-//! `StoredBytecode` defines that layout independently of revm so upgrades keep existing
+//! `StoredBytecode` defines that layout independently of the EVM so upgrades keep existing
 //! databases and witnesses readable.
 //!
 //! The golden vectors in `tests/encoding_golden.json` pin the encoding.
 
 use alloy_primitives::{Address, Bytes};
-use revm::bytecode::eip7702::{EIP7702_MAGIC_BYTES, EIP7702_VERSION};
-use revm::bytecode::{Bytecode, JumpTable};
+use evm2::bytecode::Bytecode;
 use serde::{Deserialize, Serialize};
+
+/// First two bytes of an EIP-7702 delegation designator.
+const EIP7702_MAGIC_BYTES: &[u8] = &[0xef, 0x01];
+
+/// Version byte of an EIP-7702 delegation designator.
+const EIP7702_VERSION: u8 = 0;
 
 /// Number of zero bytes appended to legacy code.
 const LEGACY_PADDING: usize = 33;
@@ -91,7 +96,7 @@ impl StoredBytecode {
         padded.extend_from_slice(original);
         padded.resize(len + LEGACY_PADDING, 0);
 
-        // revm analyzes the unpadded code. The zero padding adds no jump destinations.
+        // The EVM analyzes the unpadded code. The zero padding adds no jump destinations.
         let bits = len + LEGACY_PADDING;
         let mut data = vec![0u8; bits.div_ceil(8)];
         if let Some(table) = code.legacy_jump_table() {
@@ -127,12 +132,13 @@ impl StoredBytecode {
         }
     }
 
-    /// Rebuilds runtime code from a stored value without re-analysing it.
+    /// Rebuilds runtime code from a stored value.
     ///
     /// Use values with the layout produced by [`Self::from_runtime`]. This conversion checks
-    /// the padding and jump table layout for memory safety. Before converting values read from
-    /// storage, `verify_code` checks the code hash and analyzes the bytecode again to verify
-    /// the jump destinations.
+    /// the padding and jump table layout. The EVM analyzes jump destinations from the code
+    /// itself, so the stored jump table is not trusted here; before converting values read from
+    /// storage, `verify_code` checks the code hash and that the stored jump table matches the
+    /// analysis.
     pub fn to_runtime(&self) -> Result<Bytecode, MalformedBytecode> {
         match self {
             Self::LegacyAnalyzed(legacy) => {
@@ -151,11 +157,7 @@ impl StoredBytecode {
                 if len == 0 {
                     return Ok(Bytecode::new());
                 }
-                let jump_table = JumpTable::from_slice(&table.data, bits);
-                // SAFETY: the code is followed by 33 zero bytes, which covers the longest
-                // immediate revm can read past the end of the code (a trailing PUSH32) plus a
-                // final STOP, and the jump table covers every byte of `bytecode`.
-                Ok(unsafe { Bytecode::new_analyzed(legacy.bytecode.clone(), len, jump_table) })
+                Ok(Bytecode::new_legacy(legacy.bytecode.slice(..len)))
             }
             Self::Eof(never) => match *never {},
             Self::Eip7702(eip7702) => {
@@ -208,7 +210,7 @@ impl StoredBytecode {
 
 #[cfg(test)]
 mod tests {
-    use revm::bytecode::opcode::{JUMPDEST, PUSH1, PUSH32, STOP};
+    use evm2::interpreter::op::{JUMPDEST, PUSH1, PUSH32, STOP};
 
     use super::*;
 

@@ -4,12 +4,11 @@ use std::str::FromStr;
 use alloy_eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M;
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::map::AddressMap;
-use alloy_primitives::{Address, Bytes, TxKind, B256};
+use alloy_primitives::{Address, Bytes, TxKind, B256, U256};
 use alloy_rpc_types::state::AccountOverride;
 use alloy_rpc_types::{BlockId, BlockOverrides, TransactionInput, TransactionRequest};
 use jsonrpsee::core::RpcResult;
 use reth_rpc_eth_types::RpcInvalidTransactionError;
-use revm::primitives::U256;
 use sov_db::ledger_db::LedgerDB;
 use sov_modules_api::default_context::DefaultContext;
 use sov_modules_api::hooks::HookL2BlockInfo;
@@ -296,9 +295,16 @@ fn test_eip1559_fields_call() {
         Some(u128::MAX),
         Some(u128::MAX),
     );
-    assert_eq!(
-        high_fee_result,
-        Err(RpcInvalidTransactionError::GasUintOverflow.into())
+    // revm rejected `gas_limit * max_fee_per_gas` overflowing u128 as a gas overflow. evm2
+    // computes the upfront cost in U256, so the caller just cannot afford it, as in reth
+    // v2.11.0.
+    let error = high_fee_result.unwrap_err();
+    assert_eq!(error.code(), -32003);
+    assert!(
+        error
+            .message()
+            .starts_with("insufficient funds for gas * price + value"),
+        "{error:?}"
     );
 
     let low_max_fee_result = eth_call_eip1559(

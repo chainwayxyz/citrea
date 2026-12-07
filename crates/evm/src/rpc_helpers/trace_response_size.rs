@@ -8,15 +8,12 @@ use alloy_rpc_types_trace::geth::{
     AccountState, GethDebugBuiltInTracerType, GethDebugTracerType, PreStateConfig, PreStateFrame,
     PreStateMode,
 };
-use reth_rpc_eth_api::FromEthApiError;
+use evm2::evm::{DynDatabase, PendingState};
+use evm2_inspectors::tracing::types::CallTraceNode;
+use evm2_inspectors::tracing::TracingInspectorConfig;
 use reth_rpc_eth_types::error::{EthApiError, EthResult};
-use revm::state::EvmState;
-use revm::DatabaseRef;
-use revm_inspectors::tracing::types::CallTraceNode;
-use revm_inspectors::tracing::TracingInspectorConfig;
 
 use super::trace_limit::TraceMemoryUsage;
-use crate::evm::db::DBError;
 
 /// Estimated memory overhead per `BTreeMap` entry for child pointers and unused slots.
 /// The estimate excludes the key and value, which callers count separately.
@@ -36,42 +33,45 @@ fn account_state_size(account: &AccountState) -> usize {
 
 /// Builds the default prestate response, including entries for empty accounts.
 /// Checks the memory budget for each account before allocating its storage map.
+///
+/// `state` holds every account and storage slot the transaction loaded, with their values from
+/// before the transaction.
 pub(crate) fn default_prestate(
-    state: &EvmState,
+    state: &PendingState,
     config: &PreStateConfig,
-    db: &impl DatabaseRef<Error = DBError>,
+    db: &mut dyn DynDatabase,
     usage: &TraceMemoryUsage,
 ) -> EthResult<PreStateFrame> {
     let mut frame = PreStateMode::default();
-    for (&address, changed) in state {
-        let original = db
-            .basic_ref(address)
-            .map_err(EthApiError::from_eth_err)?
-            .unwrap_or_default();
-        let code = if config.code_enabled() && original.code_hash != KECCAK256_EMPTY {
-            original
-                .code
-                .or_else(|| db.code_by_hash_ref(original.code_hash).ok())
+    for changes in state.account_changes() {
+        let (nonce, balance, code_hash, code) = changes
+            .original
+            .map_or((0, Default::default(), KECCAK256_EMPTY, None), |info| {
+                (info.nonce, info.balance, info.code_hash, info.code.clone())
+            });
+        let code = if config.code_enabled() && code_hash != KECCAK256_EMPTY {
+            code.or_else(|| db.get_code_by_hash(&code_hash).ok())
                 .map(|code| code.original_bytes())
         } else {
             None
         };
-        let mut entry = AccountState::from_account_info(original.nonce, original.balance, code);
+        let mut entry = AccountState::from_account_info(nonce, balance, code);
         let storage_size = if config.storage_enabled() {
-            changed.storage.len() * STORAGE_ENTRY_SIZE
+            changes.storage.slots.len() * STORAGE_ENTRY_SIZE
         } else {
             0
         };
         charge_response(account_state_size(&entry) + storage_size, usage)?;
         if config.storage_enabled() {
             entry.storage.extend(
-                changed
+                changes
                     .storage
+                    .slots
                     .iter()
-                    .map(|(&key, slot)| (B256::from(key), B256::from(slot.original_value))),
+                    .map(|(&key, slot)| (B256::from(key), B256::from(slot.value.original))),
             );
         }
-        frame.0.insert(address, entry);
+        frame.0.insert(changes.address, entry);
     }
     Ok(PreStateFrame::Default(frame))
 }
@@ -120,7 +120,7 @@ pub(crate) fn flat_call_retained_bytes(nodes: &[CallTraceNode]) -> usize {
 }
 
 /// Merges the recording options of the tracers that share a tracing inspector in
-/// [`MuxInspector`](revm_inspectors::tracing::MuxInspector). Returns [`None`] when the
+/// [`MuxInspector`](evm2_inspectors::tracing::MuxInspector), the same way it merges them. Returns [`None`] when the
 /// configuration requests only the four-byte tracer, which runs without a shared
 /// tracing inspector.
 ///
@@ -148,12 +148,10 @@ pub(crate) fn mux_tracing_config(config: &MuxConfig) -> Option<TracingInspectorC
                     ));
                 }
             }
-            GethDebugBuiltInTracerType::FlatCallTracer => {
-                if let Ok(flat_call_config) = tracer_config.into_flat_call_config() {
-                    merged.merge(TracingInspectorConfig::from_flat_call_config(
-                        &flat_call_config,
-                    ));
-                }
+            GethDebugBuiltInTracerType::FlatCallTracer
+                if tracer_config.into_flat_call_config().is_ok() =>
+            {
+                merged.merge(TracingInspectorConfig::default_parity());
             }
             _ => {}
         }

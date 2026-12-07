@@ -25,19 +25,15 @@ use alloy_rpc_types_trace::geth::{
 use alloy_serde::{OtherFields, WithOtherFields};
 use citrea_primitives::basefee::calculate_next_block_base_fee;
 use citrea_primitives::forks::fork_from_block_number;
+use evm2::interpreter::InstrStop;
+use evm2::registry::HandlerError;
+use evm2_inspectors::access_list::AccessListInspector;
 use jsonrpsee::core::RpcResult;
 use reth_ethereum_primitives::TransactionSigned;
 use reth_primitives_traits::{Recovered, SealedHeader};
 use reth_provider::ProviderError;
 use reth_rpc::eth::filter::EthFilterError;
 use reth_rpc_eth_types::error::{EthApiError, EthResult, RevertError, RpcInvalidTransactionError};
-use revm::context::result::{EVMError, ExecutionResult, HaltReason, InvalidTransaction};
-use revm::context::{BlockEnv, Cfg, CfgEnv, TransactTo};
-use revm::context_interface::block::BlobExcessGasAndPrice;
-use revm::primitives::hardfork::SpecId;
-use revm::{Database, DatabaseCommit};
-use revm_inspectors::access_list::AccessListInspector;
-use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use serde::{Deserialize, Serialize};
 use sov_db::ledger_db::NodeLedgerOps;
 use sov_db::schema::types::L2HeightStatus;
@@ -47,13 +43,15 @@ use sov_modules_api::prelude::*;
 use sov_modules_api::{SpecId as CitreaSpecId, WorkingSet};
 
 use crate::call::get_cfg_env;
-use crate::conversions::{create_tx_env, sealed_block_to_block_env};
+use crate::conversions::sealed_block_to_block_env;
 use crate::evm::call::{create_txn_env, prepare_call_env};
 use crate::evm::db::EvmDb;
+use crate::evm::env::{BlobExcessGasAndPrice, BlockEnv, CfgEnv, SpecId};
+use crate::evm::l1_fee::diff_size_send_eth_eoa;
 use crate::evm::primitive_types::{
     CitreaReceiptWithBloom, SealedBlock, TransactionSignedAndRecovered,
 };
-use crate::handler::{diff_size_send_eth_eoa, TxInfo};
+use crate::evm::rpc_exec::{ExecutionResult, TxEnv};
 use crate::rpc_helpers::*;
 use crate::{citrea_spec_id_to_evm_spec_id, Evm, EvmChainConfig, RpcGasCap};
 /// Gas per transaction not creating a contract.
@@ -762,12 +760,11 @@ impl<C: sov_modules_api::Context> Evm<C> {
             apply_state_overrides(state_overrides, &mut evm_db)?;
         }
         let account = evm_db
-            .basic(request.from.unwrap_or_default())
-            .map_err(EthApiError::from)?
+            .basic(&request.from.unwrap_or_default())
             .unwrap_or_default();
         let cap_to_balance = account.balance;
         let nonce = account.nonce;
-        let chain_id = cfg_env.chain_id();
+        let chain_id = cfg_env.chain_id;
 
         let tx_env = prepare_call_env(
             &block_env,
@@ -784,7 +781,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         ) {
             Ok((result, _)) => result.result,
             Err(err) => {
-                return Err(EthApiError::from(err).into());
+                return Err(to_eth_api_error(err).into());
             }
         };
 
@@ -886,13 +883,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
         }
 
         let from = request.from.unwrap_or_default();
-        let account = evm_db
-            .basic(from)
-            .map_err(EthApiError::from)?
-            .unwrap_or_default();
+        let account = evm_db.basic(&from).unwrap_or_default();
 
         let nonce = request.nonce.unwrap_or(account.nonce);
-        let chain_id = cfg_env.chain_id();
+        let chain_id = cfg_env.chain_id;
 
         let tx_env = create_txn_env(
             &block_env,
@@ -917,12 +911,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
             /* l1_fee_rate */ 0,
             &mut inspector,
         )
-        .map_err(EthApiError::from)?;
+        .map_err(to_eth_api_error)?;
 
         match result.result {
             ExecutionResult::Halt { reason, .. } => Err(match reason {
-                HaltReason::NonceOverflow => RpcInvalidTransactionError::NonceMaxValue,
-                halt => RpcInvalidTransactionError::EvmHalt(halt),
+                InstrStop::NonceOverflow => RpcInvalidTransactionError::NonceMaxValue,
+                halt => RpcInvalidTransactionError::EvmHalt(format!("{halt:?}")),
             }),
             ExecutionResult::Revert { output, .. } => {
                 Err(RpcInvalidTransactionError::Revert(RevertError::new(output)))
@@ -1150,9 +1144,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         }
 
         let account: crate::AccountInfo = evm_db
-            .basic(request.from.unwrap_or_default())
-            .map_err(EthApiError::from)?
-            .map(|acc| acc.into())
+            .basic(&request.from.unwrap_or_default())
             .unwrap_or_default();
         // Disabled because eth_estimateGas is sometimes used with eoa senders
         // See <https://github.com/paradigmxyz/reth/issues/1959>
@@ -1181,7 +1173,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         };
 
         let nonce = request.nonce.unwrap_or(account.nonce);
-        let chain_id = cfg_env.chain_id();
+        let chain_id = cfg_env.chain_id;
 
         // create tx env; eth_estimateGas stays bounded by the block gas limit, not the RPC gas cap
         let mut tx_env = create_txn_env(
@@ -1195,13 +1187,9 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         // if the request is a simple transfer we can optimize
         if tx_env.data.is_empty() {
-            if let TransactTo::Call(to) = tx_env.kind {
+            if let Call(to) = tx_env.kind {
                 // Fetch recipient account info from evm_db after overrides are applied
-                let to_account: crate::AccountInfo = evm_db
-                    .basic(to)
-                    .map_err(EthApiError::from)?
-                    .map(|acc| acc.into())
-                    .unwrap_or_default();
+                let to_account: crate::AccountInfo = evm_db.basic(&to).unwrap_or_default();
                 if to_account.code_hash.is_none() {
                     // If the tx is a simple transfer (call to an account with no code) we can
                     // shortcircuit But simply returning
@@ -1274,8 +1262,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         // Exceptional case: init used too much gas, we need to increase the gas limit and try
         // again
-        if let Err(EVMError::Transaction(InvalidTransaction::CallerGasLimitMoreThanBlock)) = result
-        {
+        if let Err(HandlerError::GasLimitMoreThanBlock { .. }) = result {
             // if price or limit was included in the request then we can execute the request
             // again with the block's gas limit to check if revert is gas related or not
             if request_gas_limit.is_some() || request_gas_price.is_some() {
@@ -1292,10 +1279,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 )
                 .into());
             }
-        } else if let Err(EVMError::Transaction(
-            InvalidTransaction::CallGasCostMoreThanGasLimit { .. },
-        )) = result
-        {
+        } else if let Err(HandlerError::IntrinsicGasTooLow { .. }) = result {
             // This failed because the configured gas cost of the tx was lower than what
             // actually consumed by the tx This can happen if the
             // request provided fee values manually and the resulting gas cost exceeds the
@@ -1338,7 +1322,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     };
                 }
             },
-            Err(err) => return Err(EthApiError::from(err).into()),
+            Err(err) => return Err(to_eth_api_error(err).into()),
         };
 
         // at this point we know the call succeeded but want to find the _best_ (lowest) gas the
@@ -1376,7 +1360,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             );
             let (curr_result, tx_info) = match curr_result {
                 Ok(result) => result,
-                Err(err) => return Err(EthApiError::from(err).into()),
+                Err(err) => return Err(to_eth_api_error(err).into()),
             };
             update_estimated_gas_range(
                 curr_result.result,
@@ -1423,21 +1407,16 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
             // Exceptional case: init used too much gas, we need to increase the gas limit and try
             // again
-            if let Err(EVMError::Transaction(InvalidTransaction::CallerGasLimitMoreThanBlock)) =
-                result
-            {
+            if let Err(HandlerError::GasLimitMoreThanBlock { .. }) = result {
                 // gas too high, decrease the highest gas limit
                 highest_gas_limit = mid_gas_limit;
-            } else if let Err(EVMError::Transaction(
-                InvalidTransaction::CallGasCostMoreThanGasLimit { .. },
-            )) = result
-            {
+            } else if let Err(HandlerError::IntrinsicGasTooLow { .. }) = result {
                 // gas was too low, increase the lowest gas limit
                 lowest_gas_limit = mid_gas_limit;
             } else {
                 let (result, tx_info) = match result {
                     Ok(result) => result,
-                    Err(err) => return Err(EthApiError::from(err).into()),
+                    Err(err) => return Err(to_eth_api_error(err).into()),
                 };
 
                 update_estimated_gas_range(
@@ -1597,7 +1576,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     opts.clone().unwrap_or_default(),
                     cfg_env.clone(),
                     block_env.clone(),
-                    create_tx_env(&tx),
+                    TxEnv::from_signed(&tx),
                     tx.hash(),
                     &mut evm_db,
                     l1_fee_rate,
@@ -1613,10 +1592,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     evm_db,
                     cfg_env.clone(),
                     block_env.clone(),
-                    create_tx_env(&tx),
+                    TxEnv::from_signed(&tx),
                     l1_fee_rate,
                 )
-                .map_err(EthApiError::from)?;
+                .map_err(to_eth_api_error)?;
                 result_and_state.state
             };
 
@@ -1627,7 +1606,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             if transactions.peek().is_some() {
                 // apply this transaction's state changes before running the next one
                 let mut evm_db = self.get_db(working_set, citrea_spec_id);
-                evm_db.commit(state_changes);
+                evm_db.commit(&state_changes);
             }
         }
         Ok(traces)
@@ -1745,13 +1724,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
         }
 
         let from = request.from.unwrap_or_default();
-        let account = evm_db
-            .basic(from)
-            .map_err(EthApiError::from)?
-            .unwrap_or_default();
+        let account = evm_db.basic(&from).unwrap_or_default();
 
         let nonce = request.nonce.unwrap_or(account.nonce);
-        let chain_id = cfg_env.chain_id();
+        let chain_id = cfg_env.chain_id;
 
         // create tx env
         let tx_env = prepare_call_env(
@@ -2318,7 +2294,7 @@ fn ensure_call_success(result: ExecutionResult) -> EthResult<Bytes> {
 
 fn map_out_of_gas_err<C: sov_modules_api::Context>(
     block_env: BlockEnv,
-    mut tx_env: revm::context::TxEnv,
+    mut tx_env: TxEnv,
     cfg_env: CfgEnv,
     db: EvmDb<'_, C>,
     inspect_l1_fee_rate: u128,
@@ -2338,10 +2314,10 @@ fn map_out_of_gas_err<C: sov_modules_api::Context>(
                 RpcInvalidTransactionError::Revert(RevertError::new(output)).into()
             }
             ExecutionResult::Halt { reason, .. } => {
-                RpcInvalidTransactionError::EvmHalt(reason).into()
+                RpcInvalidTransactionError::EvmHalt(format!("{reason:?}")).into()
             }
         },
-        Err(err) => EthApiError::from(err),
+        Err(err) => to_eth_api_error(err),
     }
 }
 
@@ -2375,7 +2351,13 @@ fn update_estimated_gas_range(
         }
         ExecutionResult::Halt { reason, .. } => {
             match reason {
-                HaltReason::OutOfGas(_) | HaltReason::InvalidFEOpcode => {
+                InstrStop::OutOfGas
+                | InstrStop::MemoryOOG
+                | InstrStop::MemoryLimitOOG
+                | InstrStop::PrecompileOOG
+                | InstrStop::InvalidOperandOOG
+                | InstrStop::ReentrancySentryOOG
+                | InstrStop::InvalidFEOpcode => {
                     // either out of gas or invalid opcode can be thrown dynamically if
                     // gasLeft is too low, so we treat this as `out of gas`, we know this
                     // call succeeds with a higher gaslimit. common usage of invalid opcode in openzeppelin <https://github.com/OpenZeppelin/openzeppelin-contracts/blob/94697be8a3f0dfcd95dfb13ffbd39b5973f5c65d/contracts/metatx/ERC2771Forwarder.sol#L360-L367>
@@ -2386,7 +2368,7 @@ fn update_estimated_gas_range(
                 err => {
                     // these should be unreachable because we know the transaction succeeds,
                     // but we consider these cases an error
-                    return Err(RpcInvalidTransactionError::EvmHalt(err).into());
+                    return Err(RpcInvalidTransactionError::EvmHalt(format!("{err:?}")).into());
                 }
             }
         }
@@ -2449,7 +2431,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         cfg_env.disable_nonce_check = true;
         cfg_env.disable_eip3607 = true;
 
-        let mut tx_env = create_tx_env(tx);
+        let mut tx_env = TxEnv::from_signed(tx);
         // Never let the simulation claim more gas than a block can hold.
         tx_env.gas_limit = tx_env.gas_limit.min(block_env.gas_limit);
 
@@ -2458,15 +2440,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let block_gas_limit = U64::from(block_env.gas_limit);
 
         let evm_db = self.get_db(working_set, citrea_spec_id);
-        let (result_and_state, tx_info) = inspect_with_citrea_handler(
-            evm_db,
-            cfg_env,
-            block_env,
-            tx_env,
-            0, // l1_fee_rate = 0; real fee recovered below
-            TracingInspector::new(TracingInspectorConfig::none()),
+        let (result_and_state, tx_info) = execute_with_citrea_handler(
+            evm_db, cfg_env, block_env, tx_env, 0, // l1_fee_rate = 0; real fee recovered below
         )
-        .map_err(EthApiError::from)?;
+        .map_err(to_eth_api_error)?;
 
         let l1_diff_size = tx_info.l1_diff_size;
         let l1_fee = U256::from(l1_fee_rate).saturating_mul(U256::from(l1_diff_size));

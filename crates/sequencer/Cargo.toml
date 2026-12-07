@@ -56,7 +56,7 @@ reth-rpc-types-compat = { workspace = true }
 reth-tasks = { workspace = true }
 reth-transaction-pool = { workspace = true }
 reth-trie = { workspace = true }
-revm = { workspace = true }
+evm2 = { workspace = true, features = ["block"] }
 
 # Sovereign SDK deps
 sov-accounts = { path = "../sovereign-sdk/module-system/module-implementations/sov-accounts", default-features = false }

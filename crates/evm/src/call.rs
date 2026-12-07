@@ -1,17 +1,13 @@
-use core::panic;
-
 use alloy_consensus::TxReceipt;
 use reth_ethereum_primitives::TransactionSigned;
 use reth_primitives_traits::Recovered;
-use revm::context::CfgEnv;
-use revm::primitives::hardfork::SpecId;
 use sov_modules_api::prelude::*;
 use sov_modules_api::{CallResponse, L2BlockModuleCallError, WorkingSet};
 
 use crate::conversions::ConversionError;
 use crate::evm::db::EvmDb;
+use crate::evm::env::{CfgEnv, SpecId};
 use crate::evm::executor::{self};
-use crate::evm::handler::{CitreaChain, CitreaChainExt};
 use crate::evm::primitive_types::{CitreaReceiptWithBloom, TransactionSignedAndRecovered};
 use crate::evm::{EvmChainConfig, RlpEvmTransaction};
 use crate::{citrea_spec_id_to_evm_spec_id, Evm, PendingTransaction};
@@ -116,7 +112,6 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let cfg_env = get_cfg_env(cfg, active_evm_spec);
 
         let l1_fee_rate = context.l1_fee_rate();
-        let mut citrea_handler_ext = CitreaChain::new(l1_fee_rate);
 
         let block_number = self.block_env.number.to::<u64>();
         let mut cumulative_gas_used = 0;
@@ -141,10 +136,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let results = executor::execute_multiple_tx(
             evm_db,
-            self.block_env.clone(),
+            &self.block_env,
             &users_txs,
-            cfg_env,
-            &mut citrea_handler_ext,
+            &cfg_env,
+            l1_fee_rate,
             cumulative_gas_used,
             context.slot_height(),
             &mut should_be_end_of_sys_txs,
@@ -158,14 +153,11 @@ impl<C: sov_modules_api::Context> Evm<C> {
         for (evm_tx_recovered, result) in users_txs.into_iter().zip(results) {
             let gas_used = result.tx_gas_used();
             cumulative_gas_used += gas_used;
-            let tx_hash = evm_tx_recovered.hash();
-            let tx_info = citrea_handler_ext
-                .get_tx_info(tx_hash)
-                .unwrap_or_else(|| panic!("evm: Could not get associated info for tx: {tx_hash}"));
 
             let success = result.is_success();
+            let l1_diff_size = result.ext.l1_diff_size;
 
-            let logs = result.into_logs();
+            let logs = result.logs;
             let logs_len = logs.len() as u64;
 
             let receipt = CitreaReceiptWithBloom {
@@ -178,7 +170,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 .into(),
                 gas_used,
                 log_index_start,
-                l1_diff_size: tx_info.l1_diff_size,
+                l1_diff_size,
             };
 
             log_index_start += logs_len;
@@ -206,12 +198,5 @@ pub(crate) fn get_cfg_env(cfg: EvmChainConfig, spec_id: SpecId) -> CfgEnv {
     let mut cfg_env = CfgEnv::new_with_spec(spec_id);
     cfg_env.chain_id = cfg.chain_id;
     cfg_env.limit_contract_code_size = cfg.limit_contract_code_size;
-    // reth's RPC crates enable revm's memory limit in native builds. Disable that cap so
-    // native execution follows the same rule as the circuit, where revm limits memory growth
-    // by charging gas before it allocates.
-    #[cfg(feature = "native")]
-    {
-        cfg_env.memory_limit = u64::MAX;
-    }
     cfg_env
 }

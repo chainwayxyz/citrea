@@ -2,14 +2,14 @@
 
 use std::cmp::min;
 
-use alloy_consensus::transaction::Either;
 use alloy_consensus::TxType;
 use alloy_primitives::U256;
 use alloy_rpc_types::TransactionRequest;
 use reth_rpc_eth_types::error::{EthResult, RpcInvalidTransactionError};
 use reth_rpc_types_compat::{CallFees, EthTxEnvError};
-use revm::context::{BlockEnv, CfgEnv, TxEnv};
 
+use super::env::{BlockEnv, CfgEnv};
+use super::rpc_exec::TxEnv;
 use crate::caller_gas_allowance;
 
 pub(crate) fn create_txn_env(
@@ -131,17 +131,7 @@ pub(crate) fn create_txn_env(
         value: value.unwrap_or_default(),
         data: input.try_into_unique_input()?.unwrap_or_default(),
         access_list: access_list.unwrap_or_default(),
-        authorization_list: authorization_list
-            .unwrap_or_default()
-            .into_iter()
-            .map(Either::Left)
-            .collect(),
-
-        // EIP-4844 related fields
-        // as the `TxEnv` returned from this function is given to plain revm::Evm
-        // and as CitreaEvm ignores type3 txs, we can safely ignore these fields
-        blob_hashes: vec![],
-        max_fee_per_blob_gas: 0,
+        authorization_list: authorization_list.unwrap_or_default(),
     };
 
     Ok(env)
