@@ -563,8 +563,7 @@ where
             let mut working_set = WorkingSet::new(ethereum.storage.clone());
 
             let tx = evm
-                .get_transaction_by_hash(tx_hash, &mut working_set)
-                .unwrap()
+                .get_transaction_by_hash(tx_hash, &mut working_set)?
                 .ok_or_else(|| EthApiError::UnknownBlockOrTxIndex)?;
 
             let trace_idx: u64 = tx

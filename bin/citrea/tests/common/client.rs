@@ -482,6 +482,30 @@ impl TestClient {
             .unwrap()
     }
 
+    pub(crate) async fn eth_get_transaction_by_hash_result(
+        &self,
+        tx_hash: TxHash,
+        mempool_only: Option<bool>,
+    ) -> Result<Option<Transaction>, Box<dyn std::error::Error>> {
+        self.http_client
+            .request(
+                "eth_getTransactionByHash",
+                rpc_params![tx_hash, mempool_only],
+            )
+            .await
+            .map_err(|e| e.into())
+    }
+
+    pub(crate) async fn eth_get_transaction_receipt_result(
+        &self,
+        tx_hash: TxHash,
+    ) -> Result<Option<AnyTransactionReceipt>, Box<dyn std::error::Error>> {
+        self.http_client
+            .request("eth_getTransactionReceipt", rpc_params![tx_hash])
+            .await
+            .map_err(|e| e.into())
+    }
+
     pub(crate) async fn eth_get_transaction_receipt(
         &self,
         tx_hash: TxHash,

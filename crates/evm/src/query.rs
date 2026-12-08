@@ -608,7 +608,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         // Hash lookups are not pruned, but transactions are
         let Some(tx) = self.transactions.get(number as usize, &mut accessory_state) else {
-            return Ok(None);
+            return Err(pruned_transaction_error(hash).into());
         };
 
         let block = self
@@ -1475,7 +1475,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         // Hash lookups are not pruned, but transactions are
         let Some(tx) = self.transactions.get(number as usize, &mut accessory_state) else {
-            return Ok(None);
+            return Err(pruned_transaction_error(hash).into());
         };
 
         let block = self
@@ -2179,6 +2179,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
         }
         Ok(())
     }
+}
+
+fn pruned_transaction_error(hash: B256) -> EthApiError {
+    EthApiError::EvmCustom(format!("transaction {hash} is pruned"))
 }
 
 // modified from: https://github.com/paradigmxyz/reth/blob/cc576bc8690a3e16e6e5bf1cbbbfdd029e85e3d4/crates/rpc/rpc/src/eth/api/transactions.rs#L849

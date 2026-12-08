@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::str::FromStr;
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, TxHash, U256};
 use alloy_rpc_types::{BlockId, BlockNumberOrTag};
 use citrea_common::PruningConfig;
 /// Testing if the sequencer and full node can handle system transactions correctly (the full node should have the same system transactions as the sequencer)
@@ -10,10 +10,30 @@ use futures::FutureExt;
 use sov_mock_da::{MockAddress, MockDaService};
 
 use super::{initialize_test, TestConfig};
+use crate::common::client::TestClient;
 use crate::common::helpers::{
     tempdir_with_children, wait_for_commitment, wait_for_l1_block, wait_for_l2_block,
     wait_for_prover_l1_height,
 };
+
+/// Asserts that a pruned transaction's hash yields a "pruned" RPC error rather than `null`,
+/// for both `eth_getTransactionByHash` and `eth_getTransactionReceipt`.
+async fn assert_tx_pruned(client: &TestClient, tx_hash: TxHash) {
+    let tx_err = client
+        .eth_get_transaction_by_hash_result(tx_hash, None)
+        .await
+        .expect_err("pruned transaction must return an error");
+    assert!(tx_err.to_string().contains("is pruned"), "{tx_err}");
+
+    let receipt_err = client
+        .eth_get_transaction_receipt_result(tx_hash)
+        .await
+        .expect_err("pruned transaction receipt must return an error");
+    assert!(
+        receipt_err.to_string().contains("is pruned"),
+        "{receipt_err}"
+    );
+}
 
 /// Trigger pruning state DB data.
 #[tokio::test(flavor = "multi_thread")]
@@ -231,10 +251,7 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     .await;
     assert!(get_block_by_hash_result.is_err());
 
-    let check_transaction_by_hash_result = full_node_test_client
-        .eth_get_transaction_by_hash(*transactions.get(&1).unwrap(), None)
-        .await;
-    assert!(check_transaction_by_hash_result.is_none());
+    assert_tx_pruned(&full_node_test_client, *transactions.get(&1).unwrap()).await;
 
     // ####################################
     // ROUND 2: FAIL
@@ -262,10 +279,7 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     .await;
     assert!(get_block_by_hash_result.is_err());
 
-    let check_transaction_by_hash_result = full_node_test_client
-        .eth_get_transaction_by_hash(*transactions.get(&20).unwrap(), None)
-        .await;
-    assert!(check_transaction_by_hash_result.is_none());
+    assert_tx_pruned(&full_node_test_client, *transactions.get(&20).unwrap()).await;
 
     // ####################################
     // ROUND 3: Pass
@@ -351,10 +365,7 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     .await;
     assert!(get_block_by_hash_result.is_err());
 
-    let check_transaction_by_hash_result = full_node_test_client
-        .eth_get_transaction_by_hash(*transactions.get(&40).unwrap(), None)
-        .await;
-    assert!(check_transaction_by_hash_result.is_none());
+    assert_tx_pruned(&full_node_test_client, *transactions.get(&40).unwrap()).await;
 
     // ####################################
     // ROUND 2: FAIL
@@ -382,10 +393,7 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     .await;
     assert!(get_block_by_hash_result.is_err());
 
-    let check_transaction_by_hash_result = full_node_test_client
-        .eth_get_transaction_by_hash(*transactions.get(&60).unwrap(), None)
-        .await;
-    assert!(check_transaction_by_hash_result.is_none());
+    assert_tx_pruned(&full_node_test_client, *transactions.get(&60).unwrap()).await;
 
     // ####################################
     // ROUND 3: Pass
