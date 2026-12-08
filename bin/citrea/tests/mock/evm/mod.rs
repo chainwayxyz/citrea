@@ -14,7 +14,7 @@ use alloy_rpc_types::{
     Authorization, BlockId, BlockNumberOrTag, EIP1186AccountProofResponse, Filter,
     TransactionRequest, ValueOrArray,
 };
-use citrea_common::risc0::Risc0HostConfig;
+use citrea_common::sp1::SP1HostConfig;
 use citrea_common::{BatchProverConfig, FromEnv, SequencerConfig};
 use citrea_evm::smart_contracts::{
     CallerContract, LogsContract, SimpleStorageContract, TestContract,
@@ -40,6 +40,7 @@ use crate::common::{
 
 mod archival_state;
 mod diff_sizes;
+mod eth_call_gas_cap;
 mod fee;
 mod gas_price;
 mod precompiles;
@@ -526,6 +527,46 @@ async fn test_eth_get_proof() -> Result<(), Box<dyn std::error::Error>> {
     {
         // Assert historic proof is the same as the first one queried.
         assert_eq!(acc_proof_latest, acc_proof_2);
+    }
+
+    // Count every requested key, including duplicates, and reject before resolving the block.
+    for block in [
+        None,
+        Some(BlockNumberOrTag::Latest),
+        Some(BlockNumberOrTag::Pending),
+        Some(BlockNumberOrTag::Number(u64::MAX)),
+    ] {
+        for keys in [
+            vec![U256::ZERO; 1025],
+            (0u64..1025).map(U256::from).collect(),
+        ] {
+            let err = seq_test_client
+                .eth_get_proof(contract_address, keys, block)
+                .await
+                .map(|_| ())
+                .expect_err("eth_getProof must reject more than 1024 storage keys");
+            let err = err.downcast::<jsonrpsee::core::client::Error>()?;
+            let jsonrpsee::core::client::Error::Call(err) = err.as_ref() else {
+                panic!("expected a JSON-RPC error, got {err}");
+            };
+            assert_eq!(err.code(), -32602);
+            assert_eq!(
+                err.message(),
+                "too many storage keys requested (max 1024, got 1025)"
+            );
+        }
+    }
+
+    // Account-only proofs and the inclusive storage-key boundary must still work.
+    for keys in [vec![], (0u64..1024).map(U256::from).collect()] {
+        let proof = seq_test_client
+            .eth_get_proof(contract_address, keys.clone(), None)
+            .await?;
+        assert_eq!(proof.storage_proof.len(), keys.len());
+        for (entry, key) in proof.storage_proof.iter().zip(keys) {
+            assert_eq!(entry.key.as_b256(), B256::from(key));
+        }
+        check_proof(&proof, contract_address);
     }
 
     seq_task.graceful_shutdown();
@@ -1584,7 +1625,7 @@ async fn test_safe_finalized_tags() {
             // Make it impossible for proving to happen
             proof_sampling_number: 1_000_000,
             max_commitments_per_proof: None,
-            risc0_host: Risc0HostConfig::from_env().expect("Failed to load Risc0HostConfig"),
+            sp1_host: SP1HostConfig::from_env().expect("Failed to load SP1HostConfig"),
         }),
         None,
         rollup_config,
