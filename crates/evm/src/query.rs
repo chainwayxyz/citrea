@@ -322,10 +322,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
         ledger_db: &crate::LedgerDB,
     ) -> RpcResult<Option<Vec<AnyTransactionReceipt>>> {
         let block = match block_number_or_hash {
-            BlockId::Hash(block_hash) => {
-                self.get_sealed_block_by_hash(block_hash.into(), working_set).map_err(EthApiError::from)?
+            BlockId::Hash(block_hash) => self
+                .get_sealed_block_by_hash(block_hash.into(), working_set)
+                .map_err(EthApiError::from)?,
+            BlockId::Number(block_number) => {
+                self.get_sealed_block_by_number(Some(block_number), working_set, ledger_db)?
             }
-            BlockId::Number(block_number) => self.get_sealed_block_by_number(Some(block_number), working_set, ledger_db)?,
         };
         let Some(block) = block else {
             return Ok(None);
