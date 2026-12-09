@@ -1,6 +1,7 @@
 # Changelog
 ## [Unreleased]
-
+### Changed
+- fix(rpc): pruning checks for block and tx hashes ([#3383](https://github.com/chainwayxyz/citrea/pull/3383))
 
 ## [v3.0.1](2026-12-1)
 ### Changed
