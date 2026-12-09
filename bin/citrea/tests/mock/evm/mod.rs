@@ -485,7 +485,7 @@ async fn test_eth_get_proof() -> Result<(), Box<dyn std::error::Error>> {
         .eth_get_proof(
             contract_address,
             vec![contract_field, non_existing_field],
-            Some(BlockNumberOrTag::Number(block_num)),
+            Some(BlockNumberOrTag::Number(block_num).into()),
         )
         .await
         .unwrap();
@@ -494,7 +494,7 @@ async fn test_eth_get_proof() -> Result<(), Box<dyn std::error::Error>> {
         .eth_get_proof(
             contract_address,
             vec![contract_field, non_existing_field],
-            Some(BlockNumberOrTag::Number(block_num - 1)),
+            Some(BlockNumberOrTag::Number(block_num - 1).into()),
         )
         .await
         .unwrap();
@@ -541,12 +541,11 @@ async fn test_eth_get_proof() -> Result<(), Box<dyn std::error::Error>> {
             (0u64..1025).map(U256::from).collect(),
         ] {
             let err = seq_test_client
-                .eth_get_proof(contract_address, keys, block)
+                .eth_get_proof(contract_address, keys, block.map(Into::into))
                 .await
                 .map(|_| ())
                 .expect_err("eth_getProof must reject more than 1024 storage keys");
-            let err = err.downcast::<jsonrpsee::core::client::Error>()?;
-            let jsonrpsee::core::client::Error::Call(err) = err.as_ref() else {
+            let jsonrpsee::core::client::Error::Call(err) = err else {
                 panic!("expected a JSON-RPC error, got {err}");
             };
             assert_eq!(err.code(), -32602);

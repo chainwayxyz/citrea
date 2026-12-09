@@ -96,6 +96,10 @@ impl TestClient {
         Ok(client)
     }
 
+    pub(crate) fn http_client(&self) -> &HttpClient {
+        &self.http_client
+    }
+
     pub(crate) async fn healthcheck(&self) -> Result<u16, Box<dyn std::error::Error>> {
         let healthcheck_url = format!("http://localhost:{}/health", self.rpc_addr.port());
         let resp = reqwest::get(healthcheck_url).await?;
@@ -608,12 +612,11 @@ impl TestClient {
         &self,
         address: Address,
         keys: Vec<U256>,
-        block_number: Option<BlockNumberOrTag>,
-    ) -> Result<EIP1186AccountProofResponse, Box<dyn std::error::Error>> {
+        block_number: Option<BlockId>,
+    ) -> Result<EIP1186AccountProofResponse, Error> {
         self.http_client
             .request("eth_getProof", rpc_params![address, keys, block_number])
             .await
-            .map_err(|e| e.into())
     }
 
     pub(crate) async fn eth_create_access_list(
