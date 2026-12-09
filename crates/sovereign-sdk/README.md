@@ -21,9 +21,6 @@ The original source code for these crates is available at the Sovereign SDK repo
   <a href="https://github.com/Sovereign-Labs/sovereign-sdk/blob/stable/LICENSE">
     <img alt="License: Apache-2.0" src="https://img.shields.io/github/license/Sovereign-Labs/sovereign-sdk.svg" />
   </a>
-  <a href="https://discord.gg/kbykCcPrcA" > 
-      <img alt="Discord" src="https://img.shields.io/discord/1050059327626555462?label=discord"/> 
-  </a>
   <a href="https://codecov.io/gh/Sovereign-Labs/sovereign-sdk" > 
       <img alt="Coverage" src="https://codecov.io/gh/Sovereign-Labs/sovereign-sdk/branch/nightly/graph/badge.svg"/> 
   </a>
@@ -94,7 +91,7 @@ and run your rollup. With the default configuration, it can automatically store 
 serve RPC requests for chain data and application state, and interact with the DA layer to sync its state and send transactions.
 While the full node implementation should be compatible with custom state transition functions, it is currently only tested for
 rollups built with the Module System. If you encounter any difficulties running the full node, please reach out or open an
-issue! All of the core developers can be reached via [Discord](https://discord.gg/kbykCcPrcA).
+issue!
 
 ## Getting Started
 

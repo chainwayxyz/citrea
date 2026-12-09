@@ -2,12 +2,6 @@
 
 Thank you for your interest in contributing to Citrea! We accept and appreciate all kinds of contributions. Before moving on, we highly advise you to read this document to be an effective contributor.
 
-## On questions
-
-If you have some questions regarding the project or the repository, or if there are parts in the code that you could not understand, please visit our [Discord](https://discord.com/invite/citrea). You can ask your technical questions regarding the project/repository in the #developer-chat there.
-
-Using issues for questions creates lots of noise on the codebase, so we kindly ask you to follow this convention.
-
 ### Issues
 
 If you see any problems regarding to code, or if you have any feature requests to be completed in the future, you may open an issue. However, before doing so, please search through the issues and pull requests to see if it's been done before to not to cause a duplicate issue.
@@ -18,7 +12,7 @@ Along with that, we expect the issue owner to be active in discussions when nece
 
 #### On typo fixes
 
-We do not accept typo fixes as issues / pull requests as of now. If you want to contribute in that sense still, you may state it in our [Discord](https://discord.com/invite/citrea).
+We do not accept typo fixes as issues / pull requests as of now.
 
 ### Pull Requests
 
