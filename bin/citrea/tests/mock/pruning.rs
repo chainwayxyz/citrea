@@ -118,23 +118,28 @@ async fn assert_block_hash_retained(client: &TestClient, block_hash: B256, addr:
     assert!(balance > U256::ZERO);
 }
 
-/// Asserts that a pruned transaction's hash yields a "pruned" RPC error rather than `null`,
-/// for both `eth_getTransactionByHash` and `eth_getTransactionReceipt`.
+/// Asserts that a pruned transaction's hash yields a "pruned" RPC error rather than `null`.
 async fn assert_tx_pruned(client: &TestClient, tx_hash: TxHash) {
-    let tx_err = client
-        .eth_get_transaction_by_hash_result(tx_hash, None)
-        .await
-        .expect_err("pruned transaction must return an error");
-    assert!(tx_err.to_string().contains("is pruned"), "{tx_err}");
-
-    let receipt_err = client
-        .eth_get_transaction_receipt_result(tx_hash)
-        .await
-        .expect_err("pruned transaction receipt must return an error");
-    assert!(
-        receipt_err.to_string().contains("is pruned"),
-        "{receipt_err}"
+    assert_pruned_error(
+        client
+            .eth_get_transaction_by_hash_result(tx_hash, None)
+            .await,
     );
+    assert_pruned_error(
+        EvmRpcClient::<DefaultContext>::get_transaction_receipt(client.http_client(), tx_hash)
+            .await,
+    );
+}
+
+/// Asserts the request failed with a structured "is pruned" JSON-RPC error
+fn assert_pruned_error<T: std::fmt::Debug>(result: Result<T, Error>) {
+    match result {
+        Err(Error::Call(e)) => assert!(
+            e.message().contains("is pruned"),
+            "unexpected error: {e:?}"
+        ),
+        other => panic!("expected a pruned error, got {other:?}"),
+    }
 }
 
 /// Trigger pruning state DB data.
