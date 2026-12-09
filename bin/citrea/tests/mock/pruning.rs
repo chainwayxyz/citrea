@@ -134,10 +134,9 @@ async fn assert_tx_pruned(client: &TestClient, tx_hash: TxHash) {
 /// Asserts the request failed with a structured "is pruned" JSON-RPC error
 fn assert_pruned_error<T: std::fmt::Debug>(result: Result<T, Error>) {
     match result {
-        Err(Error::Call(e)) => assert!(
-            e.message().contains("is pruned"),
-            "unexpected error: {e:?}"
-        ),
+        Err(Error::Call(e)) => {
+            assert!(e.message().contains("is pruned"), "unexpected error: {e:?}")
+        }
         other => panic!("expected a pruned error, got {other:?}"),
     }
 }
@@ -332,11 +331,18 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     // Wait for pruning to complete
     tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
 
-    // Blocks up to #20 are pruned: hash-based requests must fail with a pruned-state error,
-    // including the boundary block, while a retained block's hash keeps working.
+    // Pruning triggered at block 40 (last pruned + 2 * distance), up to block 20 (last pruned + distance).
+    // Hash-based requests must fail with a pruned-state error up to and including block 20,
+    // and succeed from block 21 on.
     for pruned in [5, 15, 20] {
         assert_block_hash_pruned(&full_node_test_client, block_hashes[&pruned], addr).await;
     }
+    let block_21_hash = full_node_test_client
+        .eth_get_block_by_number(Some(BlockNumberOrTag::Number(21)))
+        .await
+        .header
+        .hash;
+    assert_block_hash_retained(&full_node_test_client, block_21_hash, addr).await;
     assert_block_hash_retained(&full_node_test_client, block_hashes[&25], addr).await;
 
     // ####################################
@@ -358,13 +364,6 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     .await;
     assert!(get_block_receipts_result.is_err());
 
-    let get_block_by_hash_result = AssertUnwindSafe(
-        full_node_test_client.eth_get_block_by_hash(*block_hashes.get(&5).unwrap()),
-    )
-    .catch_unwind()
-    .await;
-    assert!(get_block_by_hash_result.is_err());
-
     assert_tx_pruned(&full_node_test_client, *transactions.get(&1).unwrap()).await;
 
     // ####################################
@@ -385,13 +384,6 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     .catch_unwind()
     .await;
     assert!(get_block_receipts_result.is_err());
-
-    let get_block_by_hash_result = AssertUnwindSafe(
-        full_node_test_client.eth_get_block_by_hash(*block_hashes.get(&15).unwrap()),
-    )
-    .catch_unwind()
-    .await;
-    assert!(get_block_by_hash_result.is_err());
 
     assert_tx_pruned(&full_node_test_client, *transactions.get(&20).unwrap()).await;
 
@@ -453,6 +445,19 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     // Wait for pruning to complete
     tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
 
+    // Pruning triggered at block 60 (up to block 40) and at block 80 (up to block 60).
+    // Hash-based requests must fail up to and including block 60, and succeed from block 61 on.
+    for pruned in [45, 55, 60] {
+        assert_block_hash_pruned(&full_node_test_client, block_hashes[&pruned], addr).await;
+    }
+    let block_61_hash = full_node_test_client
+        .eth_get_block_by_number(Some(BlockNumberOrTag::Number(61)))
+        .await
+        .header
+        .hash;
+    assert_block_hash_retained(&full_node_test_client, block_61_hash, addr).await;
+    assert_block_hash_retained(&full_node_test_client, block_hashes[&65], addr).await;
+
     // ####################################
     // ROUND 1: FAIL
     // ###################################
@@ -471,13 +476,6 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     .catch_unwind()
     .await;
     assert!(get_block_receipts_result.is_err());
-
-    let get_block_by_hash_result = AssertUnwindSafe(
-        full_node_test_client.eth_get_block_by_hash(*block_hashes.get(&45).unwrap()),
-    )
-    .catch_unwind()
-    .await;
-    assert!(get_block_by_hash_result.is_err());
 
     assert_tx_pruned(&full_node_test_client, *transactions.get(&40).unwrap()).await;
 
@@ -499,13 +497,6 @@ async fn test_native_db_pruning() -> Result<(), anyhow::Error> {
     .catch_unwind()
     .await;
     assert!(get_block_receipts_result.is_err());
-
-    let get_block_by_hash_result = AssertUnwindSafe(
-        full_node_test_client.eth_get_block_by_hash(*block_hashes.get(&55).unwrap()),
-    )
-    .catch_unwind()
-    .await;
-    assert!(get_block_by_hash_result.is_err());
 
     assert_tx_pruned(&full_node_test_client, *transactions.get(&60).unwrap()).await;
 
