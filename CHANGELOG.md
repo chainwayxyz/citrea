@@ -1,6 +1,7 @@
 # Changelog
 ## [Unreleased]
-
+### Changed
+- fix(rpc): return `null` from `citrea_getL2StatusHeightsByL1Height` for L1 heights the full node has not processed yet ([#3376](https://github.com/chainwayxyz/citrea/pull/3376))
 
 ## [v3.0.1](2026-12-1)
 ### Changed
