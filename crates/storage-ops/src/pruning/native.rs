@@ -63,7 +63,7 @@ pub(crate) fn prune_native_db(
 
         // Handle other versioned entries.
         //
-        // NOTE:`E/block_hashes/<hash>` and `E/transaction_hashes/<hash>`entreies survive pruning the
+        // NOTE: `E/block_hashes/<hash>` and `E/transaction_hashes/<hash>` entries survive pruning; the
         // RPC layer relies on this: a known hash with a missing block/tx body meaning "pruned"
         if version <= up_to_block + 1 {
             // Delete only after preserving a newer (or first-seen) version for this key.

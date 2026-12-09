@@ -601,10 +601,10 @@ impl TestClient {
         &self,
         address: Address,
         keys: Vec<U256>,
-        block_number: Option<BlockId>,
+        block_id: Option<BlockId>,
     ) -> Result<EIP1186AccountProofResponse, Error> {
         self.http_client
-            .request("eth_getProof", rpc_params![address, keys, block_number])
+            .request("eth_getProof", rpc_params![address, keys, block_id])
             .await
     }
 
