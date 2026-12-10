@@ -9,8 +9,8 @@ mod trace_call_tests;
 
 use std::str::FromStr;
 
-use alloy_primitives::{address, Bytes, TxKind};
-use revm::primitives::{KECCAK_EMPTY, U256};
+use alloy_consensus::constants::KECCAK_EMPTY;
+use alloy_primitives::{address, Bytes, TxKind, U256};
 use sov_db::ledger_db::LedgerDB;
 use sov_modules_api::default_context::DefaultContext;
 use sov_modules_api::hooks::HookL2BlockInfo;

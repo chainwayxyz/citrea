@@ -1,67 +1,135 @@
+use std::cell::RefCell;
+
 use alloy_consensus::Transaction;
 use alloy_eips::Typed2718;
 use alloy_primitives::{keccak256, U256};
 use alloy_sol_types::SolCall;
+use evm2::evm::Db;
+use evm2::registry::{HandlerError, HandlerResult};
+use evm2::{ExecutionConfig, TxResult};
 use reth_ethereum_primitives::TransactionSigned;
 use reth_primitives_traits::Recovered;
-use revm::context::result::{EVMError, ExecutionResult, ResultAndState};
-use revm::context::{BlockEnv, CfgEnv, ContextTr, JournalTr};
-use revm::handler::EvmTr;
-use revm::state::EvmState;
-use revm::{self, Context, Database, DatabaseCommit, ExecuteEvm, Journal};
 use short_header_proof_provider::{ShortHeaderProofProviderError, SHORT_HEADER_PROOF_PROVIDER};
 use sov_modules_api::{native_error, native_trace, L2BlockModuleCallError, WorkingSet};
 #[cfg(feature = "native")]
 use tracing::trace_span;
 
-use super::conversions::create_tx_env;
-use super::db::AccountExistsProvider;
-use super::handler::{CitreaBuilder, CitreaChain, CitreaChainExt, CitreaContext};
+use super::conversions::to_evm_tx;
+use super::db::SharedEvmDb;
+use super::env::{BlockEnv, CfgEnv};
+use super::handler::{
+    citrea_precompiles, citrea_tx_registry, install_citrea_crypto, CitreaEvmExt, CitreaTypes,
+    NotEnoughFundsForL1Fee,
+};
+use super::l1_fee::L1FeeTracker;
+use super::state_writes::StateWrites;
 use super::system_contracts::BitcoinLightClientContract;
 use super::BITCOIN_LIGHT_CLIENT_CONTRACT_ADDRESS;
 use crate::{Evm, EvmDb, SYSTEM_SIGNER};
 
-pub(crate) struct CitreaEvm<'a, DB: Database> {
-    pub(crate) evm: super::handler::CitreaEvm<CitreaContext<'a, DB>, ()>,
+/// Result of executing one transaction.
+pub(crate) type CitreaTxResult = TxResult<CitreaTypes>;
+
+/// An EVM over Citrea's database for one block, or one RPC simulation.
+pub(crate) struct CitreaEvm<'r, 'a, C: sov_modules_api::Context> {
+    pub(crate) evm: evm2::Evm<'r, CitreaTypes>,
+    pub(crate) db: &'r RefCell<EvmDb<'a, C>>,
 }
 
-impl<'a, DB> CitreaEvm<'a, DB>
-where
-    DB: Database + AccountExistsProvider,
-{
-    /// Creates a new Citrea EVM with the given parameters.
-    pub fn new(db: DB, block_env: BlockEnv, config_env: CfgEnv, ext: &'a mut CitreaChain) -> Self {
-        let mut journal = Journal::<DB>::new(db);
-        journal.set_spec_id(*config_env.spec());
-        let evm = Context {
-            block: block_env,
-            cfg: config_env,
-            chain: ext,
-            local: Default::default(),
-            tx: Default::default(),
-            error: Ok(()),
-            journaled_state: journal,
-        }
-        .build_citrea();
-        Self { evm }
+impl<'r, 'a, C: sov_modules_api::Context> CitreaEvm<'r, 'a, C> {
+    /// Creates an EVM that reads from `db`.
+    pub(crate) fn new(
+        db: &'r RefCell<EvmDb<'a, C>>,
+        block_env: &BlockEnv,
+        cfg_env: &CfgEnv,
+        l1_fee_rate: u128,
+    ) -> Self {
+        let citrea_spec = db.borrow().citrea_spec;
+        let evm = build_evm(
+            Db::new(SharedEvmDb(db)),
+            block_env,
+            cfg_env,
+            l1_fee_rate,
+            citrea_spec,
+        );
+        Self { evm, db }
     }
 
-    /// Runs a single transaction in the configured environment and proceeds
-    /// to return the result and state diff (without applying it).
+    /// Runs a single transaction and returns its result, including the state it writes, without
+    /// committing it.
     pub(crate) fn transact(
         &mut self,
         tx: &Recovered<TransactionSigned>,
-    ) -> Result<ResultAndState, EVMError<DB::Error>> {
-        self.evm.ctx().chain_mut().set_current_tx_hash(tx.hash());
-        self.evm.transact(create_tx_env(tx))
+    ) -> HandlerResult<CitreaTxResult> {
+        let tx = to_evm_tx(tx);
+        let result = self.evm.transact(&tx).map(evm2::evm::ExecutedTx::discard);
+        self.forget_reads();
+        result
     }
 
-    /// Commits the given state diff to the database.
-    pub(crate) fn commit(&mut self, state: EvmState)
-    where
-        DB: DatabaseCommit,
-    {
-        self.evm.ctx().db_mut().commit(state)
+    /// Commits a transaction's writes to the database.
+    pub(crate) fn commit(&mut self, writes: &StateWrites) {
+        self.db.borrow_mut().commit(writes)
+    }
+
+    /// Drops the accounts and slots the EVM cached from the database, so the next transaction
+    /// reads the state as committed. Code and block hashes cannot change and stay cached.
+    pub(crate) fn forget_reads(&mut self) {
+        let cache = &mut self.evm.overlay_db_mut().cache;
+        cache.accounts.clear();
+        cache.storage.clear();
+    }
+}
+
+/// Returns Citrea's EVM over `database`, with the L1 fee tracker installed.
+pub(crate) fn build_evm<'r>(
+    database: impl evm2::evm::DynDatabase + 'r,
+    block_env: &BlockEnv,
+    cfg_env: &CfgEnv,
+    l1_fee_rate: u128,
+    citrea_spec: sov_modules_api::SpecId,
+) -> evm2::Evm<'r, CitreaTypes> {
+    install_citrea_crypto();
+    let spec = cfg_env.spec;
+    let config = ExecutionConfig::<CitreaTypes>::for_spec_and_version(spec, cfg_env.version());
+    let mut evm = evm2::Evm::new_with_execution_config_and_ext(
+        config,
+        spec,
+        block_env.to_evm2(),
+        citrea_tx_registry(spec),
+        database,
+        citrea_precompiles(spec),
+        CitreaEvmExt {
+            l1_fee_rate,
+            citrea_spec,
+            ..Default::default()
+        },
+    );
+    evm.set_inspector(L1FeeTracker);
+    evm
+}
+
+/// Maps a transaction the EVM rejects to the block error.
+pub(crate) fn to_block_error(error: &HandlerError) -> L2BlockModuleCallError {
+    if error.external_ref::<NotEnoughFundsForL1Fee>().is_some() {
+        return L2BlockModuleCallError::EvmNotEnoughFundsForL1Fee;
+    }
+    L2BlockModuleCallError::EvmTransactionExecutionError(error_message(error))
+}
+
+/// Describes a rejected transaction the way revm did, so node logs and errors keep their wording.
+fn error_message(error: &HandlerError) -> String {
+    match error {
+        HandlerError::Database(_) | HandlerError::Fatal(_) | HandlerError::External(_) => {
+            error.to_string()
+        }
+        HandlerError::InvalidNonce { expected, got } if got > expected => {
+            format!("transaction validation error: nonce {got} too high, expected {expected}")
+        }
+        HandlerError::InvalidNonce { expected, got } => {
+            format!("transaction validation error: nonce {got} too low, expected {expected}")
+        }
+        error => format!("transaction validation error: {error}"),
     }
 }
 
@@ -70,14 +138,14 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_multiple_tx<C: sov_modules_api::Context>(
     db: EvmDb<C>,
-    block_env: BlockEnv,
+    block_env: &BlockEnv,
     txs: &[Recovered<TransactionSigned>],
-    config_env: CfgEnv,
-    ext: &mut CitreaChain,
+    config_env: &CfgEnv,
+    l1_fee_rate: u128,
     prev_gas_used: u64,
     l2_height: u64,
     should_be_end_of_sys_txs: &mut bool,
-) -> Result<Vec<ExecutionResult>, L2BlockModuleCallError> {
+) -> Result<Vec<CitreaTxResult>, L2BlockModuleCallError> {
     if txs.is_empty() {
         return Ok(vec![]);
     }
@@ -86,7 +154,8 @@ pub(crate) fn execute_multiple_tx<C: sov_modules_api::Context>(
 
     let mut cumulative_gas_used = prev_gas_used;
 
-    let mut evm = CitreaEvm::new(db, block_env, config_env, ext);
+    let db = RefCell::new(db);
+    let mut evm = CitreaEvm::new(&db, block_env, config_env, l1_fee_rate);
 
     let mut tx_results = Vec::with_capacity(txs.len());
 
@@ -102,7 +171,7 @@ pub(crate) fn execute_multiple_tx<C: sov_modules_api::Context>(
                 return Err(L2BlockModuleCallError::EvmSystemTransactionPlacedAfterUserTx);
             }
 
-            verify_system_tx(evm.evm.ctx().db_mut(), tx, l2_height)?;
+            verify_system_tx(&mut db.borrow_mut(), tx, l2_height)?;
         } else {
             // Set to true as soon as a user tx is found
             // If a sys tx is encountered after a user tx it is an error
@@ -117,38 +186,31 @@ pub(crate) fn execute_multiple_tx<C: sov_modules_api::Context>(
             ));
         }
 
-        let result_and_state = evm.transact(tx).map_err(|e| {
+        let result = evm.transact(tx).map_err(|e| {
             native_error!("Invalid tx {}. Error: {}", tx.hash(), e);
-            match e {
-                // only custom error we use is for not enough funds for L1 fee
-                EVMError::Custom(_) => L2BlockModuleCallError::EvmNotEnoughFundsForL1Fee,
-                _ => L2BlockModuleCallError::EvmTransactionExecutionError(e.to_string()),
-            }
+            to_block_error(&e)
         })?;
 
-        if !*should_be_end_of_sys_txs && !result_and_state.result.is_success() {
-            native_error!(
-                "System transaction not successful. Result: {:?}",
-                result_and_state.result
-            );
+        if !*should_be_end_of_sys_txs && !result.is_success() {
+            native_error!("System transaction not successful. Result: {:?}", result);
             return Err(L2BlockModuleCallError::EvmSystemTransactionNotSuccessful);
         }
 
         // Check if the transaction used more gas than the available block gas limit
-        if cumulative_gas_used + result_and_state.result.tx_gas_used() > block_gas_limit {
+        if cumulative_gas_used + result.tx_gas_used() > block_gas_limit {
             native_error!("Gas used exceeds block gas limit");
             return Err(L2BlockModuleCallError::EvmGasUsedExceedsBlockGasLimit {
                 cumulative_gas: cumulative_gas_used,
-                tx_gas_used: result_and_state.result.tx_gas_used(),
+                tx_gas_used: result.tx_gas_used(),
                 block_gas_limit,
             });
         }
 
         native_trace!("Committing tx to DB");
-        evm.commit(result_and_state.state);
-        cumulative_gas_used += result_and_state.result.tx_gas_used();
+        evm.commit(&result.ext.writes);
+        cumulative_gas_used += result.tx_gas_used();
 
-        tx_results.push(result_and_state.result);
+        tx_results.push(result);
     }
 
     Ok(tx_results)

@@ -11,7 +11,7 @@ use alloy_rpc_types_trace::parity::{
     Action, CallAction, CallOutput, CallType, CreateAction, CreateOutput, CreationMethod,
     LocalizedTransactionTrace, SelfdestructAction, TraceOutput, TransactionTrace,
 };
-use citrea_evm::{mb_to_bytes, trace_memory_limit_exceeded, Evm};
+use citrea_evm::{into_rpc_error, mb_to_bytes, trace_memory_limit_exceeded, Evm};
 use citrea_primitives::forks::fork_from_block_number;
 use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::{PendingSubscriptionSink, SubscriptionMessage};
@@ -37,9 +37,9 @@ pub async fn handle_debug_trace_chain<C: sov_modules_api::Context, Da: DaService
 ) {
     // start block is exclusive, hence latest is not supported
     let BlockNumberOrTag::Number(start_block) = start_block else {
-        pending.reject(EthApiError::Unsupported(
+        pending.reject(into_rpc_error(EthApiError::Unsupported(
             "Latest, earliest, pending, safe and finalized are not supported for traceChain start block",
-        )).await;
+        ))).await;
         return;
     };
 
@@ -55,7 +55,9 @@ pub async fn handle_debug_trace_chain<C: sov_modules_api::Context, Da: DaService
         BlockNumberOrTag::Number(end_block) => {
             if end_block > latest_block_number {
                 pending
-                    .reject(EthApiError::HeaderNotFound(end_block.into()))
+                    .reject(into_rpc_error(EthApiError::HeaderNotFound(
+                        end_block.into(),
+                    )))
                     .await;
                 return;
             }
@@ -64,23 +66,25 @@ pub async fn handle_debug_trace_chain<C: sov_modules_api::Context, Da: DaService
         BlockNumberOrTag::Latest => latest_block_number,
         _ => {
             pending
-                .reject(EthApiError::Unsupported(
+                .reject(into_rpc_error(EthApiError::Unsupported(
                     "Earliest, pending, safe and finalized are not supported for traceChain end block",
-                ))
+                )))
                 .await;
             return;
         }
     };
 
     if start_block >= end_block {
-        pending.reject(EthApiError::InvalidBlockRange).await;
+        pending
+            .reject(into_rpc_error(EthApiError::InvalidBlockRange))
+            .await;
         return;
     }
     if (end_block - start_block) > max_blocks {
         pending
-            .reject(EthApiError::InvalidParams(format!(
+            .reject(into_rpc_error(EthApiError::InvalidParams(format!(
                 "Block range too large. Maximum allowed range is {max_blocks} blocks"
-            )))
+            ))))
             .await;
         return;
     }
@@ -174,7 +178,9 @@ pub fn debug_trace_by_block_number<C: sov_modules_api::Context, Da: DaService>(
         Some(GethDebugTracerType::JsTracer(_))
     );
     if is_js_tracer && !enable_js_tracer {
-        return Err(EthApiError::Unsupported("JsTracer is disabled.").into());
+        return Err(into_rpc_error(EthApiError::Unsupported(
+            "JsTracer is disabled.",
+        )));
     }
     // If tracer option is not specified, or it is JsTracer, then do not check cache or insert cache, just perform the operation
     // Skip cache from JsTracer, MuxTracer and PreStateTracer
@@ -221,7 +227,8 @@ pub fn debug_trace_by_block_number<C: sov_modules_api::Context, Da: DaService>(
             block_hash,
             trace_idx,
             trace_memory_limit_mb,
-        )?;
+        )
+        .map_err(into_rpc_error)?;
         return Ok(traces);
     }
 
@@ -264,7 +271,8 @@ pub fn debug_trace_by_block_number<C: sov_modules_api::Context, Da: DaService>(
             block_hash,
             trace_idx,
             trace_memory_limit_mb,
-        )?;
+        )
+        .map_err(into_rpc_error)?;
         return Ok(traces);
     }
 
@@ -295,7 +303,8 @@ pub fn debug_trace_by_block_number<C: sov_modules_api::Context, Da: DaService>(
         block_hash,
         trace_idx,
         trace_memory_limit_mb,
-    )?;
+    )
+    .map_err(into_rpc_error)?;
 
     Ok(traces)
 }

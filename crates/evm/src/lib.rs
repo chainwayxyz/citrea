@@ -20,12 +20,12 @@ pub use hooks::{
 };
 #[cfg(feature = "native")]
 pub use metrics::EVM_METRICS;
-use revm::context::BlockEnv;
-use revm::primitives::hardfork::SpecId as EvmSpecId;
 #[cfg(feature = "native")]
 use sov_db::ledger_db::LedgerDB;
 use sov_state::codec::BorshCodec;
 pub use system_events::SYSTEM_SIGNER;
+
+use crate::evm::env::{BlockEnv, SpecId as EvmSpecId};
 
 #[cfg(feature = "native")]
 mod rpc_helpers;

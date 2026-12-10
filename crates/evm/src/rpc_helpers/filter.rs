@@ -14,13 +14,12 @@ use jsonrpsee::types::error::{
 };
 use jsonrpsee::types::SubscriptionId;
 use reth_rpc_eth_types::{EthApiError, EthSubscriptionIdProvider};
-use reth_rpc_server_types::result::rpc_error_with_code;
 use reth_tasks::TaskExecutor;
 use sov_modules_api::{StateVecAccessor, WorkingSet};
 use tokio::sync::RwLock;
 use tokio::time::MissedTickBehavior;
 
-use crate::{get_filter_block_range, Evm};
+use crate::{get_filter_block_range, into_rpc_error, Evm};
 
 /// The maximum number of blocks that can be queried in a single eth_getLogs request.
 pub const DEFAULT_MAX_BLOCKS_PER_FILTER: u64 = 1_000;
@@ -68,16 +67,16 @@ impl From<EthFilterError> for ErrorObject<'static> {
         match err {
             // geth and Nethermind answer -32000 for unknown filter ids
             EthFilterError::FilterNotFound(_) => {
-                rpc_error_with_code(CALL_EXECUTION_FAILED_CODE, "filter not found")
+                ErrorObject::owned(CALL_EXECUTION_FAILED_CODE, "filter not found", None::<()>)
             }
             err @ EthFilterError::InternalError => {
-                rpc_error_with_code(INTERNAL_ERROR_CODE, err.to_string())
+                ErrorObject::owned(INTERNAL_ERROR_CODE, err.to_string(), None::<()>)
             }
-            EthFilterError::EthAPIError(err) => err.into(),
+            EthFilterError::EthAPIError(err) => into_rpc_error(err),
             err @ (EthFilterError::InvalidBlockRangeParams
             | EthFilterError::QueryExceedsMaxBlocks(_)
             | EthFilterError::QueryExceedsMaxResults { .. }) => {
-                rpc_error_with_code(INVALID_PARAMS_CODE, err.to_string())
+                ErrorObject::owned(INVALID_PARAMS_CODE, err.to_string(), None::<()>)
             }
         }
     }
@@ -174,6 +173,22 @@ pub struct CitreaFilter {
     pub stale_filter_ttl: Duration,
 }
 
+/// Hands out reth's hex-quantity filter ids through Citrea's jsonrpsee.
+///
+/// reth's [`EthSubscriptionIdProvider`] implements `IdProvider` from reth's own fork of
+/// jsonrpsee, a different trait from the one [`CitreaFilter`] stores.
+#[derive(Debug, Default)]
+struct FilterIdProvider(EthSubscriptionIdProvider);
+
+impl IdProvider for FilterIdProvider {
+    fn next_id(&self) -> SubscriptionId<'static> {
+        match reth_jsonrpsee_core::traits::IdProvider::next_id(&self.0) {
+            reth_jsonrpsee_types::SubscriptionId::Num(id) => SubscriptionId::Num(id),
+            reth_jsonrpsee_types::SubscriptionId::Str(id) => SubscriptionId::Str(id),
+        }
+    }
+}
+
 impl CitreaFilter {
     /// Creates a new instance of the CitreaFilter.
     pub fn new(
@@ -182,7 +197,7 @@ impl CitreaFilter {
     ) -> CitreaFilter {
         let citrea_filter = CitreaFilter {
             active_filters: ActiveFilters::new(),
-            id_provider: Arc::new(EthSubscriptionIdProvider::default()),
+            id_provider: Arc::new(FilterIdProvider::default()),
             task_executor,
             stale_filter_ttl: stale_filter_ttl
                 .map_or(DEFAULT_STALE_FILTER_TTL, |d| Duration::from_secs(d as u64)),

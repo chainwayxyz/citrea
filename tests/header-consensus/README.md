@@ -13,7 +13,7 @@ pinned to 0.32.102, the version in both migration branches' lockfiles.
 ## Run
 
 From the Citrea root, with a clean Core v29.0 checkout and the Clementine PR
-checkout available (Rust 1.97, a C++20 compiler and Git are required):
+checkout available (Rust 1.100, a C++20 compiler and Git are required):
 
 ```sh
 BITCOIN_CORE_SOURCE=/path/to/bitcoin-core-v29 \

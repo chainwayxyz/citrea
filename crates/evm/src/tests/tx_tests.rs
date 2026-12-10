@@ -10,11 +10,12 @@ use alloy_rpc_types::{TransactionInput, TransactionRequest};
 use bytes::BytesMut;
 use reth_ethereum_primitives::TransactionSigned;
 use reth_primitives_traits::{Recovered, SignedTransaction};
-use revm::context::{BlockEnv, TransactTo, TxEnv};
 
 use crate::conversions::sealed_block_to_block_env;
 use crate::evm::call::create_txn_env;
+use crate::evm::env::BlockEnv;
 use crate::evm::primitive_types::TransactionSignedAndRecovered;
+use crate::evm::rpc_exec::TxEnv;
 use crate::primitive_types::Block;
 use crate::tests::DEFAULT_CHAIN_ID;
 
@@ -133,14 +134,12 @@ fn prepare_call_env_conversion() {
         gas_price: 100u128,
         gas_limit: 200u64,
         gas_priority_fee: None,
-        kind: TransactTo::Call(to),
+        kind: TxKind::Call(to),
         value: U256::from(300u64),
         data: Default::default(),
         chain_id: Some(1u64),
         nonce,
         access_list: Default::default(),
-        blob_hashes: vec![],
-        max_fee_per_blob_gas: 0,
         authorization_list: vec![],
     };
 

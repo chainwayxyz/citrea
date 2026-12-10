@@ -22,6 +22,8 @@ use citrea_primitives::forks::fork_from_block_number;
 use citrea_primitives::merkle::{compute_tx_hashes, compute_tx_merkle_root};
 use citrea_primitives::types::L2BlockHash;
 use citrea_stf::runtime::{CitreaRuntime, DefaultContext};
+use evm2::block::bundle_state::{AccountStatus, BundleAccount, BundleState};
+use evm2::evm::AccountInfo as EvmAccountInfo;
 use parking_lot::Mutex;
 use reth_chain_state::CanonStateNotification;
 use reth_ethereum_primitives::Receipt;
@@ -35,8 +37,6 @@ use reth_transaction_pool::{
     BestTransactions, BestTransactionsAttributes, EthPooledTransaction, ValidPoolTransaction,
 };
 use reth_trie::LazyTrieData;
-use revm::database::{AccountStatus, BundleAccount, BundleState};
-use revm::state::AccountInfo as ReVmAccountInfo;
 use sov_accounts::Accounts;
 use sov_accounts::Response::{AccountEmpty, AccountExists};
 use sov_db::ledger_db::{LedgerDB, SequencerLedgerOps, SharedLedgerOps};
@@ -964,13 +964,12 @@ where
 
         for (account_id, account_info) in account_id_to_info {
             if let Some(&address) = account_id_to_address.get(&account_id) {
-                let revm_info = ReVmAccountInfo {
-                    balance: account_info.balance,
-                    nonce: account_info.nonce,
-                    account_id: None,
-                    code_hash: account_info.code_hash.unwrap_or_else(|| keccak256([])),
-                    code: None,
-                };
+                let evm_info = EvmAccountInfo::new(
+                    account_info.balance,
+                    account_info.nonce,
+                    account_info.code_hash.unwrap_or_else(|| keccak256([])),
+                    None,
+                );
 
                 // Get the status for this account (will be Changed since we only process written accounts)
                 let status = account_id_to_status
@@ -979,7 +978,7 @@ where
                     .unwrap_or(AccountStatus::Changed);
 
                 let bundle_account = BundleAccount {
-                    info: Some(revm_info),
+                    info: Some(evm_info),
                     storage: Default::default(),
                     original_info: None,
                     status,

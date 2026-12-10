@@ -53,7 +53,7 @@ mod compat {
 
     /// The offchain value written for runtime code `raw`.
     pub(super) fn stored_code(raw: Bytes) -> StoredCode {
-        StoredCode::from_runtime(&revm::state::Bytecode::new_raw(raw))
+        StoredCode::from_runtime(&evm2::bytecode::Bytecode::new_raw(raw))
     }
 }
 
@@ -121,7 +121,7 @@ fn b256s() -> Vec<B256> {
 
 /// Runtime code samples for jump-table and padding edge cases.
 fn code_samples() -> Vec<(&'static str, Bytes)> {
-    use revm::bytecode::opcode::{JUMPDEST, POP, PUSH1, PUSH32, STOP};
+    use evm2::interpreter::op::{JUMPDEST, POP, PUSH1, PUSH32, STOP};
     vec![
         ("empty", Bytes::new()),
         ("stop", Bytes::from(vec![STOP])),

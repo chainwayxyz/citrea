@@ -6,11 +6,9 @@ use alloy_rpc_types::state::AccountOverride;
 use alloy_rpc_types::{BlockOverrides, EIP1186AccountProofResponse, EIP1186StorageProof};
 use alloy_serde::JsonStorageKey;
 pub use filter::*;
+use jsonrpsee::types::{ErrorObject, ErrorObjectOwned};
 pub use log_utils::*;
 use reth_rpc_eth_types::{EthApiError, EthResult};
-use revm::context::BlockEnv;
-use revm::state::{Account, AccountStatus};
-use revm::{Database, DatabaseCommit};
 
 mod filter;
 mod log_utils;
@@ -26,7 +24,20 @@ pub(crate) use tracing_utils::*;
 
 use crate::db::EvmDb;
 use crate::evm::db_init::InitEvmDb;
+use crate::evm::env::BlockEnv;
 use crate::Evm;
+
+/// Converts an error from reth's RPC crates, such as [`EthApiError`], into the error object
+/// Citrea's RPC server returns.
+///
+/// reth builds these errors on its own fork of jsonrpsee, which is a different crate from the
+/// jsonrpsee Citrea serves with. The code, message and data are copied unchanged.
+pub fn into_rpc_error(
+    err: impl Into<reth_jsonrpsee_types::ErrorObject<'static>>,
+) -> ErrorObjectOwned {
+    let err = err.into();
+    ErrorObject::owned(err.code(), err.message(), err.data())
+}
 
 /// Applies all instances [`AccountOverride`] to the [`EvmDb`].
 pub(crate) fn apply_state_overrides<C: sov_modules_api::Context>(
@@ -47,53 +58,36 @@ pub(crate) fn apply_account_override<C: sov_modules_api::Context>(
     account_override: AccountOverride,
     db: &mut EvmDb<C>,
 ) -> EthResult<()> {
-    // we need to fetch the account via the `DatabaseRef` to not update the state of the account,
-    // which is modified via `Database::basic_ref`
-    let mut account_info = db.basic(account)?.unwrap_or_default();
+    let mut account_info = db.basic(&account).unwrap_or_default();
 
     if let Some(nonce) = account_override.nonce {
         account_info.nonce = nonce;
     }
     if let Some(code) = account_override.code {
         let code_hash = keccak256(&code);
-        let bytecode = revm::bytecode::Bytecode::new_raw_checked(code)
+        let bytecode = evm2::bytecode::Bytecode::new_raw_checked(code)
             .map_err(|err| EthApiError::InvalidBytecode(err.to_string()))?;
         db.insert_code(code_hash, bytecode);
-        account_info.code_hash = code_hash;
+        account_info.code_hash = (code_hash != KECCAK_EMPTY).then_some(code_hash);
     }
     if let Some(balance) = account_override.balance {
         account_info.balance = balance;
     }
 
-    db.override_account(&account, account_info.clone().into());
+    db.override_account(&account, account_info);
 
-    // Create a new account marked as touched
-    let mut acc = Account::from(account_info);
-    acc.mark_touch();
-
-    // We ensure that not both state and state_diff are set.
-    // If state is set, we must mark the account as "NewlyCreated", so that the old storage
-    // isn't read from
+    // `state` replaces the account's storage and `state_diff` patches it. Both write the given
+    // slots: Citrea's state cannot wipe an account's storage, so slots `state` leaves out keep
+    // their stored values, as before.
     match (account_override.state, account_override.state_diff) {
         (Some(_), Some(_)) => return Err(EthApiError::BothStateAndStateDiffInOverride(account)),
         (None, None) => {
             // nothing to do
         }
-        (Some(new_account_state), None) => {
-            // Destroy the account to ensure that its storage is cleared
-            let mut cleared = Account::default();
-            cleared.status = AccountStatus::SelfDestructed | AccountStatus::Touched;
-            db.commit(HashMap::from_iter([(account, cleared)]));
-            // Mark the account as created to ensure that old storage is not read
-            acc.mark_created();
-            db.override_set_account_storage(&account, new_account_state);
-        }
-        (None, Some(account_state_diff)) => {
-            db.override_set_account_storage(&account, account_state_diff);
+        (Some(storage), None) | (None, Some(storage)) => {
+            db.override_set_account_storage(&account, storage);
         }
     };
-
-    db.commit(HashMap::from_iter([(account, acc)]));
 
     Ok(())
 }

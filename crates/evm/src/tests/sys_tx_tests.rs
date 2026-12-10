@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 
+use alloy_consensus::constants::KECCAK_EMPTY;
 use alloy_eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M;
 use alloy_eips::{BlockNumberOrTag, Encodable2718};
-use alloy_primitives::{address, b256, hex, FixedBytes, Log, LogData, TxKind, U64};
+use alloy_primitives::{address, b256, hex, Bytes, FixedBytes, Log, LogData, TxKind, U256, U64};
 use alloy_rpc_types::{TransactionInput, TransactionRequest};
 use jsonrpsee::core::RpcResult;
-use revm::primitives::{Bytes, KECCAK_EMPTY, U256};
 use short_header_proof_provider::{
     ShortHeaderProofProvider, ShortHeaderProofProviderError, SHORT_HEADER_PROOF_PROVIDER,
 };
@@ -21,9 +21,9 @@ use sov_state::ProverStorage;
 
 use super::utils::commit;
 use crate::call::CallMessage;
+use crate::evm::l1_fee::L1_FEE_OVERHEAD;
 use crate::evm::primitive_types::CitreaReceiptWithBloom;
 use crate::evm::system_contracts::BitcoinLightClient;
-use crate::handler::L1_FEE_OVERHEAD;
 use crate::smart_contracts::{BlockHashContract, LogsContract, SimpleStorageContract};
 use crate::system_contracts::{BridgeWrapper, ProxyAdmin, WCBTC};
 use crate::system_events::{create_system_transactions, SystemEvent};

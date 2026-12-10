@@ -41,6 +41,7 @@ alloy-rpc-types = { workspace = true }
 alloy-rpc-types-eth = { workspace = true }
 alloy-rpc-types-txpool = { workspace = true }
 alloy-sol-types = { workspace = true }
+evm2 = { workspace = true, features = ["block"] }
 reth-chain-state = { workspace = true }
 reth-chainspec = { workspace = true }
 reth-db-models = { workspace = true }
@@ -55,7 +56,6 @@ reth-storage-api = { workspace = true, features = ["chain-state"] }
 reth-tasks = { workspace = true }
 reth-transaction-pool = { workspace = true }
 reth-trie = { workspace = true }
-revm = { workspace = true }
 
 # Sovereign SDK deps
 sov-accounts = { path = "../sovereign-sdk/module-system/module-implementations/sov-accounts", default-features = false }

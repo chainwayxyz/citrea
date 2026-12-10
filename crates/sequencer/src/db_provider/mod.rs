@@ -11,6 +11,7 @@ use alloy_rpc_types_eth::Block as AlloyRpcBlock;
 use alloy_serde::WithOtherFields;
 use citrea_evm::{Evm, EvmChainConfig};
 use citrea_stf::runtime::DefaultContext;
+use evm2::block::bundle_state::BundleState;
 use jsonrpsee::core::RpcResult;
 use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{Chain, ChainInfo, ChainSpec, ChainSpecBuilder, ChainSpecProvider};
@@ -28,7 +29,6 @@ use reth_storage_api::{
 };
 use reth_trie::updates::TrieUpdates;
 use reth_trie::{HashedPostState, HashedStorage, StorageMultiProof, StorageProof};
-use revm::database::BundleState;
 use sov_db::ledger_db::{LedgerDB, SharedLedgerOps as _};
 use sov_modules_api::{Spec, WorkingSet};
 
@@ -314,13 +314,6 @@ impl BlockHashReader for DbProvider {
         _end: BlockNumber,
     ) -> ProviderResult<Vec<B256>> {
         unimplemented!("canonical_hashes_range")
-    }
-
-    fn convert_block_hash(
-        &self,
-        _hash_or_number: BlockHashOrNumber,
-    ) -> ProviderResult<Option<B256>> {
-        unimplemented!("convert_block_hash")
     }
 }
 
@@ -660,27 +653,15 @@ impl StateRootProvider for DbProvider {
         unimplemented!("state_root_with_updates")
     }
 
-    fn state_root_from_nodes(&self, _input: reth_trie::TrieInput) -> ProviderResult<B256> {
-        unimplemented!("state_root_from_nodes")
-    }
-
     fn state_root_from_nodes_with_updates(
         &self,
-        _input: reth_trie::TrieInput,
+        _input: reth_trie::TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
         unimplemented!("state_root_from_nodes_with_updates")
     }
 }
 
 impl StateProofProvider for DbProvider {
-    fn multiproof(
-        &self,
-        _input: reth_trie::TrieInput,
-        _targets: reth_trie::MultiProofTargets,
-    ) -> ProviderResult<reth_trie::MultiProof> {
-        unimplemented!("multiproof")
-    }
-
     fn multiproof_v2(
         &self,
         _targets: reth_trie::MultiProofTargetsV2,
@@ -689,18 +670,12 @@ impl StateProofProvider for DbProvider {
         unimplemented!("multiproof_v2")
     }
 
-    fn proof(
-        &self,
-        _input: reth_trie::TrieInput,
-        _address: Address,
-        _slots: &[B256],
-    ) -> ProviderResult<reth_trie::AccountProof> {
+    fn proof(&self, _address: Address, _slots: &[B256]) -> ProviderResult<reth_trie::AccountProof> {
         unimplemented!("proof")
     }
 
     fn witness(
         &self,
-        _overlay: reth_trie::TrieInput,
         _target: reth_trie::HashedPostState,
         _mode: reth_trie::ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {

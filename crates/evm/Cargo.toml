@@ -42,17 +42,21 @@ alloy-rpc-types-eth = { workspace = true, optional = true }
 alloy-rpc-types-trace = { workspace = true, optional = true }
 alloy-serde = { workspace = true, optional = true }
 alloy-sol-types = { workspace = true }
+evm2 = { workspace = true, features = ["std", "map-foldhash", "bn"] }
+evm2-inspectors = { workspace = true, optional = true, features = ["std", "serde", "js-tracer"] }
 k256 = { workspace = true, features = ["schnorr"] }
+# Crypto backend for evm2's ECRECOVER and P256VERIFY. Same crates and versions revm used, so the
+# batch-proof guest keeps its SP1-accelerated patches (evm2's own k256/p256 0.14 have none).
+p256 = { workspace = true, features = ["ecdsa"] }
 reth-errors = { workspace = true, optional = true }
 reth-ethereum-primitives = { workspace = true, default-features = false }
+reth-jsonrpsee-core = { workspace = true, optional = true }
+reth-jsonrpsee-types = { workspace = true, optional = true }
 reth-primitives-traits = { workspace = true, default-features = false, features = ["serde"] }
 reth-rpc-eth-types = { workspace = true, optional = true }
-reth-rpc-server-types = { workspace = true, optional = true }
 reth-rpc-types-compat = { workspace = true, optional = true }
 reth-tasks = { workspace = true, optional = true }
 reth-transaction-pool = { workspace = true, optional = true }
-revm = { workspace = true, default-features = false }
-revm-inspectors = { workspace = true, optional = true, features = ["js-tracer"] }
 
 [dev-dependencies]
 alloy = { workspace = true, features = ["consensus", "providers", "signers", "signer-local"] }
@@ -84,18 +88,15 @@ native = [
   "sov-state/native",
   "sov-modules-api/native",
 
+  "dep:reth-jsonrpsee-core",
+  "dep:reth-jsonrpsee-types",
   "dep:reth-rpc-eth-types",
-  "dep:reth-rpc-server-types",
   "dep:reth-rpc-types-compat",
-  "revm/serde",
-  "revm/memory_limit",
-  "revm/optional_block_gas_limit",
-  "revm/optional_eip3607",
-  "revm/optional_no_base_fee",
+  "evm2/serde",
   "dep:reth-tasks",
   "dep:reth-transaction-pool",
   "alloy-consensus/secp256k1",
-  "dep:revm-inspectors",
+  "dep:evm2-inspectors",
   "dep:reth-errors",
   "dep:alloy-rpc-types",
   "dep:alloy-rpc-types-eth",

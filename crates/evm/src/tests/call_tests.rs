@@ -1,16 +1,15 @@
 use std::str::FromStr;
 
 use alloy::hex::FromHex;
+use alloy_consensus::constants::KECCAK_EMPTY;
 use alloy_consensus::TxReceipt;
 use alloy_eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M;
 use alloy_eips::{BlockId, BlockNumberOrTag};
-use alloy_primitives::{address, keccak256, Address, Bytes, TxKind, B256, U64};
+use alloy_primitives::{address, keccak256, Address, Bytes, TxKind, B256, U256, U64};
 use alloy_rpc_types::{TransactionInput, TransactionRequest};
 use citrea_primitives::min_base_fee_per_gas;
+use evm2::bytecode::Bytecode;
 use rand::thread_rng;
-use revm::primitives::{KECCAK_EMPTY, U256};
-use revm::state::Bytecode;
-use revm::Database;
 use secp256k1::SecretKey;
 use sov_modules_api::default_context::DefaultContext;
 use sov_modules_api::hooks::HookL2BlockInfo;
@@ -21,9 +20,9 @@ use sov_modules_api::{
 use sov_rollup_interface::spec::SpecId as SovSpecId;
 
 use crate::call::CallMessage;
+use crate::evm::l1_fee::{BROTLI_COMPRESSION_PERCENTAGE, L1_FEE_OVERHEAD};
 use crate::evm::primitive_types::CitreaReceiptWithBloom;
 use crate::evm::stored_bytecode::StoredBytecode;
-use crate::handler::{BROTLI_COMPRESSION_PERCENTAGE, L1_FEE_OVERHEAD};
 use crate::smart_contracts::{
     BlockHashContract, InfiniteLoopContract, LogsContract, SelfDestructorContract,
     SimpleStorageContract, TestContract,
@@ -713,8 +712,7 @@ fn test_block_gas_limit() {
 
     assert_eq!(
         evm.get_db(&mut working_set, SovSpecId::latest())
-            .basic(dev_signer.address())
-            .unwrap()
+            .basic(&dev_signer.address())
             .unwrap()
             .nonce,
         0

@@ -7,7 +7,7 @@ use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_rpc_types::{SyncInfo, SyncStatus as EthSyncStatus, Transaction};
 use alloy_rpc_types_txpool::TxpoolContent;
 use citrea_common::rpc::utils::internal_rpc_error;
-use citrea_evm::{Evm, RpcGasCap};
+use citrea_evm::{into_rpc_error, Evm, RpcGasCap};
 use citrea_stf::runtime::DefaultContext;
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::proc_macros::rpc;
@@ -223,7 +223,7 @@ impl SequencerRpcServer for SequencerRpcServerImpl {
     async fn eth_send_raw_transaction(&self, data: Bytes) -> RpcResult<B256> {
         debug!("Sequencer: eth_sendRawTransaction");
 
-        let recovered = recover_raw_transaction(data)?;
+        let recovered = recover_raw_transaction(data).map_err(into_rpc_error)?;
         let pool_transaction = EthPooledTransaction::from_pooled(recovered);
 
         let hash = self
@@ -231,7 +231,7 @@ impl SequencerRpcServer for SequencerRpcServerImpl {
             .mempool
             .add_external_transaction(pool_transaction)
             .await
-            .map_err(EthApiError::from)?;
+            .map_err(|err| into_rpc_error(EthApiError::from(err)))?;
 
         Ok(hash)
     }

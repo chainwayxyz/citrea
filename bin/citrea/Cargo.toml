@@ -97,7 +97,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 
-revm = { workspace = true }
+evm2 = { workspace = true }
 
 log = "0.4.34"
 rustc_version_runtime = { workspace = true }

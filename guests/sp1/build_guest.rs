@@ -68,6 +68,16 @@ fn build_guest(prefix: &str, da: &str) -> String {
         .arg("--rustflags=-Zmir-enable-passes=-SimplifyComparisonIntegral")
         // One cache for all guests, inside the directory that Docker builds mount.
         .env("CARGO_TARGET_DIR", &target);
+    if prefix == "BATCH_PROOF" {
+        // reth v2.12.1 and evm2 1.0.0 declare rust-version 1.100, newer than SP1's 1.96 toolchain.
+        // The one 1.100 API they use in the guest is evm2's core::mem::DropGuard, which Rust 1.100
+        // stabilized and 1.96 has behind the drop_guard feature. Drop both flags once SP1 ships
+        // Rust 1.100.
+        build.args([
+            "--ignore-rust-version",
+            "--rustflags=-Zcrate-attr=feature(drop_guard)",
+        ]);
+    }
     if env::var_os("CARGO_FEATURE_TESTING").is_some() {
         build.args(["--features", "testing"]);
     }

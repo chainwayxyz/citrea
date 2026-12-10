@@ -1,25 +1,23 @@
+use std::cell::RefCell;
 use std::str::FromStr;
 
 use alloy_eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M;
 use alloy_primitives::{Address, TxKind, U256};
+use evm2::interpreter::{GasTracker, InstrStop};
+use evm2::precompiles::secp256r1;
+use evm2::SpecId;
 use reth_ethereum_primitives::TransactionSigned;
 use reth_primitives_traits::Recovered;
-use revm::context::result::{ExecutionResult, Output};
-use revm::context::{BlockEnv, CfgEnv};
-use revm::precompile::secp256r1::P256VERIFY;
-use revm::precompile::{PrecompileHalt, PrecompileStatus};
-use revm::primitives::hardfork::SpecId;
-use revm::primitives::AddressMap;
-use revm::state::{Account, EvmStorageSlot};
-use revm::DatabaseCommit;
 use sov_modules_api::{Spec, SpecId as CitreaSpecId, StateValueAccessor, WorkingSet};
 use sov_prover_storage_manager::new_orphan_storage;
 
-use self::executor::CitreaEvm;
+use self::executor::{CitreaEvm, CitreaTxResult};
 use super::db::EvmDb;
 use super::db_init::InitEvmDb;
+use super::env::{BlockEnv, CfgEnv};
 use super::executor;
-use crate::evm::handler::{cancun, prague, CitreaChain};
+use super::state_writes::{AccountWrite, StateWrites};
+use crate::evm::handler::citrea_precompiles;
 use crate::evm::AccountInfo;
 use crate::smart_contracts::SimpleStorageContract;
 use crate::tests::test_signer::TestSigner;
@@ -29,33 +27,30 @@ type C = sov_modules_api::default_context::DefaultContext;
 
 use crate::tests::DEFAULT_CHAIN_ID;
 
+/// Address of the RIP-7212 `P256VERIFY` precompile.
+const P256VERIFY: Address = alloy_primitives::address!("0000000000000000000000000000000000000100");
+
 #[test]
 fn prague_p256verify_uses_rip7212_gas() {
-    let address = *P256VERIFY.address();
-    assert!(!cancun().contains(&address));
-    let precompile = prague().get(&address).unwrap();
+    assert!(!citrea_precompiles(SpecId::CANCUN)
+        .as_map()
+        .contains(&P256VERIFY));
+    assert!(citrea_precompiles(SpecId::PRAGUE)
+        .as_map()
+        .contains(&P256VERIFY));
 
-    let output = precompile.execute(&[], 3_450, 0).unwrap();
-    assert_eq!(output.status, PrecompileStatus::Success);
-    assert_eq!(output.gas_used, 3_450);
-    assert!(output.bytes.is_empty());
+    let mut gas = GasTracker::new_with_execution_gas_and_reservoir(3_450, 0);
+    let output = secp256r1::run(&[], &mut gas).unwrap();
+    assert_eq!(gas.remaining(), 0);
+    assert!(output.bytes().is_empty());
 
-    let output = precompile.execute(&[], 3_449, 0).unwrap();
-    assert_eq!(
-        output.status,
-        PrecompileStatus::Halt(PrecompileHalt::OutOfGas)
-    );
+    let mut gas = GasTracker::new_with_execution_gas_and_reservoir(3_449, 0);
+    assert!(secp256r1::run(&[], &mut gas).unwrap_err().is_oog());
 }
 
 mod prague_regressions {
-    use revm::bytecode::opcode::{BALANCE, MSTORE, POP, PUSH0, PUSH1, PUSH20, SSTORE, STOP};
-    use revm::context::result::{HaltReason, OutOfGasError};
-    use revm::context::JournalTr;
-    use revm::handler::precompile_output_to_interpreter_result;
-    use revm::interpreter::InstructionResult;
-    use revm::precompile::PrecompileOutput;
-    use revm::state::Bytecode;
-    use revm::Journal;
+    use evm2::bytecode::Bytecode;
+    use evm2::interpreter::op::{BALANCE, MSTORE, POP, PUSH0, PUSH1, PUSH20, SSTORE, STOP};
 
     use super::*;
     use crate::call::get_cfg_env;
@@ -90,17 +85,14 @@ mod prague_regressions {
         );
     }
 
-    fn executor<'a, 'db>(
-        db: EvmDb<'db, C>,
-        chain: &'a mut CitreaChain,
-    ) -> CitreaEvm<'a, EvmDb<'db, C>> {
+    fn executor<'r, 'db>(db: &'r RefCell<EvmDb<'db, C>>) -> CitreaEvm<'r, 'db, C> {
         let spec = crate::citrea_spec_id_to_evm_spec_id(CitreaSpecId::Pomelo);
         assert_eq!(spec, SpecId::PRAGUE);
         CitreaEvm::new(
             db,
-            BlockEnv::default(),
-            get_cfg_env(EvmChainConfig::default(), spec),
-            chain,
+            &BlockEnv::default(),
+            &get_cfg_env(EvmChainConfig::default(), spec),
+            0,
         )
     }
 
@@ -114,8 +106,8 @@ mod prague_regressions {
                 contract,
                 Bytecode::new_raw(vec![PUSH1, 1, PUSH0, SSTORE, STOP].into()),
             );
-            let mut chain = CitreaChain::new(0);
-            let mut evm = executor(db, &mut chain);
+            let db = RefCell::new(db);
+            let mut evm = executor(&db);
             // Account sequence numbers. Integer literals bound to `nonce` are what
             // CodeQL reports as hard-coded cryptographic nonces.
             for (nonce, (address, data, value, gas_used)) in [
@@ -132,10 +124,10 @@ mod prague_regressions {
                     .try_into()
                     .unwrap();
                 let result = evm.transact(&tx).unwrap();
-                assert!(result.result.is_success());
-                assert_eq!(result.result.tx_gas_used(), gas_used);
-                assert_eq!(result.result.gas().block_state_gas_used(), 0);
-                evm.commit(result.state);
+                assert!(result.is_success());
+                assert_eq!(result.tx_gas_used(), gas_used);
+                assert_eq!(result.state_gas_spent(), 0);
+                evm.commit(&result.ext.writes);
             }
         });
     }
@@ -153,8 +145,8 @@ mod prague_regressions {
             }
             code.push(STOP);
             insert_contract(&mut db, contract, Bytecode::new_raw(code.into()));
-            let mut chain = CitreaChain::new(0);
-            let mut evm = executor(db, &mut chain);
+            let db = RefCell::new(db);
+            let mut evm = executor(&db);
             for nonce in 0..2 {
                 let tx = signer
                     .sign_default_transaction(TxKind::Call(contract), vec![], nonce, 0)
@@ -162,37 +154,10 @@ mod prague_regressions {
                     .try_into()
                     .unwrap();
                 let result = evm.transact(&tx).unwrap();
-                assert!(result.result.is_success());
-                assert_eq!(result.result.tx_gas_used(), 23_710);
-                evm.commit(result.state);
+                assert!(result.is_success());
+                assert_eq!(result.tx_gas_used(), 23_710);
+                evm.commit(&result.ext.writes);
             }
-        });
-    }
-
-    #[test]
-    fn prague_discard_clears_access_list_warmth() {
-        with_db(|db, _| {
-            let mut journal = Journal::<_>::new(db);
-            journal.set_spec_id(SpecId::PRAGUE);
-            let address = Address::repeat_byte(0xaa);
-            journal.warm_access_list(AddressMap::from_iter([(address, Default::default())]));
-            assert!(!journal.load_account(address).unwrap().is_cold);
-            journal.discard_tx();
-            assert!(journal.load_account(address).unwrap().is_cold);
-        });
-    }
-
-    #[test]
-    fn prague_delegation_preserves_the_authority_account_nonemptiness() {
-        with_db(|mut db, _| {
-            let authority = Address::repeat_byte(0xaa);
-            let target = Address::repeat_byte(0xbb);
-            insert_contract(&mut db, authority, Bytecode::new_eip7702(target));
-            let mut journal = Journal::<_>::new(db);
-            journal.set_spec_id(SpecId::PRAGUE);
-            let account = journal.load_account_delegated(authority).unwrap();
-            assert!(!account.data.is_empty);
-            assert_eq!(account.data.is_delegate_account_cold, Some(true));
         });
     }
 
@@ -205,13 +170,13 @@ mod prague_regressions {
                 contract,
                 Bytecode::new_raw(vec![PUSH0, PUSH1, 32, MSTORE, STOP].into()),
             );
-            let mut chain = CitreaChain::new(0);
-            let mut evm = executor(db, &mut chain);
+            let db = RefCell::new(db);
+            let mut evm = executor(&db);
             // Account sequence numbers. Integer literals bound to `nonce` are what
             // CodeQL reports as hard-coded cryptographic nonces.
             for (nonce, (address, gas_limit, reason)) in [
-                (contract, 21_008, OutOfGasError::Memory),
-                (*P256VERIFY.address(), 24_449, OutOfGasError::Precompile),
+                (contract, 21_008, InstrStop::MemoryOOG),
+                (P256VERIFY, 24_449, InstrStop::PrecompileOOG),
             ]
             .into_iter()
             .enumerate()
@@ -229,28 +194,83 @@ mod prague_regressions {
                     .try_into()
                     .unwrap();
                 let result = evm.transact(&tx).unwrap();
-                assert!(
-                    matches!(
-                        result.result,
-                        ExecutionResult::Halt { reason: HaltReason::OutOfGas(actual), .. }
-                            if actual == reason
-                    ),
-                    "{:?}",
-                    result.result
-                );
-                assert_eq!(result.result.tx_gas_used(), gas_limit);
-                evm.commit(result.state);
+                assert!(result.is_halt(), "{result:?}");
+                assert_eq!(result.stop, reason);
+                assert_eq!(result.tx_gas_used(), gas_limit);
+                evm.commit(&result.ext.writes);
             }
         });
     }
+}
 
-    #[test]
-    fn precompile_gas_accounting_rejects_an_over_budget_report() {
-        let report = PrecompileOutput::new(101, Default::default(), 0);
-        let result = precompile_output_to_interpreter_result(report, 100);
-        assert_eq!(result.result, InstructionResult::PrecompileOOG);
-        assert_eq!(result.gas.remaining(), 0);
-        assert_eq!(result.gas.total_gas_spent(), 100);
+/// Before Pomelo, Citrea committed every storage slot a transaction loaded. revm 21, which
+/// executed those blocks, loaded a transaction's access-list slots before execution, so an
+/// access-listed slot the transaction never reads was still committed, as a zero for one that
+/// was never written. That write is a new state tree entry, so it is part of historical state
+/// roots. From Pomelo only changed slots are committed.
+#[test]
+fn access_list_slots_are_committed_before_pomelo_only() {
+    use alloy_eips::eip2930::{AccessList, AccessListItem};
+    use evm2::bytecode::Bytecode;
+    use evm2::interpreter::op::STOP;
+
+    use crate::call::get_cfg_env;
+    use crate::evm::EvmChainConfig;
+
+    let contract = Address::repeat_byte(0xbb);
+    let slot = U256::from(7);
+    for (citrea_spec, committed) in [
+        (CitreaSpecId::TangeloSelfdestructFix, Some(U256::ZERO)),
+        (CitreaSpecId::Pomelo, None),
+    ] {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let mut working_set = WorkingSet::new(new_orphan_storage(tmpdir.path()).unwrap());
+        let evm = Evm::<C>::default();
+        let signer = TestSigner::new_default();
+        {
+            let mut db = evm.get_db(&mut working_set, citrea_spec);
+            db.insert_account_info(
+                signer.address(),
+                AccountInfo {
+                    balance: U256::from(10u128.pow(20)),
+                    ..Default::default()
+                },
+            );
+            let code = Bytecode::new_raw(vec![STOP].into());
+            let code_hash = code.hash_slow();
+            db.insert_code(code_hash, code);
+            db.insert_account_info(
+                contract,
+                AccountInfo {
+                    code_hash: Some(code_hash),
+                    nonce: 1,
+                    ..Default::default()
+                },
+            );
+
+            let access_list = AccessList(vec![AccessListItem {
+                address: contract,
+                storage_keys: vec![slot.into()],
+            }]);
+            let tx = signer
+                .sign_transaction_with_access_list(TxKind::Call(contract), 0, access_list)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let spec = crate::citrea_spec_id_to_evm_spec_id(citrea_spec);
+            let result = execute_tx(
+                &RefCell::new(db),
+                BlockEnv::default(),
+                &tx,
+                get_cfg_env(EvmChainConfig::default(), spec),
+            );
+            assert!(result.is_success());
+        }
+        assert_eq!(
+            evm.storage_get(&contract, &slot, &mut working_set),
+            committed,
+            "{citrea_spec:?}"
+        );
     }
 }
 
@@ -274,19 +294,15 @@ fn db_commit_pre_sload_fix_persists_unchanged_storage_slots() {
     let address = Address::from([0x44; 20]);
     let key = U256::from(0x1234);
 
-    let mut account = Account::default();
-    account.mark_touch();
-    account
-        .storage
-        .insert(key, EvmStorageSlot::new(U256::ZERO, Default::default()));
-
-    let mut changes = AddressMap::default();
-    changes.insert(address, account);
+    let changes: StateWrites =
+        [AccountWrite::empty(address).with_slot(key, U256::ZERO, U256::ZERO)]
+            .into_iter()
+            .collect();
 
     {
         let mut evm_db: EvmDb<'_, C> =
             EvmDb::new(&evm, &mut working_set, CitreaSpecId::TangeloSelfdestructFix);
-        evm_db.commit(changes);
+        evm_db.commit(&changes);
     }
 
     assert_eq!(
@@ -307,23 +323,15 @@ fn db_commit_sload_fix_skips_unchanged_storage_slots() {
     let changed_key = U256::from(0x5678);
     let changed_value = U256::from(0x09);
 
-    let mut account = Account::default();
-    account.mark_touch();
-    account.storage.insert(
-        unchanged_key,
-        EvmStorageSlot::new(U256::ZERO, Default::default()),
-    );
-    account.storage.insert(
-        changed_key,
-        EvmStorageSlot::new_changed(U256::ZERO, changed_value, Default::default()),
-    );
-
-    let mut changes = AddressMap::default();
-    changes.insert(address, account);
+    let changes: StateWrites = [AccountWrite::empty(address)
+        .with_slot(unchanged_key, U256::ZERO, U256::ZERO)
+        .with_slot(changed_key, U256::ZERO, changed_value)]
+    .into_iter()
+    .collect();
 
     {
         let mut evm_db: EvmDb<'_, C> = EvmDb::new(&evm, &mut working_set, CitreaSpecId::Pomelo);
-        evm_db.commit(changes);
+        evm_db.commit(&changes);
     }
 
     assert_eq!(
@@ -345,16 +353,11 @@ fn db_commit_pomelo_selfdestruct_does_not_allocate_an_empty_account() {
     let evm = Evm::<C>::default();
     let address = Address::from([0x46; 20]);
 
-    let mut account = Account::new_not_existing(Default::default());
-    account.mark_touch();
-    account.mark_selfdestruct();
-
-    let mut changes = AddressMap::default();
-    changes.insert(address, account);
+    let changes: StateWrites = [AccountWrite::destroyed(address)].into_iter().collect();
 
     {
         let mut evm_db: EvmDb<'_, C> = EvmDb::new(&evm, &mut working_set, CitreaSpecId::Pomelo);
-        evm_db.commit(changes);
+        evm_db.commit(&changes);
     }
 
     assert!(!evm.account_exists(&address, &mut working_set));
@@ -375,17 +378,12 @@ fn db_commit_pre_pomelo_selfdestruct_preserves_legacy_empty_account() {
     let evm = Evm::<C>::default();
     let address = Address::from([0x47; 20]);
 
-    let mut account = Account::new_not_existing(Default::default());
-    account.mark_touch();
-    account.mark_selfdestruct();
-
-    let mut changes = AddressMap::default();
-    changes.insert(address, account);
+    let changes: StateWrites = [AccountWrite::destroyed(address)].into_iter().collect();
 
     {
         let mut evm_db: EvmDb<'_, C> =
             EvmDb::new(&evm, &mut working_set, CitreaSpecId::TangeloSelfdestructFix);
-        evm_db.commit(changes);
+        evm_db.commit(&changes);
     }
 
     assert_eq!(
@@ -412,11 +410,10 @@ fn simple_contract_execution<C: sov_modules_api::Context>(mut evm_db: EvmDb<C>) 
     );
 
     let contract = SimpleStorageContract::default();
+    let evm_db = RefCell::new(evm_db);
 
     let mut cfg_env = CfgEnv::new_with_spec(SpecId::CANCUN);
     cfg_env.chain_id = DEFAULT_CHAIN_ID;
-
-    let mut citrea_ext = CitreaChain::new(0);
 
     let contract_address: Address = {
         let tx = dev_signer
@@ -429,7 +426,7 @@ fn simple_contract_execution<C: sov_modules_api::Context>(mut evm_db: EvmDb<C>) 
             ..Default::default()
         };
 
-        let result = execute_tx(&mut evm_db, block_env, tx, cfg_env.clone(), &mut citrea_ext);
+        let result = execute_tx(&evm_db, block_env, tx, cfg_env.clone());
         contract_address(&result).expect("Expected successful contract creation")
     };
 
@@ -443,13 +440,8 @@ fn simple_contract_execution<C: sov_modules_api::Context>(mut evm_db: EvmDb<C>) 
             .unwrap();
         let tx = &tx.try_into().unwrap();
 
-        execute_tx(
-            &mut evm_db,
-            BlockEnv::default(),
-            tx,
-            cfg_env.clone(),
-            &mut citrea_ext,
-        );
+        let result = execute_tx(&evm_db, BlockEnv::default(), tx, cfg_env.clone());
+        assert!(result.is_success());
     }
 
     let get_res = {
@@ -461,13 +453,7 @@ fn simple_contract_execution<C: sov_modules_api::Context>(mut evm_db: EvmDb<C>) 
 
         let tx = &tx.try_into().unwrap();
 
-        let result = execute_tx(
-            &mut evm_db,
-            BlockEnv::default(),
-            tx,
-            cfg_env.clone(),
-            &mut citrea_ext,
-        );
+        let result = execute_tx(&evm_db, BlockEnv::default(), tx, cfg_env.clone());
 
         let out = output(result);
         U256::from_be_slice(out.to_vec().as_slice())
@@ -483,50 +469,34 @@ fn simple_contract_execution<C: sov_modules_api::Context>(mut evm_db: EvmDb<C>) 
             .unwrap();
         let tx = &tx.try_into().unwrap();
 
-        let result = execute_tx(
-            &mut evm_db,
-            BlockEnv::default(),
-            tx,
-            cfg_env.clone(),
-            &mut citrea_ext,
-        );
+        let result = execute_tx(&evm_db, BlockEnv::default(), tx, cfg_env.clone());
 
-        assert!(matches!(result, ExecutionResult::Revert { .. }));
+        assert!(result.is_revert());
     }
 }
 
-fn contract_address(result: &ExecutionResult) -> Option<Address> {
-    match result {
-        ExecutionResult::Success {
-            output: Output::Create(_, Some(addr)),
-            ..
-        } => Some(*addr),
-        _ => None,
-    }
+fn contract_address(result: &CitreaTxResult) -> Option<Address> {
+    result
+        .is_success()
+        .then_some(result.created_address)
+        .flatten()
 }
 
-fn output(result: ExecutionResult) -> alloy_primitives::Bytes {
-    match result {
-        ExecutionResult::Success { output, .. } => match output {
-            Output::Call(out) => out,
-            Output::Create(out, _) => out,
-        },
-        _ => panic!("Expected successful ExecutionResult"),
-    }
+fn output(result: CitreaTxResult) -> alloy_primitives::Bytes {
+    assert!(result.is_success(), "Expected successful result");
+    result.output
 }
 
 pub(crate) fn execute_tx<C: sov_modules_api::Context>(
-    db: &mut EvmDb<C>,
+    db: &RefCell<EvmDb<C>>,
     block_env: BlockEnv,
     tx: &Recovered<TransactionSigned>,
     config_env: CfgEnv,
-    ext: &mut CitreaChain,
-) -> ExecutionResult {
-    let mut evm = CitreaEvm::new(db, block_env, config_env, ext);
+) -> CitreaTxResult {
+    let mut evm = CitreaEvm::new(db, &block_env, &config_env, 0);
     let res = evm.transact(tx).unwrap();
-    evm.commit(res.state);
-
-    res.result
+    evm.commit(&res.ext.writes);
+    res
 }
 
 /// Contract code is committed to state only as `keccak256(runtime bytes)`, so everything
@@ -542,10 +512,8 @@ mod bytecode_canonicalization {
     use std::str::FromStr;
 
     use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
-    use revm::bytecode::opcode::{JUMPDEST, POP, PUSH1, STOP};
-    use revm::primitives::AddressMap;
-    use revm::state::{Account, AccountInfo, Bytecode};
-    use revm::{Database, DatabaseCommit};
+    use evm2::bytecode::Bytecode;
+    use evm2::interpreter::op::{JUMPDEST, POP, PUSH1, STOP};
     use sov_modules_api::default_context::ZkDefaultContext;
     use sov_modules_api::{SpecId as CitreaSpecId, StateMapAccessor, WorkingSet};
     use sov_prover_storage_manager::new_orphan_storage;
@@ -553,6 +521,7 @@ mod bytecode_canonicalization {
 
     use super::C;
     use crate::evm::db::{DBError, EvmDb};
+    use crate::evm::state_writes::{AccountWrite, StateWrites};
     use crate::evm::stored_bytecode::StoredBytecode;
     use crate::smart_contracts::SimpleStorageContract;
     use crate::tests::utils::{commit, config_push_contracts};
@@ -584,7 +553,7 @@ mod bytecode_canonicalization {
 
         let mut working_set = WorkingSet::new(storage);
         let mut db: EvmDb<'_, C> = evm.get_db(&mut working_set, CitreaSpecId::latest());
-        db.code_by_hash(code_hash)
+        db.code_by_hash(&code_hash)
     }
 
     /// The legacy value for `raw` with jump-table bit `pc` set to `valid`.
@@ -616,7 +585,7 @@ mod bytecode_canonicalization {
             assert_eq!(read.is_eip7702(), expected.is_eip7702());
             if let Some(table) = expected.legacy_jump_table() {
                 let read_table = read.legacy_jump_table().unwrap();
-                for pc in 0..read.bytecode().len() {
+                for pc in 0..read.bytes().len() {
                     assert_eq!(read_table.is_valid(pc), table.is_valid(pc), "pc {pc}");
                 }
             }
@@ -745,22 +714,12 @@ mod bytecode_canonicalization {
         (code_hash, honest, forged)
     }
 
-    /// A deployment of `code` at `address`, shaped the way revm hands it to
-    /// `DatabaseCommit::commit`.
-    fn deployment(address: Address, code_hash: B256, code: &Bytecode) -> AddressMap<Account> {
-        let mut account = Account::from(AccountInfo {
-            balance: U256::ZERO,
-            nonce: 1,
-            code_hash,
-            code: Some(code.clone()),
-            account_id: None,
-        });
-        account.mark_created();
-        account.mark_touch();
-
-        let mut changes = AddressMap::default();
-        changes.insert(address, account);
-        changes
+    /// The writes of a deployment of `code` at `address`.
+    fn deployment(address: Address, code_hash: B256, code: &Bytecode) -> StateWrites {
+        let write =
+            AccountWrite::touched(address, U256::ZERO, 1, code_hash).with_new_code(code.clone());
+        assert_eq!(write.code_hash, code_hash);
+        [write].into_iter().collect()
     }
 
     /// Regression test. `verify_code` only runs on a read that *misses* the offchain
@@ -789,9 +748,9 @@ mod bytecode_canonicalization {
         // deploys a contract and then calls it produces.
         let mut working_set = WorkingSet::new(storage);
         let mut db: EvmDb<'_, C> = evm.get_db(&mut working_set, CitreaSpecId::latest());
-        db.commit(deployment(Address::from([0x42; 20]), code_hash, &honest));
+        db.commit(&deployment(Address::from([0x42; 20]), code_hash, &honest));
 
-        let read = db.code_by_hash(code_hash).unwrap();
+        let read = db.code_by_hash(&code_hash).unwrap();
         assert_eq!(
             StoredBytecode::from_runtime(&read),
             stored(RUNTIME.to_vec())
@@ -819,7 +778,7 @@ mod bytecode_canonicalization {
         for address in [first, second] {
             let mut working_set = WorkingSet::new(storage.clone());
             evm.get_db(&mut working_set, CitreaSpecId::latest())
-                .commit(deployment(address, code_hash, &honest));
+                .commit(&deployment(address, code_hash, &honest));
             commit(working_set, storage.clone());
         }
 
@@ -827,9 +786,9 @@ mod bytecode_canonicalization {
         // storage and goes through `verify_code`.
         let mut working_set = WorkingSet::new(storage);
         let mut db: EvmDb<'_, C> = evm.get_db(&mut working_set, CitreaSpecId::latest());
-        db.commit(deployment(first, code_hash, &honest));
+        db.commit(&deployment(first, code_hash, &honest));
 
-        let read = db.code_by_hash(code_hash).unwrap();
+        let read = db.code_by_hash(&code_hash).unwrap();
         assert_eq!(read.original_byte_slice(), runtime.as_ref());
     }
 
@@ -848,7 +807,7 @@ mod bytecode_canonicalization {
         let mut working_set = WorkingSet::new(storage);
         let _ = evm
             .get_db(&mut working_set, CitreaSpecId::latest())
-            .code_by_hash(code_hash);
+            .code_by_hash(&code_hash);
         let offchain_witness = working_set.checkpoint().freeze_offchain().1;
 
         let evm_zk = Evm::<ZkDefaultContext>::default();
@@ -856,7 +815,7 @@ mod bytecode_canonicalization {
             WorkingSet::with_witness(ZkStorage::new(), Witness::default(), offchain_witness);
         evm_zk
             .get_db(&mut zk_working_set, CitreaSpecId::latest())
-            .code_by_hash(code_hash)
+            .code_by_hash(&code_hash)
     }
 
     #[test]
@@ -888,12 +847,12 @@ mod bytecode_canonicalization {
 
         let mut working_set = WorkingSet::new(storage.clone());
         evm.get_db(&mut working_set, CitreaSpecId::latest())
-            .commit(deployment(Address::from([0x42; 20]), code_hash, &honest));
+            .commit(&deployment(Address::from([0x42; 20]), code_hash, &honest));
         commit(working_set, storage.clone());
 
         let mut working_set = WorkingSet::new(storage);
         let mut db: EvmDb<'_, C> = evm.get_db(&mut working_set, CitreaSpecId::latest());
-        let read = db.code_by_hash(code_hash).unwrap();
+        let read = db.code_by_hash(&code_hash).unwrap();
         assert_eq!(
             StoredBytecode::from_runtime(&read),
             stored(RUNTIME.to_vec())
