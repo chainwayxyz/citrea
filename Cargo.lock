@@ -2162,7 +2162,7 @@ dependencies = [
 
 [[package]]
 name = "bitcoin-da"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2783,7 +2783,7 @@ dependencies = [
 
 [[package]]
 name = "citrea"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -2862,7 +2862,7 @@ dependencies = [
 
 [[package]]
 name = "citrea-batch-prover"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -2910,7 +2910,7 @@ dependencies = [
 
 [[package]]
 name = "citrea-cli"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "citrea-batch-prover",
@@ -2929,7 +2929,7 @@ dependencies = [
 
 [[package]]
 name = "citrea-common"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "alloy-consensus 2.7.0",
  "alloy-primitives",
@@ -3000,7 +3000,7 @@ dependencies = [
 
 [[package]]
 name = "citrea-evm"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "alloy",
  "alloy-consensus 2.7.0",
@@ -3059,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "citrea-fullnode"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -3097,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "citrea-light-client-prover"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "alloy-primitives",
  "alloy-signer 2.7.0",
@@ -3134,7 +3134,7 @@ dependencies = [
 
 [[package]]
 name = "citrea-primitives"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "alloy-eips 2.7.0",
  "brotli",
@@ -3145,7 +3145,7 @@ dependencies = [
 
 [[package]]
 name = "citrea-sequencer"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "alloy-eips 2.7.0",
  "alloy-genesis",
@@ -3208,7 +3208,7 @@ dependencies = [
 
 [[package]]
 name = "citrea-sp1"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3228,18 +3228,18 @@ dependencies = [
 
 [[package]]
 name = "citrea-sp1-batch-proof"
-version = "3.0.0"
+version = "3.0.1"
 
 [[package]]
 name = "citrea-sp1-light-client"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "citrea-sp1-batch-proof",
 ]
 
 [[package]]
 name = "citrea-stf"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "borsh",
@@ -3269,7 +3269,7 @@ dependencies = [
 
 [[package]]
 name = "citrea-storage-ops"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "citrea-common",
@@ -4474,7 +4474,7 @@ dependencies = [
 
 [[package]]
 name = "ethereum-rpc"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "alloy-consensus 2.7.0",
  "alloy-network 2.7.0",
@@ -5777,7 +5777,7 @@ dependencies = [
 
 [[package]]
 name = "integration-tests"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "borsh",
@@ -6261,7 +6261,7 @@ checksum = "a4933f3f57a8e9d9da04db23fb153356ecaf00cbd14aee46279c33dc80925c37"
 
 [[package]]
 name = "l2-block-rule-enforcer"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "borsh",
  "chrono",
@@ -6333,9 +6333,9 @@ dependencies = [
 
 [[package]]
 name = "librocksdb-sys"
-version = "0.17.3+10.4.2"
+version = "0.19.0+11.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cef2a00ee60fe526157c9023edab23943fae1ce2ab6f4abb2a807c1746835de9"
+checksum = "4f45e86edad8e88efe97dbf384b4e48e1ff0f111eabf154c7b09d7a1e5fb573c"
 dependencies = [
  "bindgen",
  "bzip2-sys",
@@ -6343,6 +6343,7 @@ dependencies = [
  "libc",
  "libz-sys",
  "lz4-sys",
+ "rustflags",
  "tikv-jemalloc-sys",
 ]
 
@@ -7785,7 +7786,7 @@ dependencies = [
 
 [[package]]
 name = "prover-services"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9107,9 +9108,9 @@ dependencies = [
 
 [[package]]
 name = "rocksdb"
-version = "0.24.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddb7af00d2b17dbd07d82c0063e25411959748ff03e8d4f96134c2ff41fce34f"
+checksum = "d8d90add70d1d420ee487bce4a1449880a8d147451c6051b2ee5f8354553dcbf"
 dependencies = [
  "libc",
  "librocksdb-sys",
@@ -9278,6 +9279,12 @@ dependencies = [
  "rustc_version 0.4.1",
  "semver 1.0.26",
 ]
+
+[[package]]
+name = "rustflags"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a39e0e9135d7a7208ee80aa4e3e4b88f0f5ad7be92153ed70686c38a03db2e63"
 
 [[package]]
 name = "rustix"
@@ -9980,7 +9987,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "short-header-proof-provider"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "borsh",
  "futures",
@@ -10528,7 +10535,7 @@ dependencies = [
 
 [[package]]
 name = "sov-accounts"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "borsh",
  "hex",
@@ -10548,7 +10555,7 @@ dependencies = [
 
 [[package]]
 name = "sov-db"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -10571,7 +10578,7 @@ dependencies = [
 
 [[package]]
 name = "sov-keys"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "borsh",
  "derive_more 2.1.1",
@@ -10588,7 +10595,7 @@ dependencies = [
 
 [[package]]
 name = "sov-ledger-rpc"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -10604,7 +10611,7 @@ dependencies = [
 
 [[package]]
 name = "sov-mock-da"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10623,7 +10630,7 @@ dependencies = [
 
 [[package]]
 name = "sov-mock-zkvm"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10636,7 +10643,7 @@ dependencies = [
 
 [[package]]
 name = "sov-modules-api"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "bech32 0.9.1",
@@ -10667,7 +10674,7 @@ dependencies = [
 
 [[package]]
 name = "sov-modules-core"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "bech32 0.9.1",
@@ -10693,7 +10700,7 @@ dependencies = [
 
 [[package]]
 name = "sov-modules-macros"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "borsh",
  "jsonrpsee",
@@ -10711,7 +10718,7 @@ dependencies = [
 
 [[package]]
 name = "sov-modules-rollup-blueprint"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10733,7 +10740,7 @@ dependencies = [
 
 [[package]]
 name = "sov-modules-stf-blueprint"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "borsh",
@@ -10753,7 +10760,7 @@ dependencies = [
 
 [[package]]
 name = "sov-prover-storage-manager"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "rand 0.8.8",
@@ -10767,7 +10774,7 @@ dependencies = [
 
 [[package]]
 name = "sov-rollup-interface"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -10792,7 +10799,7 @@ dependencies = [
 
 [[package]]
 name = "sov-schema-db"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -10808,7 +10815,7 @@ dependencies = [
 
 [[package]]
 name = "sov-state"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -11777,9 +11784,9 @@ dependencies = [
 
 [[package]]
 name = "tikv-jemalloc-sys"
-version = "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7"
+version = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd8aa5b2ab86a2cefa406d889139c162cbb230092f7d1d7cbc1716405d852a3b"
+checksum = "1a2825c78386b4ae0314074867860ba9577875de945f05992c38815cbec327f0"
 dependencies = [
  "cc",
  "libc",
