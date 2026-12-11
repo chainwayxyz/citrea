@@ -1,8 +1,8 @@
 use std::str::FromStr;
 
+use alloy_consensus::constants::KECCAK_EMPTY;
 use alloy_consensus::TxReceipt;
-use alloy_primitives::{address, keccak256, Address, Bytes, TxKind};
-use revm::primitives::{KECCAK_EMPTY, U256};
+use alloy_primitives::{address, keccak256, Address, Bytes, TxKind, U256};
 use sov_modules_api::default_context::DefaultContext;
 use sov_modules_api::hooks::HookL2BlockInfo;
 use sov_modules_api::utils::generate_address;

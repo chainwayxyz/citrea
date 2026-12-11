@@ -83,6 +83,30 @@ impl TestSigner {
         Ok(RlpEvmTransaction { rlp: buf })
     }
 
+    /// Signs a default Eip1559 transaction that calls `to` with `access_list`.
+    pub(crate) fn sign_transaction_with_access_list(
+        &self,
+        to: TxKind,
+        nonce: u64,
+        access_list: alloy_eips::eip2930::AccessList,
+    ) -> Result<RlpEvmTransaction, SignError> {
+        let reth_tx = RethTxEip1559 {
+            to,
+            nonce,
+            chain_id: DEFAULT_CHAIN_ID,
+            gas_limit: 1_000_000u64,
+            max_fee_per_gas: 100000000000u128,
+            access_list,
+            ..Default::default()
+        };
+
+        let reth_tx = RethTransaction::Eip1559(reth_tx);
+        let signed = self.signer.sign_transaction(reth_tx, self.address)?;
+        let mut buf = vec![];
+        signed.encode_2718(&mut buf);
+        Ok(RlpEvmTransaction { rlp: buf })
+    }
+
     /// Signs default Eip1559 transaction with to, data, gas limit and nonce overridden.
     pub(crate) fn sign_default_transaction_with_fee_and_gas_limit(
         &self,

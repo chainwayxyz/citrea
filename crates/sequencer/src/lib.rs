@@ -45,7 +45,7 @@ use deposit_data_mempool::DepositDataMempool;
 use jsonrpsee::RpcModule;
 use mempool::CitreaMempool;
 use parking_lot::Mutex;
-use reth_provider::CanonStateNotification;
+use reth_chain_state::CanonStateNotification;
 use reth_tasks::TaskExecutor;
 use reth_transaction_pool::maintain::{maintain_transaction_pool_future, MaintainPoolConfig};
 pub use rpc::SequencerRpcClient;

@@ -4,12 +4,11 @@ use std::str::FromStr;
 use alloy_eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M;
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::map::AddressMap;
-use alloy_primitives::{Address, Bytes, TxKind, B256};
+use alloy_primitives::{Address, Bytes, TxKind, B256, U256};
 use alloy_rpc_types::state::AccountOverride;
 use alloy_rpc_types::{BlockId, BlockOverrides, TransactionInput, TransactionRequest};
 use jsonrpsee::core::RpcResult;
 use reth_rpc_eth_types::RpcInvalidTransactionError;
-use revm::primitives::U256;
 use sov_db::ledger_db::LedgerDB;
 use sov_modules_api::default_context::DefaultContext;
 use sov_modules_api::hooks::HookL2BlockInfo;
@@ -22,7 +21,7 @@ use crate::tests::get_test_seq_pub_key;
 use crate::tests::queries::{init_evm, init_evm_single_block};
 use crate::tests::test_signer::TestSigner;
 use crate::tests::utils::{create_contract_message, get_evm, get_evm_config, get_fork_fn_latest};
-use crate::{CallMessage, Evm, RpcGasCap, RPC_DEFAULT_GAS_CAP};
+use crate::{into_rpc_error, CallMessage, Evm, RpcGasCap, RPC_DEFAULT_GAS_CAP};
 
 type C = DefaultContext;
 
@@ -262,11 +261,12 @@ fn call_with_high_gas_price() {
 
     assert_eq!(
         call_result,
-        Err(RpcInvalidTransactionError::InsufficientFunds {
-            cost: U256::from(1000000000000000000000000000u128),
-            balance: U256::from(99999574234737852931u128)
-        }
-        .into())
+        Err(into_rpc_error(
+            RpcInvalidTransactionError::InsufficientFunds {
+                cost: U256::from(1000000000000000000000000000u128),
+                balance: U256::from(99999574234737852931u128)
+            }
+        ))
     );
 }
 
@@ -296,9 +296,16 @@ fn test_eip1559_fields_call() {
         Some(u128::MAX),
         Some(u128::MAX),
     );
-    assert_eq!(
-        high_fee_result,
-        Err(RpcInvalidTransactionError::GasUintOverflow.into())
+    // revm rejected `gas_limit * max_fee_per_gas` overflowing u128 as a gas overflow. evm2
+    // computes the upfront cost in U256, so the caller just cannot afford it, as in reth
+    // v2.12.1.
+    let error = high_fee_result.unwrap_err();
+    assert_eq!(error.code(), -32003);
+    assert!(
+        error
+            .message()
+            .starts_with("insufficient funds for gas * price + value"),
+        "{error:?}"
     );
 
     let low_max_fee_result = eth_call_eip1559(
@@ -312,7 +319,7 @@ fn test_eip1559_fields_call() {
 
     assert_eq!(
         low_max_fee_result,
-        Err(RpcInvalidTransactionError::FeeCapTooLow.into())
+        Err(into_rpc_error(RpcInvalidTransactionError::FeeCapTooLow))
     );
 
     let no_max_fee_per_gas = eth_call_eip1559(
@@ -430,7 +437,9 @@ fn gas_price_call_test() {
 
     assert_eq!(
         result_low_gas,
-        Err(RpcInvalidTransactionError::BasicOutOfGas(21000).into())
+        Err(into_rpc_error(RpcInvalidTransactionError::BasicOutOfGas(
+            21000
+        )))
     );
     working_set.unset_archival_version();
 
@@ -469,7 +478,9 @@ fn gas_price_call_test() {
 
     assert_eq!(
         result_gas_and_gas_price,
-        Err(RpcInvalidTransactionError::BasicOutOfGas(25000).into())
+        Err(into_rpc_error(RpcInvalidTransactionError::BasicOutOfGas(
+            25000
+        )))
     );
     working_set.unset_archival_version();
 

@@ -24,7 +24,7 @@ use alloy_rpc_types_trace::geth::{
 use citrea_common::rpc::eip_7966;
 use citrea_common::rpc::utils::internal_rpc_error;
 use citrea_common::RpcConfig;
-use citrea_evm::{generate_eth_proof, Evm, FilterKind, RpcGasCap};
+use citrea_evm::{generate_eth_proof, into_rpc_error, Evm, FilterKind, RpcGasCap};
 use citrea_sequencer::SequencerRpcClient;
 pub use ethereum::{EthRpcConfig, Ethereum};
 pub use gas_price::fee_history::FeeHistoryCacheConfig;
@@ -440,25 +440,26 @@ where
         if keys.len() > MAX_GET_PROOF_KEYS {
             // Match Geth's storage-key cap check before state access:
             // https://github.com/ethereum/go-ethereum/blob/bd14ba80c6a7ab5a7c37aa21cd0a3d784a2b1c69/internal/ethapi/api.go#L388-L391
-            return Err(EthApiError::InvalidParams(format!(
+            return Err(into_rpc_error(EthApiError::InvalidParams(format!(
                 "too many storage keys requested (max {MAX_GET_PROOF_KEYS}, got {})",
                 keys.len()
-            ))
-            .into());
+            ))));
         }
 
         let mut working_set = WorkingSet::new(self.ethereum.storage.clone());
 
         let evm = Evm::<C>::default();
 
-        let block_id_internal =
-            evm.block_number_from_state(block_id, &mut working_set, &self.ethereum.ledger_db)?;
+        let block_id_internal = evm
+            .block_number_from_state(block_id, &mut working_set, &self.ethereum.ledger_db)
+            .map_err(into_rpc_error)?;
 
         evm.set_state_to_end_of_evm_block_by_block_id(
             block_id,
             &mut working_set,
             &self.ethereum.ledger_db,
-        )?;
+        )
+        .map_err(into_rpc_error)?;
 
         let version = if block_id == Some(BlockId::Number(BlockNumberOrTag::Pending)) {
             // if pending it will already be last block + 1
@@ -466,7 +467,7 @@ where
         } else {
             block_id_internal
                 .checked_add(1) // We need to set block_id to the end
-                .ok_or_else(|| EthApiError::EvmCustom("Block id overflow".into()))?
+                .ok_or_else(|| into_rpc_error(EthApiError::EvmCustom("Block id overflow".into())))?
         };
 
         let proof = generate_eth_proof(&evm, address, keys, version, &mut working_set);
@@ -489,7 +490,9 @@ where
                 match evm.get_block_number_by_block_hash(block_hash, &mut working_set) {
                     Some(block_number) => block_number,
                     None => {
-                        return Err(EthApiError::HeaderNotFound(block_hash.into()).into());
+                        return Err(into_rpc_error(EthApiError::HeaderNotFound(
+                            block_hash.into(),
+                        )));
                     }
                 };
 
@@ -524,9 +527,9 @@ where
             let block_number = match block_number {
                 BlockNumberOrTag::Number(block_number) => block_number,
                 BlockNumberOrTag::Latest => latest_block_number,
-                _ => return Err(EthApiError::Unsupported(
+                _ => return Err(into_rpc_error(EthApiError::Unsupported(
                     "Earliest, pending, safe and finalized are not supported for debug_traceBlockByNumber",
-                ).into()),
+                ))),
             };
 
             debug_trace_by_block_number(
@@ -565,7 +568,7 @@ where
             let tx = evm
                 .get_transaction_by_hash(tx_hash, &mut working_set)
                 .unwrap()
-                .ok_or_else(|| EthApiError::UnknownBlockOrTxIndex)?;
+                .ok_or_else(|| into_rpc_error(EthApiError::UnknownBlockOrTxIndex))?;
 
             let trace_idx: u64 = tx
                 .transaction_index
@@ -591,7 +594,7 @@ where
                 TraceResult::Success { result, .. } => Ok(result.clone()),
                 // this should never happen since we propagate any tracing error
                 TraceResult::Error { error, tx_hash: _ } => {
-                    Err(EthApiError::EvmCustom(error.clone()).into())
+                    Err(into_rpc_error(EthApiError::EvmCustom(error.clone())))
                 }
             }
         })
@@ -610,7 +613,9 @@ where
             Some(GethDebugTracerType::JsTracer(_))
         );
         if is_js_tracer && !self.enable_js_tracer {
-            return Err(EthApiError::Unsupported("JsTracer is disabled.").into());
+            return Err(into_rpc_error(EthApiError::Unsupported(
+                "JsTracer is disabled.",
+            )));
         }
 
         let ethereum = self.ethereum.clone();
@@ -958,7 +963,9 @@ where
             }
             _ => {
                 pending
-                    .reject(EthApiError::Unsupported("Unsupported subscription topic"))
+                    .reject(into_rpc_error(EthApiError::Unsupported(
+                        "Unsupported subscription topic",
+                    )))
                     .await;
             }
         }

@@ -11,22 +11,24 @@ use alloy_rpc_types_eth::Block as AlloyRpcBlock;
 use alloy_serde::WithOtherFields;
 use citrea_evm::{Evm, EvmChainConfig};
 use citrea_stf::runtime::DefaultContext;
+use evm2::block::bundle_state::BundleState;
 use jsonrpsee::core::RpcResult;
 use reth_chain_state::ExecutedBlock;
-use reth_chainspec::{Chain, ChainInfo, ChainSpec, ChainSpecBuilder};
-use reth_db::DatabaseError;
+use reth_chainspec::{Chain, ChainInfo, ChainSpec, ChainSpecBuilder, ChainSpecProvider};
+use reth_db_models::StoredBlockBodyIndices;
+use reth_errors::{DatabaseError, ProviderError, ProviderResult};
 use reth_ethereum_primitives::EthPrimitives;
+use reth_execution_types::RecoveredBlockAndExecutionOutput;
 use reth_primitives_traits::{Account, Bytecode, RecoveredBlock, SealedHeader};
-use reth_provider::{
+use reth_storage_api::{
     AccountReader, BlockBodyIndicesProvider, BlockHashReader, BlockIdReader, BlockNumReader,
-    BlockReader, BlockReaderIdExt, BytecodeReader, ChainSpecProvider, HashedPostStateProvider,
-    HeaderProvider, ProviderError, ProviderResult, ReceiptProvider, ReceiptProviderIdExt,
-    RecoveredBlockAndExecutionOutput, StateProofProvider, StateProvider, StateProviderFactory,
-    StateRootProvider, StorageRootProvider, TransactionVariant, TransactionsProvider,
+    BlockReader, BlockReaderIdExt, BlockSource, BytecodeReader, HashedPostStateProvider,
+    HeaderProvider, ReceiptProvider, ReceiptProviderIdExt, StateProofProvider, StateProvider,
+    StateProviderBox, StateProviderFactory, StateRootProvider, StorageRootProvider,
+    TransactionVariant, TransactionsProvider,
 };
 use reth_trie::updates::TrieUpdates;
 use reth_trie::{HashedPostState, HashedStorage, StorageMultiProof, StorageProof};
-use revm::database::BundleState;
 use sov_db::ledger_db::{LedgerDB, SharedLedgerOps as _};
 use sov_modules_api::{Spec, WorkingSet};
 
@@ -144,10 +146,7 @@ impl BytecodeReader for DbProvider {
 }
 
 impl BlockBodyIndicesProvider for DbProvider {
-    fn block_body_indices(
-        &self,
-        num: u64,
-    ) -> ProviderResult<Option<reth_db::models::StoredBlockBodyIndices>> {
+    fn block_body_indices(&self, num: u64) -> ProviderResult<Option<StoredBlockBodyIndices>> {
         let mut working_set = WorkingSet::new(self.storage.clone());
 
         // Get the block from EVM
@@ -157,7 +156,7 @@ impl BlockBodyIndicesProvider for DbProvider {
         };
 
         // Create StoredBlockBodyIndices from the block's transaction range
-        Ok(Some(reth_db::models::StoredBlockBodyIndices {
+        Ok(Some(StoredBlockBodyIndices {
             first_tx_num: block.transactions.start,
             tx_count: block.transactions.end - block.transactions.start,
         }))
@@ -166,7 +165,7 @@ impl BlockBodyIndicesProvider for DbProvider {
     fn block_body_indices_range(
         &self,
         _range: RangeInclusive<BlockNumber>,
-    ) -> ProviderResult<Vec<reth_db::models::StoredBlockBodyIndices>> {
+    ) -> ProviderResult<Vec<StoredBlockBodyIndices>> {
         unimplemented!("block_body_indices_range")
     }
 }
@@ -316,13 +315,6 @@ impl BlockHashReader for DbProvider {
     ) -> ProviderResult<Vec<B256>> {
         unimplemented!("canonical_hashes_range")
     }
-
-    fn convert_block_hash(
-        &self,
-        _hash_or_number: BlockHashOrNumber,
-    ) -> ProviderResult<Option<B256>> {
-        unimplemented!("convert_block_hash")
-    }
 }
 
 impl BlockNumReader for DbProvider {
@@ -409,7 +401,7 @@ impl BlockReader for DbProvider {
     fn find_block_by_hash(
         &self,
         _hash: B256,
-        _source: reth_provider::BlockSource,
+        _source: BlockSource,
     ) -> ProviderResult<Option<reth_ethereum_primitives::Block>> {
         unimplemented!("find_block_by_hash")
     }
@@ -449,7 +441,7 @@ impl BlockReader for DbProvider {
     fn sealed_block_with_senders(
         &self,
         _id: BlockHashOrNumber,
-        _transaction_kind: reth_provider::TransactionVariant,
+        _transaction_kind: TransactionVariant,
     ) -> ProviderResult<Option<RecoveredBlock<Self::Block>>> {
         unimplemented!("sealed_block_with_senders")
     }
@@ -598,27 +590,21 @@ impl ChainSpecProvider for DbProvider {
 impl StateProviderFactory for DbProvider {
     type Primitives = EthPrimitives;
 
-    fn history_by_block_hash(
-        &self,
-        _block: BlockHash,
-    ) -> ProviderResult<reth_provider::StateProviderBox> {
+    fn history_by_block_hash(&self, _block: BlockHash) -> ProviderResult<StateProviderBox> {
         // Return self as the state provider
         Ok(Box::new(self.clone()))
     }
 
-    fn history_by_block_number(
-        &self,
-        _block: BlockNumber,
-    ) -> ProviderResult<reth_provider::StateProviderBox> {
+    fn history_by_block_number(&self, _block: BlockNumber) -> ProviderResult<StateProviderBox> {
         // Return self as the state provider
         Ok(Box::new(self.clone()))
     }
 
-    fn latest(&self) -> ProviderResult<reth_provider::StateProviderBox> {
+    fn latest(&self) -> ProviderResult<StateProviderBox> {
         Ok(Box::new(self.clone()))
     }
 
-    fn pending(&self) -> ProviderResult<reth_provider::StateProviderBox> {
+    fn pending(&self) -> ProviderResult<StateProviderBox> {
         unimplemented!("pending")
     }
 
@@ -626,39 +612,30 @@ impl StateProviderFactory for DbProvider {
         &self,
         _parent_hash: BlockHash,
         _block: ExecutedBlock<Self::Primitives>,
-    ) -> ProviderResult<reth_provider::StateProviderBox> {
+    ) -> ProviderResult<StateProviderBox> {
         unimplemented!("state_with_block_appended")
     }
 
-    fn pending_state_by_hash(
-        &self,
-        _block_hash: B256,
-    ) -> ProviderResult<Option<reth_provider::StateProviderBox>> {
+    fn pending_state_by_hash(&self, _block_hash: B256) -> ProviderResult<Option<StateProviderBox>> {
         unimplemented!("pending_state_by_hash")
     }
 
-    fn state_by_block_hash(
-        &self,
-        _block: BlockHash,
-    ) -> ProviderResult<reth_provider::StateProviderBox> {
+    fn state_by_block_hash(&self, _block: BlockHash) -> ProviderResult<StateProviderBox> {
         unimplemented!("state_by_block_hash")
     }
 
-    fn state_by_block_id(
-        &self,
-        _block_id: BlockId,
-    ) -> ProviderResult<reth_provider::StateProviderBox> {
+    fn state_by_block_id(&self, _block_id: BlockId) -> ProviderResult<StateProviderBox> {
         unimplemented!("state_by_block_id")
     }
 
     fn state_by_block_number_or_tag(
         &self,
         _number_or_tag: BlockNumberOrTag,
-    ) -> ProviderResult<reth_provider::StateProviderBox> {
+    ) -> ProviderResult<StateProviderBox> {
         unimplemented!("state_by_block_number_or_tag")
     }
 
-    fn maybe_pending(&self) -> ProviderResult<Option<reth_provider::StateProviderBox>> {
+    fn maybe_pending(&self) -> ProviderResult<Option<StateProviderBox>> {
         unimplemented!("maybe_pending")
     }
 }
@@ -676,27 +653,15 @@ impl StateRootProvider for DbProvider {
         unimplemented!("state_root_with_updates")
     }
 
-    fn state_root_from_nodes(&self, _input: reth_trie::TrieInput) -> ProviderResult<B256> {
-        unimplemented!("state_root_from_nodes")
-    }
-
     fn state_root_from_nodes_with_updates(
         &self,
-        _input: reth_trie::TrieInput,
+        _input: reth_trie::TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
         unimplemented!("state_root_from_nodes_with_updates")
     }
 }
 
 impl StateProofProvider for DbProvider {
-    fn multiproof(
-        &self,
-        _input: reth_trie::TrieInput,
-        _targets: reth_trie::MultiProofTargets,
-    ) -> ProviderResult<reth_trie::MultiProof> {
-        unimplemented!("multiproof")
-    }
-
     fn multiproof_v2(
         &self,
         _targets: reth_trie::MultiProofTargetsV2,
@@ -705,18 +670,12 @@ impl StateProofProvider for DbProvider {
         unimplemented!("multiproof_v2")
     }
 
-    fn proof(
-        &self,
-        _input: reth_trie::TrieInput,
-        _address: Address,
-        _slots: &[B256],
-    ) -> ProviderResult<reth_trie::AccountProof> {
+    fn proof(&self, _address: Address, _slots: &[B256]) -> ProviderResult<reth_trie::AccountProof> {
         unimplemented!("proof")
     }
 
     fn witness(
         &self,
-        _overlay: reth_trie::TrieInput,
         _target: reth_trie::HashedPostState,
         _mode: reth_trie::ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {

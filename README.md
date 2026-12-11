@@ -38,7 +38,6 @@ Citrea maintains active bug bounty programs. Before diving into the codebase, re
 - [Docs](https://docs.citrea.xyz)
 - [Blog](https://blog.citrea.xyz)
 - [X](https://x.com/citrea_xyz)
-- [Discord](https://discord.gg/citrea)
 
 ## Acknowledgments
 

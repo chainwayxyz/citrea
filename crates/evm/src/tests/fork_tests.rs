@@ -1,8 +1,7 @@
 use std::str::FromStr;
 
 use alloy_consensus::TxReceipt;
-use alloy_primitives::{address, keccak256, Address, Bytes, TxKind};
-use revm::primitives::U256;
+use alloy_primitives::{address, keccak256, Address, Bytes, TxKind, U256};
 use secp256k1::{Keypair, XOnlyPublicKey, SECP256K1};
 use sha2::Digest;
 use sov_modules_api::default_context::DefaultContext;

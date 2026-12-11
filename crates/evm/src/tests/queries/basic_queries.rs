@@ -13,7 +13,7 @@ use sov_rollup_interface::spec::SpecId as SovSpecId;
 use crate::smart_contracts::{CallerContract, SimpleStorageContract};
 use crate::tests::queries::{init_evm, init_evm_with_caller_contract};
 use crate::tests::utils::get_fork_fn_latest;
-use crate::EstimatedDiffSize;
+use crate::{into_rpc_error, EstimatedDiffSize};
 
 #[test]
 fn get_block_by_hash_test() {
@@ -346,7 +346,9 @@ fn call_test() {
 
     assert_eq!(
         fail_result,
-        Err(EthApiError::HeaderNotFound(BlockNumberOrTag::Number(100).into()).into())
+        Err(into_rpc_error(EthApiError::HeaderNotFound(
+            BlockNumberOrTag::Number(100).into()
+        )))
     );
     working_set.unset_archival_version();
 

@@ -58,9 +58,13 @@ pub enum ProverRequest {
     ),
 }
 
+/// One in-flight batch proof, tracked until the prover returns it.
 struct ProvingJob {
+    /// Id recorded in the ledger for this job.
     id: Uuid,
+    /// Last L2 height included in the partition being proved.
     last_l2_height: u64,
+    /// Receives the proof and how long proving took.
     proof: oneshot::Receiver<ProofWithDuration>,
 }
 
@@ -387,7 +391,7 @@ where
     ///
     /// # Arguments
     /// * `commitments` - A mutable reference to the vector of pending commitments
-    ///    This vector is mutable because it will be updated with the filtered commitments.
+    ///   This vector is mutable because it will be updated with the filtered commitments.
     /// * `mode` - The partition mode to use for partitioning the commitments
     ///
     /// # Returns

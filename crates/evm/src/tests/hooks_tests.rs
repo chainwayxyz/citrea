@@ -5,12 +5,11 @@ use alloy_primitives::hex_literal::hex;
 use alloy_primitives::{Address, Bloom, Bytes, B256, B64, U256};
 use rand::Rng;
 use reth_ethereum_primitives::TransactionSigned;
-use revm::context::BlockEnv;
-use revm::context_interface::block::BlobExcessGasAndPrice;
 use sov_modules_api::hooks::HookL2BlockInfo;
 use sov_modules_api::{StateMapAccessor, StateValueAccessor, StateVecAccessor};
 use sov_rollup_interface::spec::SpecId;
 
+use crate::evm::env::{BlobExcessGasAndPrice, BlockEnv};
 use crate::evm::primitive_types::{
     Block, CitreaReceiptWithBloom, SealedBlock, TransactionSignedAndRecovered,
 };
@@ -48,7 +47,10 @@ fn begin_l2_block_hook_creates_pending_block() {
             basefee: 765625000,
             gas_limit: config.block_gas_limit,
             difficulty: U256::ZERO,
-            blob_excess_gas_and_price: Some(BlobExcessGasAndPrice::new(0, 1))
+            blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
+                excess_blob_gas: 0,
+                blob_gasprice: 1,
+            })
         }
     );
 }

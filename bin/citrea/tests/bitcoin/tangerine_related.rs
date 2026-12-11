@@ -16,7 +16,7 @@ use citrea_evm::smart_contracts::{
     KZGPointEvaluationCallerContract, P256VerifyCallerContract, SchnorrVerifyCallerContract,
     SimpleStorageContract,
 };
-use revm::bytecode::Bytecode;
+use evm2::bytecode::Bytecode;
 use sha2::Digest;
 use sov_ledger_rpc::LedgerRpcClient;
 

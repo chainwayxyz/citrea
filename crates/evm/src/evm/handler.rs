@@ -1,906 +1,500 @@
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+//! Citrea's EVM on evm2: the type family, transaction handlers, fee settlement and precompiles.
+//!
+//! Citrea differs from Ethereum in four ways, all implemented here:
+//!
+//! - **System transactions.** Transactions signed by [`SYSTEM_SIGNER`] pay no fees and need no
+//!   balance. Their nonce is checked and bumped like any sender's.
+//! - **Base fee.** The base fee is not burned; it goes to [`BASE_FEE_VAULT`]. The priority fee
+//!   goes to the block's beneficiary, as on Ethereum.
+//! - **L1 data fee.** After execution, the sender pays for the state diff the transaction writes
+//!   to the DA layer ([`super::l1_fee`]); the fee goes to [`L1_FEE_VAULT`]. A sender that cannot
+//!   pay it makes the transaction, and the block, invalid.
+//! - **Precompiles.** Berlin's set for every spec (no KZG, no BLS12-381), plus `P256VERIFY` and
+//!   `SCHNORRVERIFY` from Prague.
+//!
+//! The state a transaction writes is captured at settlement, in the form Citrea commits it
+//! ([`StateWrites`]), and evm2's own copy is discarded.
+
 use std::sync::OnceLock;
 
-use revm::context::result::{
-    EVMError, ExecResultAndState, ExecutionResult, FromStringError, HaltReason, InvalidTransaction,
-    ResultGas,
-};
-use revm::context::transaction::AuthorizationTr;
-use revm::context::{
-    Block, BlockEnv, Cfg, CfgEnv, ContextSetters, ContextTr, Evm, JournalTr, Transaction, TxEnv,
-};
-use revm::context_interface::journaled_state::account::JournaledAccountTr;
-use revm::context_interface::journaled_state::entry::SelfdestructionRevertStatus;
-use revm::handler::instructions::EthInstructions;
-// use revm::handler::register::{EvmHandler, HandleRegisterBox, HandleRegisters};
-use revm::handler::{
-    EthFrame, EthPrecompiles, EvmTr, EvmTrError, FrameResult, FrameTr, Handler, MainnetHandler,
-    PrecompileProvider,
-};
-#[cfg(feature = "native")]
-use revm::inspector::{InspectEvm, Inspector, InspectorEvmTr, InspectorFrame, InspectorHandler};
-use revm::interpreter::interpreter::EthInterpreter;
-use revm::interpreter::interpreter_action::FrameInit;
-use revm::interpreter::{CallInputs, InitialAndFloorGas, InstructionResult, InterpreterResult};
-use revm::precompile::secp256r1::P256VERIFY;
-use revm::precompile::Precompiles;
-use revm::primitives::hardfork::SpecId;
-use revm::primitives::{Address, AddressSet, B256, KECCAK_EMPTY, U256};
-use revm::state::Bytecode;
-use revm::{Context, Database, ExecuteEvm, Journal, JournalEntry};
-use sov_modules_api::{native_debug, native_error};
-#[cfg(feature = "native")]
-use tracing::instrument;
+use alloy_consensus::{Transaction, TxEip1559, TxEip2930, TxLegacy};
+use alloy_primitives::{Address, U256};
+use evm2::env::TxEnvExt;
+use evm2::ethereum::{self, LazyTxEip7702, PreparedTx, TxEnvelope};
+use evm2::handler::{GasSettlement, TxHandlerHooks};
+use evm2::interpreter::GasTracker;
+use evm2::precompiles::{PrecompileHalt, PrecompileMap, Precompiles, P256VERIFY};
+use evm2::registry::{handler, HandlerError, HandlerResult, TxRegistry, TxRequest};
+use evm2::{BaseEvmConfigSelector, Evm, EvmTypesHost, SpecId, TxResult};
+use sov_modules_api::SpecId as CitreaSpecId;
 
-use super::db::AccountExistsProvider;
+use super::l1_fee::{calc_diff_size, l1_diff_size, L1DiffEvents};
+use super::state_writes::StateWrites;
 use crate::precompiles::schnorr::SCHNORRVERIFY;
 use crate::system_events::SYSTEM_SIGNER;
 use crate::{BASE_FEE_VAULT, L1_FEE_VAULT};
 
-/// 4 bytes of prefix ("E/i/") + 20 bytes of address = 24 bytes
-const ACCOUNT_IDX_KEY_SIZE: usize = 24;
+/// Citrea's evm2 type family.
+#[derive(Clone, Copy, Debug)]
+pub struct CitreaTypes(());
 
-/// Account index is 64 bit integer
-const ACCOUNT_IDX_SIZE: usize = 8;
+impl EvmTypesHost for CitreaTypes {
+    type ConfigSelector = BaseEvmConfigSelector;
+    type SpecId = SpecId;
+    type Tx = TxEnvelope;
+    type EvmExt = CitreaEvmExt;
+    type MessageExt = ();
+    type MessageResultExt = ();
+    type TxEnvExt = ();
+    type TxResultExt = CitreaTxOutcome;
+    type BlockEnvExt = ();
+    type Host<'a> = Evm<'a, Self>;
+}
 
-/// Eoa size is reduced because code_hash for eoas are None on state diff, converted to empty Keccak internally for evm operations
-const DB_ACCOUNT_SIZE_EOA: usize = 41;
-const DB_ACCOUNT_SIZE_CONTRACT: usize = 73;
+/// Per-EVM state Citrea adds to evm2.
+#[derive(Clone, Debug, Default)]
+pub struct CitreaEvmExt {
+    /// L1 fee per byte of state diff.
+    pub(crate) l1_fee_rate: u128,
+    /// Citrea spec of the L2 block.
+    pub(crate) citrea_spec: CitreaSpecId,
+    /// Events of the running transaction for the L1 data fee.
+    pub(crate) l1_events: L1DiffEvents,
+}
 
-/// 4 bytes of prefix ("E/a/") + 8 bytes of account id = 12 bytes
-const DB_ACCOUNT_KEY_SIZE: usize = 12;
-
-/// 4 bytes of prefix ("E/s/") + 32 bytes of storage hash = 36 bytes
-const STORAGE_KEY_SIZE: usize = 36;
-
-/// Storage value is 32 bytes
-const STORAGE_VALUE_SIZE: usize = 32;
-
-/// We write data to da besides account and code data like block hashes, pending transactions and some other state variables that are in modules: evm, l2_block_rule_enforcer and sov_accounts
-/// The L1 fee overhead is to compensate for the data written to da that is not accounted for in the diff size
-/// It is calculated by measuring the state diff we write to da in a single batch every 10 minutes which is about 300 l2 blocks
-/// The full calculation can be found here: https://github.com/chainwayxyz/citrea/blob/erce/l1-fee-overhead-calculations/l1_fee_overhead.md
-pub const L1_FEE_OVERHEAD: usize = 2;
-
-/// The brotli average compression ratio (compressed size / uncompressed size) was calculated by measuring the size of state diffs of batches before and after brotli compression.
-/// calculated diff size * BROTLI_COMPRESSION_PERCENTAGE/100 gives the estimated size of the state diff that is written to the da.
-pub const BROTLI_COMPRESSION_PERCENTAGE: usize = 48;
-
-/// We want to charge the user for the amount of data written as fairly as possible, the problem is at the time of when we write batch proof to the da we cannot know the exact state diff
-/// So we calculate the state diff created by a single transaction and use that to charge user
-/// However at the time of the batch proof some state diffs will be merged and some users will be overcharged.
-/// To tackle this we calculated statistics on the ratio between the merged state diff and unique changes vs total changes
-/*
-Let's consider a batch of 1 block with the following transactions:
-
-    Block 1:
-        Transaction 1: Account A transfers balance to Account C
-        Transaction 2: Account B transfers balance to Account C
-
-    In this account A and B pays for the account info diff of C, but at the end of the batch the diffs are merged and there is one state diff for C
-    So A and B should share that cost
-    So the ratio would be something like this in this simple scenario:
-    3 unique account info slots (A,B,C) / 4 total changes (A,B,C,C) = 3/4 = 0.75
-    If every user pays 0.75 of the account info state diff they created, the total state diff will be covered
-*/
-const STORAGE_DISCOUNTED_PERCENTAGE: usize = 66;
-const ACCOUNT_DISCOUNTED_PERCENTAGE: usize = 32;
-
-#[derive(Copy, Clone, Default, Debug)]
-pub struct TxInfo {
+/// What Citrea adds to a transaction's result.
+#[derive(Clone, Debug, Default)]
+pub struct CitreaTxOutcome {
+    /// Estimated compressed state diff size the L1 fee was computed from.
     pub l1_diff_size: u64,
+    /// L1 data fee. Charged to the sender unless it is a system transaction.
     #[allow(unused)]
     pub l1_fee: U256,
+    /// The state the transaction writes.
+    pub writes: StateWrites,
 }
 
-/// An external context appended to the EVM.
-/// In terms of Revm this is the trait for CHAIN for `ContextTr<Chain = CHAIN>`.
-pub(crate) trait CitreaChainExt {
-    /// Get current l1 fee rate.
-    fn l1_fee_rate(&self) -> u128;
-    /// Set tx hash for the current execution context.
-    fn set_current_tx_hash(&mut self, hash: &B256);
-    /// Set tx info for the current tx hash.
-    fn set_tx_info(&mut self, info: TxInfo);
-    /// Get tx info for the given tx by its hash.
-    fn get_tx_info(&self, tx_hash: &B256) -> Option<TxInfo>;
-}
+/// Error for a sender that cannot pay the L1 data fee.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("Not enough funds for L1 fee: {0}")]
+pub struct NotEnoughFundsForL1Fee(pub U256);
 
-// Blanked impl for &mut T: CitreaExternalExt
-impl<T: CitreaChainExt> CitreaChainExt for &mut T {
-    fn l1_fee_rate(&self) -> u128 {
-        (**self).l1_fee_rate()
-    }
-    fn set_current_tx_hash(&mut self, hash: &B256) {
-        (**self).set_current_tx_hash(hash);
-    }
-    fn set_tx_info(&mut self, info: TxInfo) {
-        (**self).set_tx_info(info)
-    }
-    fn get_tx_info(&self, tx_hash: &B256) -> Option<TxInfo> {
-        (**self).get_tx_info(tx_hash)
-    }
-}
+/// Error for a system transaction of a type Citrea never produces.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("system transaction of type 0x{0:02x} is not supported")]
+pub struct UnsupportedSystemTx(pub u8);
 
-/// This is an external context to be passed to the EVM.
-/// In terms of Revm this type replaces EXT in `Evm<'a, EXT, DB>`.
-#[derive(Default)]
-pub(crate) struct CitreaChain {
-    l1_fee_rate: u128,
-    current_tx_hash: Option<B256>,
-    tx_infos: BTreeMap<B256, TxInfo>,
-}
-
-impl CitreaChain {
-    pub(crate) fn new(l1_fee_rate: u128) -> Self {
-        Self {
-            l1_fee_rate,
-            ..Default::default()
-        }
-    }
-}
-
-impl CitreaChainExt for CitreaChain {
-    fn l1_fee_rate(&self) -> u128 {
-        self.l1_fee_rate
-    }
-    #[cfg_attr(feature = "native", instrument(level = "trace", skip(self)))]
-    fn set_current_tx_hash(&mut self, hash: &B256) {
-        self.current_tx_hash.replace(hash.to_owned());
-    }
-    #[cfg_attr(feature = "native", instrument(level = "trace", skip(self)))]
-    fn set_tx_info(&mut self, info: TxInfo) {
-        let current_tx_hash = self.current_tx_hash.take();
-        if let Some(hash) = current_tx_hash {
-            self.tx_infos.insert(hash, info);
-        } else {
-            native_error!("No hash set for the current tx in Citrea handler");
-        }
-    }
-    fn get_tx_info(&self, tx_hash: &B256) -> Option<TxInfo> {
-        self.tx_infos.get(tx_hash).copied()
-    }
-}
-
-/// Additional methods applied to the EVM environment.
-trait CitreaCallExt {
-    /// Whether the call is made by `SYSTEM_SIGNER`.
-    fn is_system_caller(&self) -> bool;
-}
-
-impl<EVM: EvmTr> CitreaCallExt for EVM {
-    fn is_system_caller(&self) -> bool {
-        SYSTEM_SIGNER == self.ctx_ref().tx().caller()
-    }
-}
-
-pub struct CitreaEvm<CTX, INSP>(
-    pub  Evm<
-        CTX,
-        INSP,
-        EthInstructions<EthInterpreter, CTX>,
-        CitreaPrecompiles,
-        EthFrame<EthInterpreter>,
-    >,
-);
-
-impl<CTX: CitreaContextTr, INSP> CitreaEvm<CTX, INSP> {
-    pub fn new(ctx: CTX, inspector: INSP) -> Self {
-        let spec = ctx.cfg().spec().into();
-        Self(Evm::new_with_inspector(
-            ctx,
-            inspector,
-            EthInstructions::new_mainnet_with_spec(spec),
-            CitreaPrecompiles::new_with_spec(spec),
-        ))
-    }
-}
-
-impl<CTX, INSP> EvmTr for CitreaEvm<CTX, INSP>
-where
-    CTX: CitreaContextTr + ContextSetters,
-{
-    type Context = CTX;
-    type Instructions = EthInstructions<EthInterpreter, CTX>;
-    type Precompiles = CitreaPrecompiles;
-    type Frame = EthFrame<EthInterpreter>;
-
-    fn all(
-        &self,
-    ) -> (
-        &Self::Context,
-        &Self::Instructions,
-        &Self::Precompiles,
-        &revm::context_interface::FrameStack<Self::Frame>,
-    ) {
-        (
-            &self.0.ctx,
-            &self.0.instruction,
-            &self.0.precompiles,
-            &self.0.frame_stack,
+/// Returns Citrea's transaction registry for `spec`.
+pub(crate) fn citrea_tx_registry(spec: SpecId) -> TxRegistry<CitreaTypes, TxResult<CitreaTypes>> {
+    let mut registry = TxRegistry::new()
+        .with_handler(
+            0,
+            TxEnvelope::as_legacy,
+            handler(prepare::<TxLegacy>, execute::<TxLegacy>),
         )
-    }
-
-    fn all_mut(
-        &mut self,
-    ) -> (
-        &mut Self::Context,
-        &mut Self::Instructions,
-        &mut Self::Precompiles,
-        &mut revm::context_interface::FrameStack<Self::Frame>,
-    ) {
-        (
-            &mut self.0.ctx,
-            &mut self.0.instruction,
-            &mut self.0.precompiles,
-            &mut self.0.frame_stack,
+        .with_handler(
+            1,
+            TxEnvelope::as_eip2930,
+            handler(prepare::<TxEip2930>, execute::<TxEip2930>),
         )
+        .with_handler(
+            2,
+            TxEnvelope::as_eip1559,
+            handler(prepare::<TxEip1559>, execute::<TxEip1559>),
+        );
+    // EIP-4844 transactions are rejected before execution.
+    if spec.enables(SpecId::PRAGUE) {
+        registry.register(
+            4,
+            TxEnvelope::as_eip7702,
+            handler(prepare::<LazyTxEip7702>, execute::<LazyTxEip7702>),
+        );
     }
-
-    fn frame_init(
-        &mut self,
-        frame_input: <Self::Frame as FrameTr>::FrameInit,
-    ) -> Result<
-        revm::handler::evm::FrameInitResult<'_, Self::Frame>,
-        revm::handler::evm::ContextDbError<Self::Context>,
-    > {
-        // Must not be replaced with a plain `self.0.frame_init`: historical blocks depend on it.
-        self.frame_init_with_revm21_self_transfer_compat(frame_input)
-    }
-
-    fn frame_run(
-        &mut self,
-    ) -> Result<
-        revm::handler::FrameInitOrResult<Self::Frame>,
-        revm::handler::evm::ContextDbError<Self::Context>,
-    > {
-        self.0.frame_run()
-    }
-
-    fn frame_return_result(
-        &mut self,
-        result: <Self::Frame as FrameTr>::FrameResult,
-    ) -> Result<
-        Option<<Self::Frame as FrameTr>::FrameResult>,
-        revm::handler::evm::ContextDbError<Self::Context>,
-    > {
-        self.0.frame_return_result(result)
-    }
+    registry
 }
 
-#[cfg(feature = "native")]
-impl<CTX, INSP> InspectorEvmTr for CitreaEvm<CTX, INSP>
-where
-    CTX: CitreaContextTr + ContextSetters,
-    INSP: Inspector<CTX, EthInterpreter>,
-{
-    type Inspector = INSP;
+/// A transaction type with evm2's standard Ethereum handler.
+trait EthereumTx: Transaction + Sized + 'static {
+    /// Type byte, for errors.
+    const TYPE: u8;
 
-    fn all_inspector(
-        &self,
-    ) -> (
-        &Self::Context,
-        &Self::Instructions,
-        &Self::Precompiles,
-        &revm::context_interface::FrameStack<Self::Frame>,
-        &Self::Inspector,
-    ) {
-        (
-            &self.0.ctx,
-            &self.0.instruction,
-            &self.0.precompiles,
-            &self.0.frame_stack,
-            &self.0.inspector,
-        )
-    }
+    fn prepare_user(req: &mut TxRequest<'_, '_, CitreaTypes, Self>) -> HandlerResult<PreparedTx>;
 
-    fn all_mut_inspector(
-        &mut self,
-    ) -> (
-        &mut Self::Context,
-        &mut Self::Instructions,
-        &mut Self::Precompiles,
-        &mut revm::context_interface::FrameStack<Self::Frame>,
-        &mut Self::Inspector,
-    ) {
-        (
-            &mut self.0.ctx,
-            &mut self.0.instruction,
-            &mut self.0.precompiles,
-            &mut self.0.frame_stack,
-            &mut self.0.inspector,
-        )
-    }
+    fn execute_user(
+        req: TxRequest<'_, '_, CitreaTypes, Self>,
+        prepared: PreparedTx,
+    ) -> HandlerResult<TxResult<CitreaTypes>>;
 }
 
-/// Type alias for the error type of the CitreaEvm.
-type CitreaError<CTX> =
-    EVMError<<<CTX as ContextTr>::Db as Database>::Error /*CitreaTransactionError*/>;
+macro_rules! ethereum_tx {
+    ($tx:ty, $module:ident, $type:literal) => {
+        impl EthereumTx for $tx {
+            const TYPE: u8 = $type;
 
-#[cfg(feature = "native")]
-type InspectReplayResult<CTX> = Result<
-    ExecResultAndState<
-        ExecutionResult<HaltReason>,
-        <<CTX as ContextTr>::Journal as JournalTr>::State,
-    >,
-    CitreaError<CTX>,
->;
-
-impl<CTX, INSP> ExecuteEvm for CitreaEvm<CTX, INSP>
-where
-    CTX: CitreaContextTr + ContextSetters,
-{
-    type ExecutionResult = ExecutionResult<HaltReason /*TODO CitreaHaltReason */>;
-    type State = <CTX::Journal as JournalTr>::State;
-    type Error = CitreaError<CTX>;
-    type Tx = <CTX as ContextTr>::Tx;
-    type Block = <CTX as ContextTr>::Block;
-
-    fn transact_one(&mut self, tx: Self::Tx) -> Result<Self::ExecutionResult, Self::Error> {
-        self.0.ctx.set_tx(tx);
-        let mut h = CitreaHandler::<_, _, EthFrame<EthInterpreter>>::new();
-        h.run(self)
-    }
-
-    fn finalize(&mut self) -> Self::State {
-        self.0.ctx.journal_mut().finalize()
-    }
-
-    fn set_block(&mut self, block: Self::Block) {
-        self.0.ctx.set_block(block);
-    }
-
-    fn replay(
-        &mut self,
-    ) -> Result<ExecResultAndState<Self::ExecutionResult, Self::State>, Self::Error> {
-        let mut h = CitreaHandler::<_, _, EthFrame<EthInterpreter>>::new();
-        h.run(self).map(|result| {
-            let state = self.finalize();
-            ExecResultAndState::new(result, state)
-        })
-    }
-}
-
-#[cfg(feature = "native")]
-impl<CTX, INSP> InspectEvm for CitreaEvm<CTX, INSP>
-where
-    CTX: CitreaContextTr + ContextSetters,
-    INSP: Inspector<CTX, EthInterpreter>,
-{
-    type Inspector = INSP;
-
-    fn set_inspector(&mut self, inspector: Self::Inspector) {
-        self.0.inspector = inspector;
-    }
-
-    fn inspect_one_tx(&mut self, tx: Self::Tx) -> Result<Self::ExecutionResult, Self::Error> {
-        self.0.ctx.set_tx(tx);
-        let mut h = CitreaHandler::<_, _, EthFrame<EthInterpreter>>::new();
-        h.inspect_run(self)
-    }
-}
-
-#[cfg(feature = "native")]
-impl<CTX, INSP> CitreaEvm<CTX, INSP>
-where
-    CTX: CitreaContextTr + ContextSetters,
-    INSP: Inspector<CTX, EthInterpreter>,
-{
-    /// Replays the configured transaction with the active inspector and returns the
-    /// execution result and finalized journal state.
-    pub fn inspect_replay(&mut self) -> InspectReplayResult<CTX> {
-        let mut h = CitreaHandler::<_, _, EthFrame<EthInterpreter>>::new();
-        h.inspect_run(self).map(|result| {
-            let state = self.finalize();
-            ExecResultAndState::new(result, state)
-        })
-    }
-}
-
-/// Type alias for the default context type of the CitreaEvm.
-pub type CitreaContext<'a, DB> =
-    Context<BlockEnv, TxEnv, CfgEnv, DB, Journal<DB>, &'a mut CitreaChain>;
-
-// Type alias for Citrea context
-pub trait CitreaContextTr:
-    ContextTr<
-    Journal = Journal<<Self as ContextTr>::Db>,
-    Tx: Transaction,
-    Cfg: Cfg,
-    Chain: CitreaChainExt,
-    Db: Database + AccountExistsProvider,
->
-{
-}
-
-impl<T, DB: Database + AccountExistsProvider> CitreaContextTr for T where
-    T: ContextTr<Db = DB, Journal = Journal<DB>, Chain: CitreaChainExt>
-{
-}
-
-/// Trait that allows for citrea CitreaEvm to be built.
-pub trait CitreaBuilder {
-    /// Type of the context.
-    type Context;
-
-    /// Build citrea.
-    fn build_citrea(self) -> CitreaEvm<Self::Context, ()>;
-
-    /// Build citrea with an inspector.
-    #[cfg(feature = "native")]
-    fn build_citrea_with_inspector<INSP>(self, inspector: INSP) -> CitreaEvm<Self::Context, INSP>;
-}
-
-impl<BLOCK, TX, CFG, DB, CHAIN> CitreaBuilder for Context<BLOCK, TX, CFG, DB, Journal<DB>, CHAIN>
-where
-    BLOCK: Block,
-    TX: Transaction,
-    CFG: Cfg,
-    DB: Database + AccountExistsProvider,
-    CHAIN: CitreaChainExt,
-{
-    type Context = Self;
-
-    fn build_citrea(self) -> CitreaEvm<Self::Context, ()> {
-        CitreaEvm::new(self, ())
-    }
-
-    #[cfg(feature = "native")]
-    fn build_citrea_with_inspector<INSP>(self, inspector: INSP) -> CitreaEvm<Self::Context, INSP> {
-        CitreaEvm::new(self, inspector)
-    }
-}
-
-// Citrea precompile provider
-#[derive(Debug, Clone)]
-pub struct CitreaPrecompiles {
-    /// Inner precompile provider is same as Ethereums.
-    inner: EthPrecompiles,
-}
-
-// Returns precompiles for Citrea's Cancun spec.
-pub fn cancun() -> &'static Precompiles {
-    static INSTANCE: OnceLock<Box<Precompiles>> = OnceLock::new();
-    INSTANCE.get_or_init(|| {
-        // Berlin because POINT_EVALUATION precompile(0x0A) is enabled in Cancun
-        Box::new(Precompiles::berlin().clone())
-    })
-}
-
-// Returns precompiles for Citrea's Prague spec.
-pub fn prague() -> &'static Precompiles {
-    static INSTANCE: OnceLock<Box<Precompiles>> = OnceLock::new();
-    INSTANCE.get_or_init(|| {
-        let mut precompiles = cancun().clone();
-
-        // Citrea's own precompiles; KZG (Cancun) and BLS12-381 (EIP-2537) are not enabled.
-        precompiles.extend([P256VERIFY, SCHNORRVERIFY]);
-        Box::new(precompiles)
-    })
-}
-
-impl CitreaPrecompiles {
-    /// Create a new precompile provider with the given Spec.
-    #[inline]
-    pub fn new_with_spec(spec: SpecId) -> Self {
-        let precompiles = match spec {
-            SpecId::CANCUN => cancun(),
-            SpecId::PRAGUE => prague(),
-            _ => panic!("Citrea precompiles are not supported for this spec"),
-        };
-        Self {
-            inner: EthPrecompiles { precompiles, spec },
-        }
-    }
-}
-
-impl<CTX> PrecompileProvider<CTX> for CitreaPrecompiles
-where
-    CTX: ContextTr,
-{
-    type Output = InterpreterResult;
-
-    #[inline]
-    fn set_spec(&mut self, spec: <CTX::Cfg as Cfg>::Spec) -> bool {
-        let spec = spec.into();
-        // generate new precompiles only on new spec
-        if spec == self.inner.spec {
-            return false;
-        }
-        *self = Self::new_with_spec(spec);
-        true
-    }
-
-    #[inline]
-    fn run(
-        &mut self,
-        context: &mut CTX,
-        inputs: &CallInputs,
-    ) -> Result<Option<Self::Output>, String> {
-        self.inner.run(context, inputs)
-    }
-
-    #[inline]
-    fn warm_addresses(&self) -> &AddressSet {
-        self.inner.warm_addresses()
-    }
-
-    #[inline]
-    fn contains(&self, address: &Address) -> bool {
-        self.inner.contains(address)
-    }
-}
-
-impl Default for CitreaPrecompiles {
-    fn default() -> Self {
-        Self::new_with_spec(SpecId::PRAGUE)
-    }
-}
-
-pub(crate) struct CitreaHandler<EVM, ERROR, FRAME> {
-    pub mainnet: MainnetHandler<EVM, ERROR, FRAME>,
-}
-
-impl<EVM, ERROR, FRAME> CitreaHandler<EVM, ERROR, FRAME> {
-    fn new() -> Self {
-        Self {
-            mainnet: Default::default(),
-        }
-    }
-}
-
-impl<EVM, ERROR, FRAME> Handler for CitreaHandler<EVM, ERROR, FRAME>
-where
-    EVM: EvmTr<Context: CitreaContextTr, Frame = FRAME>,
-    ERROR: EvmTrError<EVM> /*+ From<CitreaTransactionError>*/ + FromStringError, /*+ IsTxError*/
-    FRAME: FrameTr<FrameResult = FrameResult, FrameInit = FrameInit>,
-{
-    type Evm = EVM;
-    type Error = ERROR;
-    type HaltReason = HaltReason; // TODO: CitreaHaltReason ??
-
-    fn validate_against_state_and_deduct_caller(
-        &self,
-        evm: &mut Self::Evm,
-        init_and_floor_gas: &mut InitialAndFloorGas,
-    ) -> Result<(), Self::Error> {
-        if evm.is_system_caller() {
-            // The system caller pays no gas fees. Validate its nonce and increment it on calls.
-            let context = evm.ctx();
-            let caller = context.tx().caller();
-            let tx_nonce = context.tx().nonce();
-            let is_call = context.tx().kind().is_call();
-
-            let mut caller_account = context.journal_mut().load_account_mut(caller)?;
-            // Check that the transaction's nonce is correct
-            let state_nonce = caller_account.nonce();
-            match tx_nonce.cmp(&state_nonce) {
-                Ordering::Greater => {
-                    Err(InvalidTransaction::NonceTooHigh {
-                        tx: tx_nonce,
-                        state: state_nonce,
-                    })?;
-                }
-                Ordering::Less => {
-                    Err(InvalidTransaction::NonceTooLow {
-                        tx: tx_nonce,
-                        state: state_nonce,
-                    })?;
-                }
-                _ => {}
+            fn prepare_user(
+                req: &mut TxRequest<'_, '_, CitreaTypes, Self>,
+            ) -> HandlerResult<PreparedTx> {
+                ethereum::$module::prepare_with_hooks::<CitreaTypes, CitreaHooks>(req)
             }
 
-            // Bump the nonce for calls. Nonce for CREATE will be bumped in `handle_create`.
-            if is_call {
-                // Nonce is already checked
-                caller_account.set_nonce(state_nonce.saturating_add(1));
+            fn execute_user(
+                req: TxRequest<'_, '_, CitreaTypes, Self>,
+                prepared: PreparedTx,
+            ) -> HandlerResult<TxResult<CitreaTypes>> {
+                ethereum::$module::execute_prepared::<CitreaTypes, CitreaHooks>(req, prepared)
             }
-
-            // Touch account so we know it is changed.
-            caller_account.touch();
-
-            return Ok(());
         }
-        self.mainnet
-            .validate_against_state_and_deduct_caller(evm, init_and_floor_gas)
+    };
+}
+
+ethereum_tx!(TxLegacy, legacy, 0);
+ethereum_tx!(TxEip2930, eip2930, 1);
+ethereum_tx!(TxEip1559, eip1559, 2);
+ethereum_tx!(LazyTxEip7702, eip7702, 4);
+
+/// The result of validating a transaction and applying its pre-execution changes.
+enum CitreaPrepared {
+    User(PreparedTx),
+    System(SystemPrepared),
+}
+
+fn prepare<Tx: EthereumTx>(
+    req: &mut TxRequest<'_, '_, CitreaTypes, Tx>,
+) -> HandlerResult<CitreaPrepared> {
+    req.host.ext_mut().l1_events.clear();
+    if req.tx.signer() == SYSTEM_SIGNER {
+        if Tx::TYPE == 4 {
+            return Err(HandlerError::external(UnsupportedSystemTx(Tx::TYPE)));
+        }
+        return prepare_system(req).map(CitreaPrepared::System);
     }
+    Tx::prepare_user(req).map(CitreaPrepared::User)
+}
 
-    #[cfg_attr(feature = "native", instrument(level = "trace", skip_all))]
-    fn reimburse_caller(
-        &self,
-        evm: &mut Self::Evm,
-        exec_result: &mut <<Self::Evm as EvmTr>::Frame as FrameTr>::FrameResult,
-    ) -> Result<(), Self::Error> {
-        if evm.is_system_caller() {
-            // System caller doesn't spend gas.
-            return Ok(());
-        }
-        self.mainnet.reimburse_caller(evm, exec_result)
-    }
-
-    #[cfg_attr(
-        feature = "native",
-        instrument(level = "trace", fields(exec_result), skip_all)
-    )]
-    fn reward_beneficiary(
-        &self,
-        evm: &mut Self::Evm,
-        exec_result: &mut <<Self::Evm as EvmTr>::Frame as FrameTr>::FrameResult,
-    ) -> Result<(), Self::Error> {
-        if evm.is_system_caller() {
-            // System caller doesn't spend gas.
-            return Ok(());
-        }
-
-        let gas = exec_result.gas();
-        let gas_used = U256::from(gas.total_gas_spent() - gas.refunded() as u64);
-
-        let context = evm.ctx();
-        // Only add base fee if eip-1559 is enabled
-        if context.cfg().spec().into().is_enabled_in(SpecId::LONDON) {
-            // add base fee to base fee vault
-            let base_fee_per_gas = context.block().basefee();
-            let base_fee_per_gas = U256::from(base_fee_per_gas);
-            let base_fee = base_fee_per_gas * gas_used;
-            change_balance(context, base_fee, true, BASE_FEE_VAULT)?;
-        }
-
-        self.mainnet.reward_beneficiary(evm, exec_result)
-    }
-
-    #[cfg_attr(feature = "native", instrument(level = "trace", skip_all, fields(caller = %evm.ctx_ref().tx().caller())))]
-    fn execution_result(
-        &mut self,
-        evm: &mut Self::Evm,
-        result: <<Self::Evm as EvmTr>::Frame as FrameTr>::FrameResult,
-        result_gas: ResultGas,
-    ) -> Result<ExecutionResult<Self::HaltReason>, Self::Error> {
-        let uncompressed_size = calc_diff_size(evm.ctx());
-
-        // Estimate the size of the state diff after the brotli compression and add L1 fee overhead
-        let diff_size = (uncompressed_size * BROTLI_COMPRESSION_PERCENTAGE / 100) as u64
-            + L1_FEE_OVERHEAD as u64;
-
-        let l1_fee_rate = evm.ctx_ref().chain().l1_fee_rate();
-        let l1_fee = U256::from(l1_fee_rate) * U256::from(diff_size);
-        evm.ctx().chain_mut().set_tx_info(TxInfo {
-            l1_diff_size: diff_size,
-            l1_fee,
-        });
-        // System caller doesn't pay L1 fee.
-        if !evm.is_system_caller() {
-            if let Some(_out_of_funds) = decrease_caller_balance(evm.ctx(), l1_fee)? {
-                return Err(ERROR::from_string(format!(
-                    "Not enough funds for L1 fee: {l1_fee}"
-                )));
-            }
-            // add l1 fee to l1 fee vault
-            change_balance(evm.ctx(), l1_fee, true, L1_FEE_VAULT)?;
-        }
-
-        self.mainnet.execution_result(evm, result, result_gas)
+fn execute<Tx: EthereumTx>(
+    req: TxRequest<'_, '_, CitreaTypes, Tx>,
+    prepared: CitreaPrepared,
+) -> HandlerResult<TxResult<CitreaTypes>> {
+    match prepared {
+        CitreaPrepared::User(prepared) => Tx::execute_user(req, prepared),
+        CitreaPrepared::System(prepared) => execute_system(req, prepared),
     }
 }
 
-#[cfg(feature = "native")]
-impl<EVM, ERROR, FRAME> InspectorHandler for CitreaHandler<EVM, ERROR, FRAME>
-where
-    EVM: InspectorEvmTr<
-        Context: CitreaContextTr,
-        Inspector: Inspector<<<Self as Handler>::Evm as EvmTr>::Context, EthInterpreter>,
-        Frame = FRAME,
-    >,
-    ERROR: EvmTrError<EVM> + FromStringError,
-    FRAME: InspectorFrame<IT = EthInterpreter>,
-{
-    type IT = EthInterpreter;
+/// Fee and L1 data fee rules for user transactions.
+struct CitreaHooks;
+
+impl TxHandlerHooks<CitreaTypes> for CitreaHooks {
+    fn before_execution(
+        host: &mut Evm<'_, CitreaTypes>,
+        envelope: &TxEnvelope,
+        caller: Address,
+        upfront_fee: U256,
+    ) -> HandlerResult<()> {
+        load_access_list_like_revm21(host, envelope)?;
+        ethereum::charge_upfront(host, caller, upfront_fee)
+    }
+
+    fn settle_transaction(
+        host: &mut Evm<'_, CitreaTypes>,
+        envelope: &TxEnvelope,
+        gas: GasSettlement<CitreaTypes>,
+    ) -> HandlerResult<TxResult<CitreaTypes>> {
+        let caller = gas.caller;
+        // Refunds unused gas and pays the priority fee to the beneficiary.
+        let mut result = ethereum::default_settle_gas(host, gas)?;
+        // The base fee goes to the base fee vault instead of being burned.
+        if host.spec_id().enables(SpecId::LONDON) {
+            let base_fee = host.block().basefee * U256::from(result.tx_gas_used());
+            host.state_mut()
+                .account(&BASE_FEE_VAULT)?
+                .add_balance(base_fee);
+        }
+        settle_l1_fee(host, envelope, caller, &mut result, false)?;
+        Ok(result)
+    }
 }
 
-/// Calculates the diff of the modified state.
-#[cfg_attr(feature = "native", instrument(level = "trace", skip_all))]
-fn calc_diff_size<CTX>(context: &mut CTX) -> usize
-where
-    CTX: CitreaContextTr,
-{
-    let (journaled_state, tx) = (context.journal_ref(), context.tx());
-
-    // For each call there is a journal entry.
-    // We need to iterate over all journal entries to get the size of the diff.
-    let journal = journaled_state.journal.iter();
-    let state = &journaled_state.state;
-
-    #[derive(Default)]
-    struct AccountChange {
-        storage_changes: BTreeSet<U256>,
-        account_info_changed: bool, // implies balance, nonce or code_hash changed
+/// Before Pomelo, Citrea committed every storage slot a transaction loaded. revm 21, which
+/// executed those blocks, loaded the storage slots of a transaction's access list before
+/// execution, so those slots were committed too. evm2 only marks them warm, so they are loaded
+/// here.
+fn load_access_list_like_revm21(
+    host: &mut Evm<'_, CitreaTypes>,
+    envelope: &TxEnvelope,
+) -> HandlerResult<()> {
+    if host.ext().citrea_spec >= CitreaSpecId::Pomelo {
+        return Ok(());
     }
-
-    let mut account_changes: BTreeMap<Address, AccountChange> = BTreeMap::new();
-
-    // tx.from always has `account_info_changed` because its nonce is incremented
-    let tx_caller = tx.caller();
-    let from = account_changes.entry(tx_caller).or_default();
-    from.account_info_changed = true;
-
-    // Special handling for eip7702 transactions
-    // as there is no journal entry for changes on the authority
-
-    // collecting then consuming the iterator
-    // to avoid borrowing issues
-    // also not doing tx type check as authorization_list will return empty list
-    let auths = tx
-        .authorization_list()
-        .filter_map(|auth| {
-            let delegated_to = auth.address();
-            let authority = auth.authority();
-            authority.map(|authority| (authority, delegated_to))
-        })
-        .collect::<Vec<_>>();
-
-    for (authority, delegated_to) in &auths {
-        // if returns None, the authorization failed at one of the following checks:
-        // - if the chain id check failed
-        // - if nonce was u64::MAX
-        // - if the signer couldn't be recovered <-- this case is not possible as we checked this on the above
-        //   if let
-        if let Some(authority_in_state) = journaled_state.state.get(authority) {
-            // if the final code of the authority is equal to delegated address
-            // or the delegated address is zero and the account code hash is KECCAK_EMPTY
-            // we know the authorization went through
-            if (delegated_to == &Address::ZERO && authority_in_state.info.code_hash == KECCAK_EMPTY)
-                || authority_in_state
-                    .info
-                    .code
-                    .as_ref()
-                    .is_some_and(|code| *code == Bytecode::new_eip7702(*delegated_to))
-            {
-                // we set account changed for the authority
-                let account = account_changes.entry(*authority).or_default();
-                account.account_info_changed = true;
-            }
+    let Some(access_list) = envelope.access_list() else {
+        return Ok(());
+    };
+    for item in access_list.iter() {
+        let state = host.state_mut();
+        state.account(&item.address)?;
+        for key in &item.storage_keys {
+            state.storage_slot(&item.address, U256::from_be_bytes(key.0))?;
         }
     }
+    Ok(())
+}
 
-    for entry in journal {
-        match entry {
-            JournalEntry::NonceChange { address, .. } | JournalEntry::NonceBump { address } => {
-                let account = account_changes.entry(*address).or_default();
-                account.account_info_changed = true;
-            }
-            JournalEntry::BalanceTransfer { from, to, .. } => {
-                // No need to check balance for 0 value sent, revm does not add it to the journal
-                let from = account_changes.entry(*from).or_default();
-                from.account_info_changed = true;
-                let to = account_changes.entry(*to).or_default();
-                to.account_info_changed = true;
-            }
-            JournalEntry::StorageChanged { address, key, .. } => {
-                let account = account_changes.entry(*address).or_default();
-                account.storage_changes.insert(*key);
-            }
-            JournalEntry::CodeChange { address, .. } => {
-                let account = account_changes.entry(*address).or_default();
-                account.account_info_changed = true;
-            }
-            // Only added to the journal on smart contract creation
-            JournalEntry::AccountCreated { address, .. } => {
-                let account = account_changes.entry(*address).or_default();
-                account.account_info_changed = true;
-            }
-            JournalEntry::AccountDestroyed {
-                address,
-                target,
-                destroyed_status,
-                had_balance,
-            } => {
-                // This event is produced only if acc.is_created() || !is_cancun_enabled
-                // State is not changed:
-                // * if we are after Cancun upgrade and
-                // * Selfdestruct account that is created in the same transaction and
-                // * Specify the target is same as selfdestructed account. The balance stays unchanged.
+/// Charges the L1 data fee and records the transaction's outcome.
+fn settle_l1_fee(
+    host: &mut Evm<'_, CitreaTypes>,
+    envelope: &TxEnvelope,
+    caller: Address,
+    result: &mut TxResult<CitreaTypes>,
+    is_system: bool,
+) -> HandlerResult<()> {
+    let authorizations: Vec<(Address, Address)> = match envelope {
+        TxEnvelope::Eip7702(tx) => tx
+            .authorizations()
+            .filter_map(|auth| Some((auth.authority()?, *auth.address())))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let uncompressed_size = calc_diff_size(host, caller, &authorizations)?;
+    let diff_size = l1_diff_size(uncompressed_size);
+    let l1_fee = U256::from(host.ext().l1_fee_rate) * U256::from(diff_size);
 
-                if matches!(
-                    destroyed_status,
-                    SelfdestructionRevertStatus::RepeatedSelfdestruction
-                ) {
-                    // It was already destroyed before in the log, no need to do anything.
-                    continue;
-                }
-
-                // transferred balance causes account diff change on target
-                if address != target && !had_balance.is_zero() {
-                    // mark changes to the target account
-                    let target = account_changes.entry(*target).or_default();
-                    target.account_info_changed = true;
-                }
-            }
-            _ => {}
-        }
-    }
-    native_debug!(
-        accounts = account_changes.len(),
-        "Total accounts for diff size"
-    );
-
-    // Check if it's a new address to charge for new index
-    let mut addresses_to_check = Vec::with_capacity(account_changes.len());
-
-    let mut account_based_diff = 0usize;
-    let mut storage_based_diff = 0usize;
-
-    for (addr, account) in account_changes {
-        // cloning addresses to avoid borrowing issues
-        addresses_to_check.push(addr);
-
-        // Apply size of account_info
-        if account.account_info_changed {
-            let db_account_size = {
-                let account = &state[&addr];
-                if account.info.code_hash == KECCAK_EMPTY {
-                    DB_ACCOUNT_SIZE_EOA
-                } else {
-                    DB_ACCOUNT_SIZE_CONTRACT
-                }
+    // System transactions don't pay the L1 fee.
+    if !is_system {
+        {
+            let mut account = host.state_mut().account(&caller)?;
+            let balance = account.balance();
+            let Some(balance) = balance.checked_sub(l1_fee) else {
+                return Err(HandlerError::external(NotEnoughFundsForL1Fee(l1_fee)));
             };
-            // Account size is added because when any of those changes the db account is written to the state
-            // because these fields are part of the account info and not state values
-            account_based_diff += db_account_size + DB_ACCOUNT_KEY_SIZE;
+            account.set_balance(balance);
         }
-
-        // Apply size of changed slots
-        let slot_size = STORAGE_KEY_SIZE + STORAGE_VALUE_SIZE; // key + value;
-
-        storage_based_diff += slot_size * account.storage_changes.len();
-
-        // No checks on code change as it is not part of the state diff
+        host.state_mut().account(&L1_FEE_VAULT)?.add_balance(l1_fee);
     }
-    let mut new_account_based_diff = 0usize;
-    for addr in addresses_to_check {
-        if context.db_mut().is_first_time_committing_address(&addr) {
-            new_account_based_diff += ACCOUNT_IDX_KEY_SIZE + ACCOUNT_IDX_SIZE;
+
+    result.ext = CitreaTxOutcome {
+        l1_diff_size: diff_size,
+        l1_fee,
+        writes: StateWrites::collect(host.state_mut())?,
+    };
+    Ok(())
+}
+
+/// A validated system transaction.
+struct SystemPrepared {
+    gas_price: U256,
+    intrinsic: u64,
+    floor_gas: u64,
+    sender_nonce: u64,
+}
+
+/// Validates a system transaction like a user transaction, except that the sender needs no
+/// balance and pays nothing.
+fn prepare_system<Tx: Transaction>(
+    req: &mut TxRequest<'_, '_, CitreaTypes, Tx>,
+) -> HandlerResult<SystemPrepared> {
+    let caller = req.tx.signer();
+    let tx: &Tx = req.tx.inner();
+    let basefee = req.host.block().basefee;
+    let version = req.host.version();
+
+    let max_fee_per_gas = U256::from(tx.max_fee_per_gas());
+    let gas_price = match tx.max_priority_fee_per_gas() {
+        Some(max_priority_fee_per_gas) => {
+            let max_priority_fee_per_gas = U256::from(max_priority_fee_per_gas);
+            ethereum::validate_priority_fee(version, max_fee_per_gas, max_priority_fee_per_gas)?;
+            ethereum::effective_gas_price(max_fee_per_gas, max_priority_fee_per_gas, basefee)
         }
+        None => max_fee_per_gas,
+    };
+    ethereum::validate_gas_price(version, gas_price, basefee)?;
+    ethereum::validate_chain_id(version, tx.chain_id(), tx.ty() == 0)?;
+    ethereum::validate_tx_gas_limit_cap(version, tx.gas_limit())?;
+    ethereum::validate_block_gas_limit(version, tx.gas_limit(), req.host.block().gas_limit)?;
+    ethereum::validate_create_initcode(version, tx.kind(), tx.input())?;
+    ethereum::validate_nonce_not_overflow(tx.nonce())?;
+    let (access_list_accounts, access_list_storage_keys) = tx
+        .access_list()
+        .map_or((0, 0), ethereum::access_list_counts);
+    let (intrinsic, floor_gas) = ethereum::intrinsic_and_floor_gas(
+        version,
+        caller,
+        tx.kind(),
+        tx.input(),
+        access_list_accounts,
+        access_list_storage_keys,
+        tx.value(),
+    );
+    ethereum::validate_intrinsic_gas(tx.gas_limit(), intrinsic, 0)?;
+    ethereum::validate_floor_gas(tx.gas_limit(), floor_gas)?;
+    ethereum::validate_execution_gas_limit_cap(version, tx.gas_limit(), intrinsic, floor_gas)?;
+
+    let sender_nonce = {
+        let mut sender = req.host.state_mut().account(&caller)?;
+        let nonce = sender.nonce();
+        if tx.nonce() != nonce {
+            return Err(HandlerError::InvalidNonce {
+                expected: nonce,
+                got: tx.nonce(),
+            });
+        }
+        sender.warm();
+        sender.bump_nonce();
+        nonce
+    };
+
+    ethereum::warm_base_accounts(req.host, tx.kind());
+    if let Some(access_list) = tx.access_list() {
+        ethereum::warm_access_list(req.host, access_list);
+    }
+    load_access_list_like_revm21(req.host, req.envelope)?;
+
+    Ok(SystemPrepared {
+        gas_price,
+        intrinsic,
+        floor_gas,
+        sender_nonce,
+    })
+}
+
+/// Executes a system transaction. Like a user transaction, except that no gas is refunded or
+/// paid to the vaults and no L1 fee is charged.
+fn execute_system<Tx: Transaction>(
+    req: TxRequest<'_, '_, CitreaTypes, Tx>,
+    prepared: SystemPrepared,
+) -> HandlerResult<TxResult<CitreaTypes>> {
+    let SystemPrepared {
+        gas_price,
+        intrinsic,
+        floor_gas,
+        sender_nonce,
+    } = prepared;
+    let caller = req.tx.signer();
+    let tx: &Tx = req.tx.inner();
+
+    let (execution_gas_limit, reservoir) =
+        ethereum::initial_gas_and_reservoir(req.host.version(), tx.gas_limit(), intrinsic, 0);
+    *req.host.tx_env_mut() = TxEnvExt {
+        origin: caller,
+        gas_price,
+        chain_id: U256::from(req.host.version().chain_id),
+        ..TxEnvExt::default()
+    };
+    let mut tx_gas =
+        GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
+    let frame = ethereum::prepare_initial_frame(
+        req.host,
+        caller,
+        sender_nonce,
+        tx.kind(),
+        tx.input(),
+        tx.value(),
+        &mut tx_gas,
+    )?;
+    let result = ethereum::execute_initial_frame(
+        req.host,
+        frame,
+        &mut tx_gas,
+        execution_gas_limit,
+        reservoir,
+    )?;
+    let mut result = ethereum::finalize_gas(
+        req.host,
+        GasSettlement {
+            caller,
+            gas_price,
+            gas_limit: tx.gas_limit(),
+            floor_gas,
+            initial_state_gas: 0,
+            result,
+        },
+    )?;
+    settle_l1_fee(req.host, req.envelope, caller, &mut result, true)?;
+    Ok(result)
+}
+
+/// Returns Citrea's precompiles for `spec`.
+pub(crate) fn citrea_precompiles(spec: SpecId) -> Precompiles<CitreaTypes> {
+    static CANCUN: OnceLock<PrecompileMap<CitreaTypes>> = OnceLock::new();
+    static PRAGUE: OnceLock<PrecompileMap<CitreaTypes>> = OnceLock::new();
+
+    let berlin = || {
+        Precompiles::<CitreaTypes>::base(SpecId::BERLIN)
+            .as_map()
+            .clone()
+    };
+    let map = if spec.enables(SpecId::PRAGUE) {
+        PRAGUE.get_or_init(|| {
+            let mut map = berlin();
+            // Citrea's own precompiles; KZG (Cancun) and BLS12-381 (EIP-2537) are not enabled.
+            map.extend([P256VERIFY(), SCHNORRVERIFY()]);
+            map
+        })
+    } else if spec.enables(SpecId::CANCUN) {
+        // Berlin's set: the KZG point evaluation precompile (0x0A) is not enabled.
+        CANCUN.get_or_init(berlin)
+    } else {
+        panic!("Citrea precompiles are not supported for this spec")
+    };
+    Precompiles::new(std::borrow::Cow::Borrowed(map))
+}
+
+/// Installs the crypto backend of evm2's `ECRECOVER` and `P256VERIFY`.
+///
+/// Both use the RustCrypto crates revm used, `k256` 0.13 and `p256` 0.13, natively and in the
+/// circuit. The batch-proof guest patches those versions with SP1's accelerated curve
+/// arithmetic; evm2's own `k256`/`p256` 0.14 have no SP1 patch and would cost over 20x the
+/// cycles.
+pub(crate) fn install_citrea_crypto() {
+    // Fails only if a backend is already installed, which is then this one.
+    let _ = evm2::install_crypto(CitreaCrypto);
+}
+
+#[derive(Debug)]
+struct CitreaCrypto;
+
+impl evm2::Crypto for CitreaCrypto {
+    // Same as revm-precompile 43's k256 backend.
+    fn secp256k1_ecrecover(
+        &self,
+        sig: &[u8; 64],
+        mut recid: u8,
+        msg: &[u8; 32],
+    ) -> Result<[u8; 32], PrecompileHalt> {
+        use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+
+        let failed = || PrecompileHalt::Secp256k1RecoverFailed;
+        let mut sig = Signature::from_slice(sig).map_err(|_| failed())?;
+        // Normalize the signature and flip the recovery id if needed.
+        if let Some(sig_normalized) = sig.normalize_s() {
+            sig = sig_normalized;
+            recid ^= 1;
+        }
+        let recid = RecoveryId::from_byte(recid).ok_or_else(failed)?;
+        let recovered_key =
+            VerifyingKey::recover_from_prehash(msg, &sig, recid).map_err(|_| failed())?;
+        let mut hash = alloy_primitives::keccak256(
+            &recovered_key
+                .to_encoded_point(/* compress = */ false)
+                .as_bytes()[1..],
+        );
+        // Truncate to 20 bytes.
+        hash[..12].fill(0);
+        Ok(hash.0)
     }
 
-    // final diff size
-    (account_based_diff * ACCOUNT_DISCOUNTED_PERCENTAGE / 100)
-        + (storage_based_diff * STORAGE_DISCOUNTED_PERCENTAGE / 100)
-        + new_account_based_diff
-}
+    // Same as revm-precompile 43's p256 backend.
+    fn secp256r1_verify_signature(&self, msg: &[u8; 32], sig: &[u8; 64], pk: &[u8; 64]) -> bool {
+        use p256::ecdsa::signature::hazmat::PrehashVerifier;
+        use p256::ecdsa::{Signature, VerifyingKey};
+        use p256::EncodedPoint;
 
-// #[cfg_attr(feature = "native", instrument(level = "trace", skip(context)))]
-fn change_balance<CTX: ContextTr>(
-    context: &mut CTX,
-    amount: U256,
-    positive: bool,
-    address: Address,
-) -> Result<Option<InstructionResult>, <<CTX as ContextTr>::Db as Database>::Error> {
-    let journaled_state = context.journal_mut();
-    let mut account = journaled_state.load_account_mut(address)?;
-    let balance = *account.balance();
-    native_debug!(%balance);
-
-    if positive {
-        account.set_balance(balance.saturating_add(amount));
-    } else if !account.decr_balance(amount) {
-        return Ok(Some(InstructionResult::OutOfFunds));
+        let Ok(signature) = Signature::from_slice(sig) else {
+            return false;
+        };
+        let encoded_point = EncodedPoint::from_untagged_bytes(&(*pk).into());
+        let Ok(public_key) = VerifyingKey::from_encoded_point(&encoded_point) else {
+            return false;
+        };
+        public_key.verify_prehash(msg, &signature).is_ok()
     }
-
-    Ok(None)
-}
-
-/// Decreases the balance of the caller by the given amount.
-/// Returns Ok(Some) if the caller's balance is not enough.
-fn decrease_caller_balance<CTX: ContextTr>(
-    context: &mut CTX,
-    amount: U256,
-) -> Result<Option<InstructionResult>, <<CTX as ContextTr>::Db as Database>::Error> {
-    let address = context.tx().caller();
-    change_balance(context, amount, false, address)
-}
-
-#[cfg(feature = "native")]
-pub(crate) fn diff_size_send_eth_eoa() -> usize {
-    DB_ACCOUNT_KEY_SIZE * ACCOUNT_DISCOUNTED_PERCENTAGE / 100
-        + (DB_ACCOUNT_SIZE_EOA + DB_ACCOUNT_KEY_SIZE) * ACCOUNT_DISCOUNTED_PERCENTAGE / 100
 }
