@@ -25,23 +25,14 @@ use alloy_rpc_types_trace::geth::{
 use alloy_serde::{OtherFields, WithOtherFields};
 use citrea_primitives::basefee::calculate_next_block_base_fee;
 use citrea_primitives::forks::fork_from_block_number;
+use evm2::interpreter::InstrStop;
+use evm2::registry::HandlerError;
+use evm2_inspectors::access_list::AccessListInspector;
 use jsonrpsee::core::RpcResult;
-use reth_primitives::{Recovered, SealedHeader, TransactionSigned};
-use reth_provider::ProviderError;
-use reth_rpc::eth::filter::EthFilterError;
-use reth_rpc::eth::EthTxBuilder;
-use reth_rpc_eth_api::TransactionCompat;
-use reth_rpc_eth_types::error::{
-    ensure_success, EthApiError, EthResult, RevertError, RpcInvalidTransactionError,
-};
-use reth_rpc_eth_types::logs_utils::log_matches_filter;
-use revm::context::result::{EVMError, ExecutionResult, HaltReason, InvalidTransaction};
-use revm::context::{BlockEnv, Cfg, CfgEnv, TransactTo};
-use revm::context_interface::block::BlobExcessGasAndPrice;
-use revm::primitives::hardfork::SpecId;
-use revm::{Database, DatabaseCommit};
-use revm_inspectors::access_list::AccessListInspector;
-use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
+use reth_errors::ProviderError;
+use reth_ethereum_primitives::TransactionSigned;
+use reth_primitives_traits::{Recovered, SealedHeader};
+use reth_rpc_eth_types::error::{EthApiError, EthResult, RevertError, RpcInvalidTransactionError};
 use serde::{Deserialize, Serialize};
 use sov_db::ledger_db::NodeLedgerOps;
 use sov_db::schema::types::L2HeightStatus;
@@ -51,13 +42,15 @@ use sov_modules_api::prelude::*;
 use sov_modules_api::{SpecId as CitreaSpecId, WorkingSet};
 
 use crate::call::get_cfg_env;
-use crate::conversions::{create_tx_env, sealed_block_to_block_env};
+use crate::conversions::sealed_block_to_block_env;
 use crate::evm::call::{create_txn_env, prepare_call_env};
 use crate::evm::db::EvmDb;
+use crate::evm::env::{BlobExcessGasAndPrice, BlockEnv, CfgEnv, SpecId};
+use crate::evm::l1_fee::diff_size_send_eth_eoa;
 use crate::evm::primitive_types::{
     CitreaReceiptWithBloom, SealedBlock, TransactionSignedAndRecovered,
 };
-use crate::handler::{diff_size_send_eth_eoa, TxInfo};
+use crate::evm::rpc_exec::{ExecutionResult, TxEnv};
 use crate::rpc_helpers::*;
 use crate::{citrea_spec_id_to_evm_spec_id, Evm, EvmChainConfig, RpcGasCap};
 /// Gas per transaction not creating a contract.
@@ -183,12 +176,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
             let pending_env = get_pending_block_env(self, working_set);
 
-            let citrea_spec_id = fork_from_block_number(pending_env.number).spec_id;
+            let citrea_spec_id = fork_from_block_number(pending_env.number.to::<u64>()).spec_id;
             let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
 
             let pending_consensus_header = AlloyConsensusHeader {
-                number: pending_env.number,
-                timestamp: pending_env.timestamp,
+                number: pending_env.number.to::<u64>(),
+                timestamp: pending_env.timestamp.to::<u64>(),
                 base_fee_per_gas: Some(pending_env.basefee),
                 gas_limit: latest_block.header.gas_limit,
                 parent_hash: latest_block.header.hash(),
@@ -207,6 +200,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 parent_beacon_block_root: None,
                 blob_gas_used: None,
                 excess_blob_gas: None,
+                block_access_list_hash: None,
+                slot_number: None,
                 requests_hash: if let SpecId::PRAGUE = evm_spec_id {
                     Some(EMPTY_REQUESTS_HASH)
                 } else {
@@ -239,11 +234,13 @@ impl<C: sov_modules_api::Context> Evm<C> {
             return Ok(Some(rpc_block));
         }
 
-        let sealed_block =
-            match self.get_sealed_block_by_number(block_number, working_set, ledger_db)? {
-                Some(sealed_block) => sealed_block,
-                None => return Ok(None), // if block doesn't exist return null
-            };
+        let sealed_block = match self
+            .get_sealed_block_by_number(block_number, working_set, ledger_db)
+            .map_err(into_rpc_error)?
+        {
+            Some(sealed_block) => sealed_block,
+            None => return Ok(None), // if block doesn't exist return null
+        };
         // Collect transactions with ids from db
         let transactions: Vec<TransactionSignedAndRecovered> = sealed_block
             .transactions
@@ -275,13 +272,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
                         let tx_info = TransactionInfo {
                             hash: Some(*tx.signed_transaction.hash()),
                             block_hash: Some(sealed_block.header.hash()),
+                            block_timestamp: None,
                             block_number: Some(tx.block_number),
                             base_fee: sealed_block.header.base_fee_per_gas,
                             index: Some(idx as u64),
                         };
-                        EthTxBuilder::default()
-                            .fill(tx.clone().into(), tx_info)
-                            .expect("EthTxBuilder fill can't fail")
+                        to_rpc_transaction(tx.clone().into(), tx_info)
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -337,7 +333,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     .expect("Block must be set")
             }
             BlockId::Number(block_number) => {
-                match self.get_sealed_block_by_number(Some(block_number), working_set, ledger_db)? {
+                match self
+                    .get_sealed_block_by_number(Some(block_number), working_set, ledger_db)
+                    .map_err(into_rpc_error)?
+                {
                     Some(block) => block,
                     None => return Ok(None), // if block doesn't exist return null
                 }
@@ -374,7 +373,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
         working_set: &mut WorkingSet<C::Storage>,
         ledger_db: &crate::LedgerDB,
     ) -> RpcResult<U256> {
-        self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)?;
+        self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)
+            .map_err(into_rpc_error)?;
 
         // Specs from https://ethereum.org/en/developers/docs/apis/json-rpc
         let balance = self
@@ -397,7 +397,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
     ) -> RpcResult<B256> {
         // Specs from https://ethereum.org/en/developers/docs/apis/json-rpc
 
-        self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)?;
+        self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)
+            .map_err(into_rpc_error)?;
 
         let storage_slot = self
             .storage_get(&address, &index, working_set)
@@ -417,7 +418,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
     ) -> RpcResult<U64> {
         // Specs from https://ethereum.org/en/developers/docs/apis/json-rpc
 
-        self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)?;
+        self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)
+            .map_err(into_rpc_error)?;
 
         let nonce = self
             .account_info(&address, working_set)
@@ -436,18 +438,19 @@ impl<C: sov_modules_api::Context> Evm<C> {
         working_set: &mut WorkingSet<C::Storage>,
         ledger_db: &crate::LedgerDB,
     ) -> RpcResult<Bytes> {
-        self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)?;
+        self.set_state_to_end_of_evm_block_by_block_id(block_id, working_set, ledger_db)
+            .map_err(into_rpc_error)?;
 
         let account = self.account_info(&address, working_set).unwrap_or_default();
-        let code = if let Some(code_hash) = account.code_hash {
-            self.offchain_code
-                .get(&code_hash, &mut working_set.offchain_state())
-                .expect("for a given code hash code should exist")
-        } else {
-            Default::default()
+        let Some(code_hash) = account.code_hash else {
+            return Ok(Bytes::new());
         };
+        let code = self
+            .offchain_code
+            .get(&code_hash, &mut working_set.offchain_state())
+            .expect("for a given code hash code should exist");
 
-        Ok(code.original_bytes())
+        Ok(code.committed_bytes().expect("stored code is well-formed"))
     }
 
     /// Handler for: `eth_getTransactionByBlockHashAndIndex`
@@ -490,14 +493,13 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let tx_info = TransactionInfo {
             hash: Some(*tx.signed_transaction.hash()),
             block_hash: Some(block.header.hash()),
+            block_timestamp: None,
             block_number: Some(tx.block_number),
             base_fee: block.header.base_fee_per_gas,
             index: Some(tx_number - block.transactions.start),
         };
 
-        let transaction = EthTxBuilder::default()
-            .fill(tx.clone().into(), tx_info)
-            .expect("EthTxBuilder fill can't fail");
+        let transaction = to_rpc_transaction(tx.clone().into(), tx_info);
 
         Ok(Some(transaction))
     }
@@ -550,7 +552,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             match self.get_sealed_block_by_number(Some(block_number), working_set, ledger_db) {
                 Ok(Some(block)) => block,
                 Ok(None) => return Ok(None),
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(into_rpc_error(err)),
             };
 
         match check_tx_range(&block.transactions, index) {
@@ -573,14 +575,13 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let tx_info = TransactionInfo {
             hash: Some(*tx.signed_transaction.hash()),
             block_hash: Some(block.header.hash()),
+            block_timestamp: None,
             block_number: Some(tx.block_number),
             base_fee: block.header.base_fee_per_gas,
             index: Some(tx_number - block.transactions.start),
         };
 
-        let transaction = EthTxBuilder::default()
-            .fill(tx.into(), tx_info)
-            .expect("EthTxBuilder fill can't fail");
+        let transaction = to_rpc_transaction(tx.into(), tx_info);
 
         Ok(Some(transaction))
     }
@@ -598,7 +599,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             match self.get_sealed_block_by_number(Some(block_number), working_set, ledger_db) {
                 Ok(Some(block)) => block,
                 Ok(None) => return Ok(None),
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(into_rpc_error(err)),
             };
 
         match check_tx_range(&block.transactions, index) {
@@ -715,7 +716,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             Some(BlockId::Hash(block_hash)) => {
                 let block_number = self
                     .get_block_number_by_block_hash(block_hash.block_hash, working_set)
-                    .ok_or_else(|| EthApiError::UnknownBlockOrTxIndex)?;
+                    .ok_or_else(|| into_rpc_error(EthApiError::UnknownBlockOrTxIndex))?;
                 BlockNumberOrTag::Number(block_number)
             }
             None => BlockNumberOrTag::Latest,
@@ -725,16 +726,18 @@ impl<C: sov_modules_api::Context> Evm<C> {
             BlockNumberOrTag::Pending => get_pending_block_env(self, working_set),
             _ => {
                 let block = self
-                    .get_sealed_block_by_number(Some(block_number), working_set, ledger_db)?
+                    .get_sealed_block_by_number(Some(block_number), working_set, ledger_db)
+                    .map_err(into_rpc_error)?
                     .ok_or(EthApiError::HeaderNotFound(
                         block_id.unwrap_or(BlockNumberOrTag::Latest.into()),
-                    ))?;
+                    ))
+                    .map_err(into_rpc_error)?;
 
                 sealed_block_to_block_env(&block.header)
             }
         };
 
-        let block_num: u64 = block_env.number;
+        let block_num: u64 = block_env.number.to::<u64>();
 
         // Set evm state to block if needed
         match block_number {
@@ -764,15 +767,14 @@ impl<C: sov_modules_api::Context> Evm<C> {
         }
 
         if let Some(state_overrides) = state_overrides {
-            apply_state_overrides(state_overrides, &mut evm_db)?;
+            apply_state_overrides(state_overrides, &mut evm_db).map_err(into_rpc_error)?;
         }
         let account = evm_db
-            .basic(request.from.unwrap_or_default())
-            .map_err(EthApiError::from)?
+            .basic(&request.from.unwrap_or_default())
             .unwrap_or_default();
         let cap_to_balance = account.balance;
         let nonce = account.nonce;
-        let chain_id = cfg_env.chain_id();
+        let chain_id = cfg_env.chain_id;
 
         let tx_env = prepare_call_env(
             &block_env,
@@ -782,18 +784,19 @@ impl<C: sov_modules_api::Context> Evm<C> {
             nonce,
             chain_id,
             gas_cap,
-        )?;
+        )
+        .map_err(into_rpc_error)?;
 
         let result = match execute_with_citrea_handler(
             evm_db, cfg_env, block_env, tx_env, /* l1_fee_rate */ 0,
         ) {
             Ok((result, _)) => result.result,
             Err(err) => {
-                return Err(EthApiError::from(err).into());
+                return Err(into_rpc_error(to_eth_api_error(err)));
             }
         };
 
-        Ok(ensure_success::<_, EthApiError>(result)?)
+        ensure_call_success(result).map_err(into_rpc_error)
     }
 
     /// Handler for: `eth_blockNumber`
@@ -850,15 +853,17 @@ impl<C: sov_modules_api::Context> Evm<C> {
             }
             _ => {
                 let block = self
-                    .get_sealed_block_by_number(block_number, working_set, ledger_db)?
+                    .get_sealed_block_by_number(block_number, working_set, ledger_db)
+                    .map_err(into_rpc_error)?
                     // Is this ok : block_number.unwrap_or_default()
                     .ok_or(EthApiError::HeaderNotFound(
                         block_number.unwrap_or_default().into(),
-                    ))?;
+                    ))
+                    .map_err(into_rpc_error)?;
                 (block.l1_fee_rate, sealed_block_to_block_env(&block.header))
             }
         };
-        let block_num: u64 = block_env.number;
+        let block_num: u64 = block_env.number.to::<u64>();
 
         match block_number {
             None | Some(BlockNumberOrTag::Pending | BlockNumberOrTag::Latest) => {}
@@ -887,17 +892,14 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let mut evm_db = self.get_db(working_set, citrea_spec_id);
 
         if let Some(ref state_overrides) = state_overrides {
-            apply_state_overrides(state_overrides.clone(), &mut evm_db)?;
+            apply_state_overrides(state_overrides.clone(), &mut evm_db).map_err(into_rpc_error)?;
         }
 
         let from = request.from.unwrap_or_default();
-        let account = evm_db
-            .basic(from)
-            .map_err(EthApiError::from)?
-            .unwrap_or_default();
+        let account = evm_db.basic(&from).unwrap_or_default();
 
         let nonce = request.nonce.unwrap_or(account.nonce);
-        let chain_id = cfg_env.chain_id();
+        let chain_id = cfg_env.chain_id;
 
         let tx_env = create_txn_env(
             &block_env,
@@ -907,7 +909,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
             chain_id,
             // eth_createAccessList stays bounded by the block gas limit, not the RPC gas cap
             0,
-        )?;
+        )
+        .map_err(into_rpc_error)?;
 
         // can consume the list since we're not using the request anymore
         let access_list = request.access_list.take().unwrap_or_default();
@@ -922,18 +925,20 @@ impl<C: sov_modules_api::Context> Evm<C> {
             /* l1_fee_rate */ 0,
             &mut inspector,
         )
-        .map_err(EthApiError::from)?;
+        .map_err(to_eth_api_error)
+        .map_err(into_rpc_error)?;
 
         match result.result {
             ExecutionResult::Halt { reason, .. } => Err(match reason {
-                HaltReason::NonceOverflow => RpcInvalidTransactionError::NonceMaxValue,
-                halt => RpcInvalidTransactionError::EvmHalt(halt),
+                InstrStop::NonceOverflow => RpcInvalidTransactionError::NonceMaxValue,
+                halt => RpcInvalidTransactionError::EvmHalt(format!("{halt:?}")),
             }),
             ExecutionResult::Revert { output, .. } => {
                 Err(RpcInvalidTransactionError::Revert(RevertError::new(output)))
             }
             ExecutionResult::Success { .. } => Ok(()),
-        }?;
+        }
+        .map_err(into_rpc_error)?;
 
         let access_list = inspector.into_access_list();
 
@@ -978,10 +983,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
             }
             _ => {
                 let block = self
-                    .get_sealed_block_by_number(block_number, working_set, ledger_db)?
+                    .get_sealed_block_by_number(block_number, working_set, ledger_db)
+                    .map_err(into_rpc_error)?
                     .ok_or(EthApiError::HeaderNotFound(
                         block_number.unwrap_or_default().into(),
-                    ))?;
+                    ))
+                    .map_err(into_rpc_error)?;
                 (
                     block.l1_fee_rate,
                     sealed_block_to_block_env(&block.header), // correct spec will be set later
@@ -989,7 +996,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             }
         };
         // Set evm state to block if needed
-        let block_num = block_env.number;
+        let block_num = block_env.number.to::<u64>();
         match block_number {
             None | Some(BlockNumberOrTag::Pending | BlockNumberOrTag::Latest) => {}
             _ => set_state_to_end_of_evm_block::<C>(block_num, working_set),
@@ -1151,19 +1158,16 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let mut evm_db = self.get_db(working_set, citrea_spec_id);
 
         if let Some(ref state_overrides) = state_overrides {
-            apply_state_overrides(state_overrides.clone(), &mut evm_db)?;
+            apply_state_overrides(state_overrides.clone(), &mut evm_db).map_err(into_rpc_error)?;
         }
 
         let account: crate::AccountInfo = evm_db
-            .basic(request.from.unwrap_or_default())
-            .map_err(EthApiError::from)?
-            .map(|acc| acc.into())
+            .basic(&request.from.unwrap_or_default())
             .unwrap_or_default();
         // Disabled because eth_estimateGas is sometimes used with eoa senders
         // See <https://github.com/paradigmxyz/reth/issues/1959>
         // The revm feature is enabled through reth-rpc dependencies
-        // luckily the execution paths in our evm module use CfgEnv::default, which
-        // sets this and other similar properties to false
+        // The onchain transaction executor still enforces EIP-3607.
         cfg_env.disable_eip3607 = true;
 
         // The basefee should be ignored for eth_estimateGas and similar
@@ -1187,7 +1191,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         };
 
         let nonce = request.nonce.unwrap_or(account.nonce);
-        let chain_id = cfg_env.chain_id();
+        let chain_id = cfg_env.chain_id;
 
         // create tx env; eth_estimateGas stays bounded by the block gas limit, not the RPC gas cap
         let mut tx_env = create_txn_env(
@@ -1197,17 +1201,14 @@ impl<C: sov_modules_api::Context> Evm<C> {
             nonce,
             chain_id,
             0,
-        )?;
+        )
+        .map_err(into_rpc_error)?;
 
         // if the request is a simple transfer we can optimize
         if tx_env.data.is_empty() {
-            if let TransactTo::Call(to) = tx_env.kind {
+            if let Call(to) = tx_env.kind {
                 // Fetch recipient account info from evm_db after overrides are applied
-                let to_account: crate::AccountInfo = evm_db
-                    .basic(to)
-                    .map_err(EthApiError::from)?
-                    .map(|acc| acc.into())
-                    .unwrap_or_default();
+                let to_account: crate::AccountInfo = evm_db.basic(&to).unwrap_or_default();
                 if to_account.code_hash.is_none() {
                     // If the tx is a simple transfer (call to an account with no code) we can
                     // shortcircuit But simply returning
@@ -1257,7 +1258,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         // Recreate evm_db with overrides if it was consumed by the early return optimization
         let mut evm_db = self.get_db(working_set, citrea_spec_id);
         if let Some(ref state_overrides) = state_overrides {
-            apply_state_overrides(state_overrides.clone(), &mut evm_db)?;
+            apply_state_overrides(state_overrides.clone(), &mut evm_db).map_err(into_rpc_error)?;
         }
 
         // get the highest possible gas limit, either the request's set value or the currently
@@ -1280,36 +1281,33 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         // Exceptional case: init used too much gas, we need to increase the gas limit and try
         // again
-        if let Err(EVMError::Transaction(InvalidTransaction::CallerGasLimitMoreThanBlock)) = result
-        {
+        if let Err(HandlerError::GasLimitMoreThanBlock { .. }) = result {
             // if price or limit was included in the request then we can execute the request
             // again with the block's gas limit to check if revert is gas related or not
             if request_gas_limit.is_some() || request_gas_price.is_some() {
                 let mut evm_db = self.get_db(working_set, citrea_spec_id);
                 if let Some(ref state_overrides) = state_overrides {
-                    apply_state_overrides(state_overrides.clone(), &mut evm_db)?;
+                    apply_state_overrides(state_overrides.clone(), &mut evm_db)
+                        .map_err(into_rpc_error)?;
                 }
-                return Err(map_out_of_gas_err(
+                return Err(into_rpc_error(map_out_of_gas_err(
                     block_env.clone(),
                     tx_env.clone(),
                     cfg_env,
                     evm_db,
                     inspect_l1_fee_rate,
-                )
-                .into());
+                )));
             }
-        } else if let Err(EVMError::Transaction(
-            InvalidTransaction::CallGasCostMoreThanGasLimit { .. },
-        )) = result
-        {
+        } else if let Err(HandlerError::IntrinsicGasTooLow { .. }) = result {
             // This failed because the configured gas cost of the tx was lower than what
             // actually consumed by the tx This can happen if the
             // request provided fee values manually and the resulting gas cost exceeds the
             // sender's allowance, so we return the appropriate error here
-            return Err(RpcInvalidTransactionError::GasRequiredExceedsAllowance {
-                gas_limit: tx_env.gas_limit,
-            }
-            .into());
+            return Err(into_rpc_error(
+                RpcInvalidTransactionError::GasRequiredExceedsAllowance {
+                    gas_limit: tx_env.gas_limit,
+                },
+            ));
         }
 
         let (result, mut l1_fee, mut diff_size) = match result {
@@ -1319,8 +1317,11 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     let l1_fee = U256::from(l1_fee_rate) * (U256::from(l1_diff_size));
                     (result.result, l1_fee, l1_diff_size)
                 }
-                ExecutionResult::Halt { reason, gas_used } => {
-                    return Err(RpcInvalidTransactionError::halt(reason, gas_used).into())
+                ExecutionResult::Halt { reason, gas, .. } => {
+                    return Err(into_rpc_error(RpcInvalidTransactionError::halt(
+                        reason,
+                        gas.tx_gas_used(),
+                    )))
                 }
                 ExecutionResult::Revert { output, .. } => {
                     // if price or limit was included in the request then we can execute the request
@@ -1328,30 +1329,32 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     return if request_gas_limit.is_some() || request_gas_price.is_some() {
                         let mut evm_db = self.get_db(working_set, citrea_spec_id);
                         if let Some(ref state_overrides) = state_overrides {
-                            apply_state_overrides(state_overrides.clone(), &mut evm_db)?;
+                            apply_state_overrides(state_overrides.clone(), &mut evm_db)
+                                .map_err(into_rpc_error)?;
                         }
-                        Err(map_out_of_gas_err(
+                        Err(into_rpc_error(map_out_of_gas_err(
                             block_env.clone(),
                             tx_env.clone(),
                             cfg_env,
                             evm_db,
                             inspect_l1_fee_rate,
-                        )
-                        .into())
+                        )))
                     } else {
                         // the transaction did revert
-                        Err(RpcInvalidTransactionError::Revert(RevertError::new(output)).into())
+                        Err(into_rpc_error(RpcInvalidTransactionError::Revert(
+                            RevertError::new(output),
+                        )))
                     };
                 }
             },
-            Err(err) => return Err(EthApiError::from(err).into()),
+            Err(err) => return Err(into_rpc_error(to_eth_api_error(err))),
         };
 
         // at this point we know the call succeeded but want to find the _best_ (lowest) gas the
         // transaction succeeds with. We find this by doing a binary search over the
         // possible range NOTE: this is the gas the transaction used, which is less than the
         // transaction requires to succeed
-        let gas_used = result.gas_used();
+        let gas_used = result.tx_gas_used();
         let mut highest_gas_limit: u64 = highest_gas_limit;
 
         // https://github.com/paradigmxyz/reth/pull/7133/files
@@ -1359,7 +1362,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let mut lowest_gas_limit = gas_used.saturating_sub(1);
 
         let gas_refund = match result {
-            ExecutionResult::Success { gas_refunded, .. } => gas_refunded,
+            ExecutionResult::Success { gas, .. } => gas.final_refunded(),
             _ => 0,
         };
         // As stated in Geth, there is a good change that the transaction will pass if we set the
@@ -1371,7 +1374,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
             // (result, env) = executor::transact(&mut db, env)?;
             let mut evm_db = self.get_db(working_set, citrea_spec_id);
             if let Some(ref state_overrides) = state_overrides {
-                apply_state_overrides(state_overrides.clone(), &mut evm_db)?;
+                apply_state_overrides(state_overrides.clone(), &mut evm_db)
+                    .map_err(into_rpc_error)?;
             }
             let curr_result = execute_with_citrea_handler(
                 evm_db,
@@ -1382,7 +1386,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             );
             let (curr_result, tx_info) = match curr_result {
                 Ok(result) => result,
-                Err(err) => return Err(EthApiError::from(err).into()),
+                Err(err) => return Err(into_rpc_error(to_eth_api_error(err))),
             };
             update_estimated_gas_range(
                 curr_result.result,
@@ -1393,7 +1397,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 &mut diff_size,
                 tx_info,
                 l1_fee_rate,
-            )?;
+            )
+            .map_err(into_rpc_error)?;
         };
 
         // pick a point that's close to the estimated gas
@@ -1417,7 +1422,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
             let mut evm_db = self.get_db(working_set, citrea_spec_id);
             if let Some(ref state_overrides) = state_overrides {
-                apply_state_overrides(state_overrides.clone(), &mut evm_db)?;
+                apply_state_overrides(state_overrides.clone(), &mut evm_db)
+                    .map_err(into_rpc_error)?;
             }
             let result = execute_with_citrea_handler(
                 evm_db,
@@ -1429,21 +1435,16 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
             // Exceptional case: init used too much gas, we need to increase the gas limit and try
             // again
-            if let Err(EVMError::Transaction(InvalidTransaction::CallerGasLimitMoreThanBlock)) =
-                result
-            {
+            if let Err(HandlerError::GasLimitMoreThanBlock { .. }) = result {
                 // gas too high, decrease the highest gas limit
                 highest_gas_limit = mid_gas_limit;
-            } else if let Err(EVMError::Transaction(
-                InvalidTransaction::CallGasCostMoreThanGasLimit { .. },
-            )) = result
-            {
+            } else if let Err(HandlerError::IntrinsicGasTooLow { .. }) = result {
                 // gas was too low, increase the lowest gas limit
                 lowest_gas_limit = mid_gas_limit;
             } else {
                 let (result, tx_info) = match result {
                     Ok(result) => result,
-                    Err(err) => return Err(EthApiError::from(err).into()),
+                    Err(err) => return Err(into_rpc_error(to_eth_api_error(err))),
                 };
 
                 update_estimated_gas_range(
@@ -1455,7 +1456,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     &mut diff_size,
                     tx_info,
                     l1_fee_rate,
-                )?;
+                )
+                .map_err(into_rpc_error)?;
             }
 
             // new midpoint
@@ -1514,15 +1516,14 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     let tx_info = TransactionInfo {
                         hash: Some(*tx.signed_transaction.hash()),
                         block_hash: Some(block.header.hash()),
+                        block_timestamp: None,
                         block_number: Some(block.header.number),
                         base_fee: block.header.base_fee_per_gas,
                         index: Some(number - block.transactions.start),
                     };
 
 
-            EthTxBuilder::default()
-                .fill(tx.into(), tx_info)
-                .expect("EthTxBuilder fill can't fail")
+            to_rpc_transaction(tx.into(), tx_info)
         });
 
         Ok(transaction)
@@ -1545,8 +1546,9 @@ impl<C: sov_modules_api::Context> Evm<C> {
                 Some(BlockNumberOrTag::Number(block_number)),
                 working_set,
                 ledger_db,
-            )?
-            .ok_or_else(|| EthApiError::HeaderNotFound(block_number.into()))?;
+            )
+            .map_err(into_rpc_error)?
+            .ok_or_else(|| into_rpc_error(EthApiError::HeaderNotFound(block_number.into())))?;
 
         let tx_range = sealed_block.transactions.clone();
         if tx_range.is_empty() {
@@ -1604,12 +1606,13 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     opts.clone().unwrap_or_default(),
                     cfg_env.clone(),
                     block_env.clone(),
-                    create_tx_env(&tx),
+                    TxEnv::from_signed(&tx),
                     tx.hash(),
                     &mut evm_db,
                     l1_fee_rate,
                     &usage,
-                )?;
+                )
+                .map_err(into_rpc_error)?;
                 traces.push(TraceResult::new_success(trace, Some(*tx.hash())));
                 state_changes
             } else {
@@ -1620,10 +1623,11 @@ impl<C: sov_modules_api::Context> Evm<C> {
                     evm_db,
                     cfg_env.clone(),
                     block_env.clone(),
-                    create_tx_env(&tx),
+                    TxEnv::from_signed(&tx),
                     l1_fee_rate,
                 )
-                .map_err(EthApiError::from)?;
+                .map_err(to_eth_api_error)
+                .map_err(into_rpc_error)?;
                 result_and_state.state
             };
 
@@ -1634,7 +1638,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             if transactions.peek().is_some() {
                 // apply this transaction's state changes before running the next one
                 let mut evm_db = self.get_db(working_set, citrea_spec_id);
-                evm_db.commit(state_changes);
+                evm_db.commit(&state_changes);
             }
         }
         Ok(traces)
@@ -1680,7 +1684,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             Some(BlockId::Hash(block_hash)) => {
                 let block_number = self
                     .get_block_number_by_block_hash(block_hash.block_hash, working_set)
-                    .ok_or_else(|| EthApiError::UnknownBlockOrTxIndex)?;
+                    .ok_or_else(|| into_rpc_error(EthApiError::UnknownBlockOrTxIndex))?;
                 BlockNumberOrTag::Number(block_number)
             }
             None => BlockNumberOrTag::Latest,
@@ -1690,16 +1694,18 @@ impl<C: sov_modules_api::Context> Evm<C> {
             BlockNumberOrTag::Pending => get_pending_block_env(self, working_set),
             _ => {
                 let block = self
-                    .get_sealed_block_by_number(Some(block_number), working_set, ledger_db)?
+                    .get_sealed_block_by_number(Some(block_number), working_set, ledger_db)
+                    .map_err(into_rpc_error)?
                     .ok_or(EthApiError::HeaderNotFound(
                         block_id.unwrap_or(BlockNumberOrTag::Latest.into()),
-                    ))?;
+                    ))
+                    .map_err(into_rpc_error)?;
 
                 sealed_block_to_block_env(&block.header)
             }
         };
 
-        let block_num = block_env.number;
+        let block_num = block_env.number.to::<u64>();
 
         // Set evm state to block if needed
         match block_number {
@@ -1723,8 +1729,9 @@ impl<C: sov_modules_api::Context> Evm<C> {
             _ => block_number,
         };
         let l1_fee_block = self
-            .get_sealed_block_by_number(Some(l1_fee_block_num), working_set, ledger_db)?
-            .ok_or_else(|| EthApiError::HeaderNotFound(block_id.unwrap()))?;
+            .get_sealed_block_by_number(Some(l1_fee_block_num), working_set, ledger_db)
+            .map_err(into_rpc_error)?
+            .ok_or_else(|| into_rpc_error(EthApiError::HeaderNotFound(block_id.unwrap())))?;
         let l1_fee_rate = l1_fee_block.l1_fee_rate;
 
         let mut evm_db = self.get_db(working_set, citrea_spec_id);
@@ -1733,12 +1740,13 @@ impl<C: sov_modules_api::Context> Evm<C> {
             tracing_options,
             state_overrides,
             block_overrides,
+            ..
         } = opts.unwrap_or_default();
 
         // Apply state overrides before create_txn_env so that balance overrides
         // are reflected in gas allowance calculation (issue #3135).
         if let Some(state_overrides) = state_overrides {
-            apply_state_overrides(state_overrides, &mut evm_db)?;
+            apply_state_overrides(state_overrides, &mut evm_db).map_err(into_rpc_error)?;
         }
 
         // The RPC gas cap bounds the transaction gas (in `create_txn_env`), letting a read-only
@@ -1751,13 +1759,10 @@ impl<C: sov_modules_api::Context> Evm<C> {
         }
 
         let from = request.from.unwrap_or_default();
-        let account = evm_db
-            .basic(from)
-            .map_err(EthApiError::from)?
-            .unwrap_or_default();
+        let account = evm_db.basic(&from).unwrap_or_default();
 
         let nonce = request.nonce.unwrap_or(account.nonce);
-        let chain_id = cfg_env.chain_id();
+        let chain_id = cfg_env.chain_id;
 
         // create tx env
         let tx_env = prepare_call_env(
@@ -1768,7 +1773,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
             nonce,
             chain_id,
             gas_cap,
-        )?;
+        )
+        .map_err(into_rpc_error)?;
         let trace = trace_call(
             tracing_options,
             cfg_env,
@@ -1777,7 +1783,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
             &mut evm_db,
             l1_fee_rate,
             &TraceMemoryUsage::new(memory_limit_mb),
-        )?;
+        )
+        .map_err(into_rpc_error)?;
         Ok(trace)
     }
 
@@ -1877,9 +1884,12 @@ impl<C: sov_modules_api::Context> Evm<C> {
         // all of the logs we have in the block
         let mut all_logs: Vec<Log> = Vec::new();
 
-        let address_filter: BloomFilter = filter.address.to_bloom_filter();
-        let topics_filter: Vec<BloomFilter> =
-            filter.topics.iter().map(|t| t.to_bloom_filter()).collect();
+        let address_filter: BloomFilter = filter.address.bloom_filter().into_owned();
+        let topics_filter: Vec<BloomFilter> = filter
+            .topics
+            .iter()
+            .map(|t| t.bloom_filter().into_owned())
+            .collect();
 
         // Loop over the range of blocks and check logs if the filter matches the block bloom.
         for idx in from_block_number..=to_block_number {
@@ -1948,7 +1958,11 @@ impl<C: sov_modules_api::Context> Evm<C> {
             for log in receipt.receipt.logs() {
                 let num_hash = BlockNumHash::new(block.header.number, block.header.hash());
 
-                if log_matches_filter(num_hash, log, &filter) {
+                if filter.filter_block_hash(num_hash.hash)
+                    && filter.filter_block_range(num_hash.number)
+                    && filter.filter_address(&log.address)
+                    && filter.filter_topics(log.topics())
+                {
                     all_logs.push(Log {
                         inner: log.clone(),
                         block_hash: Some(block.header.hash()),
@@ -2280,10 +2294,10 @@ pub(crate) fn build_rpc_receipt(
         blob_gas_price: None,
         blob_gas_used: None,
     };
-    AnyTransactionReceipt {
+    AnyTransactionReceipt(WithOtherFields {
         inner: res_receipt,
         other,
-    }
+    })
 }
 
 // range is not inclusive, if we have the block but the transaction
@@ -2297,9 +2311,27 @@ fn check_tx_range(transactions_range: &Range<u64>, index: Uint<64, 1>) -> Option
     }
 }
 
+#[inline]
+fn to_rpc_transaction(tx: Recovered<TransactionSigned>, tx_info: TransactionInfo) -> Transaction {
+    Transaction::from_transaction(tx.map(Into::into), tx_info)
+}
+
+#[inline]
+fn ensure_call_success(result: ExecutionResult) -> EthResult<Bytes> {
+    match result {
+        ExecutionResult::Success { output, .. } => Ok(output.into_data()),
+        ExecutionResult::Revert { output, .. } => {
+            Err(RpcInvalidTransactionError::Revert(RevertError::new(output)).into())
+        }
+        ExecutionResult::Halt { reason, gas, .. } => {
+            Err(RpcInvalidTransactionError::halt(reason, gas.tx_gas_used()).into())
+        }
+    }
+}
+
 fn map_out_of_gas_err<C: sov_modules_api::Context>(
     block_env: BlockEnv,
-    mut tx_env: revm::context::TxEnv,
+    mut tx_env: TxEnv,
     cfg_env: CfgEnv,
     db: EvmDb<'_, C>,
     inspect_l1_fee_rate: u128,
@@ -2319,10 +2351,10 @@ fn map_out_of_gas_err<C: sov_modules_api::Context>(
                 RpcInvalidTransactionError::Revert(RevertError::new(output)).into()
             }
             ExecutionResult::Halt { reason, .. } => {
-                RpcInvalidTransactionError::EvmHalt(reason).into()
+                RpcInvalidTransactionError::EvmHalt(format!("{reason:?}")).into()
             }
         },
-        Err(err) => EthApiError::from(err),
+        Err(err) => to_eth_api_error(err),
     }
 }
 
@@ -2356,7 +2388,13 @@ fn update_estimated_gas_range(
         }
         ExecutionResult::Halt { reason, .. } => {
             match reason {
-                HaltReason::OutOfGas(_) | HaltReason::InvalidFEOpcode => {
+                InstrStop::OutOfGas
+                | InstrStop::MemoryOOG
+                | InstrStop::MemoryLimitOOG
+                | InstrStop::PrecompileOOG
+                | InstrStop::InvalidOperandOOG
+                | InstrStop::ReentrancySentryOOG
+                | InstrStop::InvalidFEOpcode => {
                     // either out of gas or invalid opcode can be thrown dynamically if
                     // gasLeft is too low, so we treat this as `out of gas`, we know this
                     // call succeeds with a higher gaslimit. common usage of invalid opcode in openzeppelin <https://github.com/OpenZeppelin/openzeppelin-contracts/blob/94697be8a3f0dfcd95dfb13ffbd39b5973f5c65d/contracts/metatx/ERC2771Forwarder.sol#L360-L367>
@@ -2367,7 +2405,7 @@ fn update_estimated_gas_range(
                 err => {
                     // these should be unreachable because we know the transaction succeeds,
                     // but we consider these cases an error
-                    return Err(RpcInvalidTransactionError::EvmHalt(err).into());
+                    return Err(RpcInvalidTransactionError::EvmHalt(format!("{err:?}")).into());
                 }
             }
         }
@@ -2414,7 +2452,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
             .l1_fee_rate;
 
         let block_env = get_pending_block_env(self, working_set);
-        let citrea_spec_id = fork_fn(block_env.number).spec_id;
+        let citrea_spec_id = fork_fn(block_env.number.to::<u64>()).spec_id;
         let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
 
         let cfg = self
@@ -2430,7 +2468,7 @@ impl<C: sov_modules_api::Context> Evm<C> {
         cfg_env.disable_nonce_check = true;
         cfg_env.disable_eip3607 = true;
 
-        let mut tx_env = create_tx_env(tx);
+        let mut tx_env = TxEnv::from_signed(tx);
         // Never let the simulation claim more gas than a block can hold.
         tx_env.gas_limit = tx_env.gas_limit.min(block_env.gas_limit);
 
@@ -2439,21 +2477,16 @@ impl<C: sov_modules_api::Context> Evm<C> {
         let block_gas_limit = U64::from(block_env.gas_limit);
 
         let evm_db = self.get_db(working_set, citrea_spec_id);
-        let (result_and_state, tx_info) = inspect_with_citrea_handler(
-            evm_db,
-            cfg_env,
-            block_env,
-            tx_env,
-            0, // l1_fee_rate = 0; real fee recovered below
-            TracingInspector::new(TracingInspectorConfig::none()),
+        let (result_and_state, tx_info) = execute_with_citrea_handler(
+            evm_db, cfg_env, block_env, tx_env, 0, // l1_fee_rate = 0; real fee recovered below
         )
-        .map_err(EthApiError::from)?;
+        .map_err(to_eth_api_error)?;
 
         let l1_diff_size = tx_info.l1_diff_size;
         let l1_fee = U256::from(l1_fee_rate).saturating_mul(U256::from(l1_diff_size));
 
         Ok(EstimatedTxExpenses {
-            gas_used: U64::from(result_and_state.result.gas_used()),
+            gas_used: U64::from(result_and_state.result.tx_gas_used()),
             block_gas_limit,
             base_fee,
             l1_fee,
@@ -2531,9 +2564,9 @@ fn get_pending_block_env<C: sov_modules_api::Context>(
     // set the lowest block id because we'll need to calculate the active spec id again
     // where this function is called
     let mut block_env = sealed_block_to_block_env(&latest_block.header);
-    block_env.number += 1;
+    block_env.number += U256::from(1u64);
 
-    let citrea_spec_id = fork_from_block_number(block_env.number).spec_id;
+    let citrea_spec_id = fork_from_block_number(block_env.number.to::<u64>()).spec_id;
 
     block_env.basefee = calculate_next_block_base_fee(
         latest_block.header.gas_used,
@@ -2543,13 +2576,11 @@ fn get_pending_block_env<C: sov_modules_api::Context>(
         citrea_spec_id,
     );
     // assume timestamp will increment the same between last block and the one before that
-    block_env.timestamp += time_diff;
+    block_env.timestamp += U256::from(time_diff);
 
     let evm_spec_id = citrea_spec_id_to_evm_spec_id(citrea_spec_id);
-    block_env.blob_excess_gas_and_price = Some(BlobExcessGasAndPrice::new(
-        0,
-        evm_spec_id.is_enabled_in(SpecId::PRAGUE),
-    ));
+    block_env.blob_excess_gas_and_price =
+        Some(BlobExcessGasAndPrice::new_with_spec(0, evm_spec_id));
 
     block_env
 }

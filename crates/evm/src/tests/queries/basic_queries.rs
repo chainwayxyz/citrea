@@ -13,7 +13,7 @@ use sov_rollup_interface::spec::SpecId as SovSpecId;
 use crate::smart_contracts::{CallerContract, SimpleStorageContract};
 use crate::tests::queries::{init_evm, init_evm_with_caller_contract};
 use crate::tests::utils::get_fork_fn_latest;
-use crate::EstimatedDiffSize;
+use crate::{into_rpc_error, EstimatedDiffSize};
 
 #[test]
 fn get_block_by_hash_test() {
@@ -52,7 +52,6 @@ fn get_block_by_number_test() {
 
     assert_eq!(result, Ok(None));
 
-    // Is there any need to check with details = true?
     let block = evm
         .get_block_by_number(
             Some(BlockNumberOrTag::Number(2)),
@@ -64,6 +63,22 @@ fn get_block_by_number_test() {
         .unwrap();
 
     check_against_third_block(&block);
+
+    let full_block = evm
+        .get_block_by_number(
+            Some(BlockNumberOrTag::Number(2)),
+            Some(true),
+            &mut working_set,
+            &ledger_db,
+        )
+        .unwrap()
+        .unwrap();
+    let response = serde_json::to_value(full_block).unwrap();
+    let transactions = response["transactions"].as_array().unwrap();
+    assert_eq!(transactions.len(), 4);
+    for tx in transactions {
+        assert!(tx.get("blockTimestamp").is_none());
+    }
 }
 
 #[test]
@@ -331,7 +346,9 @@ fn call_test() {
 
     assert_eq!(
         fail_result,
-        Err(EthApiError::HeaderNotFound(BlockNumberOrTag::Number(100).into()).into())
+        Err(into_rpc_error(EthApiError::HeaderNotFound(
+            BlockNumberOrTag::Number(100).into()
+        )))
     );
     working_set.unset_archival_version();
 

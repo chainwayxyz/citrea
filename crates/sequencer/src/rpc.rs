@@ -7,15 +7,13 @@ use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_rpc_types::{SyncInfo, SyncStatus as EthSyncStatus, Transaction};
 use alloy_rpc_types_txpool::TxpoolContent;
 use citrea_common::rpc::utils::internal_rpc_error;
-use citrea_evm::{Evm, RpcGasCap};
+use citrea_evm::{into_rpc_error, Evm, RpcGasCap};
 use citrea_stf::runtime::DefaultContext;
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::proc_macros::rpc;
 use jsonrpsee::types::{ErrorCode, ErrorObject};
 use parking_lot::Mutex;
-use reth_rpc::eth::EthTxBuilder;
 use reth_rpc_eth_types::error::EthApiError;
-use reth_rpc_types_compat::TransactionCompat;
 use reth_transaction_pool::{
     AllPoolTransactions, EthPooledTransaction, PoolTransaction, ValidPoolTransaction,
 };
@@ -225,7 +223,7 @@ impl SequencerRpcServer for SequencerRpcServerImpl {
     async fn eth_send_raw_transaction(&self, data: Bytes) -> RpcResult<B256> {
         debug!("Sequencer: eth_sendRawTransaction");
 
-        let recovered = recover_raw_transaction(data)?;
+        let recovered = recover_raw_transaction(data).map_err(into_rpc_error)?;
         let pool_transaction = EthPooledTransaction::from_pooled(recovered);
 
         let hash = self
@@ -233,7 +231,7 @@ impl SequencerRpcServer for SequencerRpcServerImpl {
             .mempool
             .add_external_transaction(pool_transaction)
             .await
-            .map_err(EthApiError::from)?;
+            .map_err(|err| into_rpc_error(EthApiError::from(err)))?;
 
         Ok(hash)
     }
@@ -263,10 +261,8 @@ impl SequencerRpcServer for SequencerRpcServerImpl {
 
         match self.context.mempool.get(&hash) {
             Some(tx) => {
-                let tx_signed_ec_recovered = tx.to_consensus(); // tx signed ec recovered
-                let tx = EthTxBuilder::default()
-                    .fill_pending(tx_signed_ec_recovered)
-                    .expect("EthTxBuilder fill can't fail");
+                let tx_signed_ec_recovered = tx.to_consensus().map(Into::into);
+                let tx = Transaction::from_transaction(tx_signed_ec_recovered, Default::default());
                 Ok(Some(tx))
             }
             None => match mempool_only {
@@ -422,10 +418,8 @@ impl SequencerRpcServer for SequencerRpcServerImpl {
         let AllPoolTransactions { pending, queued } = self.context.mempool.all_transactions();
 
         fn extract_tx(tx: Arc<ValidPoolTransaction<EthPooledTransaction>>) -> Transaction {
-            let tx_signed_ec_recovered = tx.to_consensus(); // tx signed ec recovered
-            EthTxBuilder::default()
-                .fill_pending(tx_signed_ec_recovered)
-                .expect("EthTxBuilder fill can't fail")
+            let tx_signed_ec_recovered = tx.to_consensus().map(Into::into);
+            Transaction::from_transaction(tx_signed_ec_recovered, Default::default())
         }
 
         let mut content = TxpoolContent::default();

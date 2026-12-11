@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -73,7 +73,7 @@ impl RollupBlueprint for MockDemoRollup {
         &self,
         rollup_config: &FullNodeConfig<Self::DaConfig>,
         _require_wallet_check: bool,
-        _task_manager: TaskExecutor,
+        _task_executor: TaskExecutor,
         _network: Network,
     ) -> Result<Arc<Self::DaService>, anyhow::Error> {
         Ok(Arc::new(MockDaService::new(
@@ -82,7 +82,7 @@ impl RollupBlueprint for MockDemoRollup {
         )))
     }
 
-    fn get_batch_proof_elfs(&self) -> HashMap<SpecId, Vec<u8>> {
+    fn get_batch_proof_elfs(&self) -> BTreeMap<u64, Vec<u8>> {
         BATCH_PROOF_LATEST_MOCK_GUESTS
             .iter()
             .map(|(k, (_, code))| (*k, code.clone()))
@@ -98,7 +98,7 @@ impl RollupBlueprint for MockDemoRollup {
 
     fn get_batch_proof_code_commitments(
         &self,
-    ) -> HashMap<SpecId, <Self::Vm as Zkvm>::CodeCommitment> {
+    ) -> BTreeMap<u64, <Self::Vm as Zkvm>::CodeCommitment> {
         BATCH_PROOF_LATEST_MOCK_GUESTS
             .iter()
             .map(|(k, (id, _))| (*k, *id))

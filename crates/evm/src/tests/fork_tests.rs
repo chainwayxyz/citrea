@@ -1,8 +1,7 @@
 use std::str::FromStr;
 
 use alloy_consensus::TxReceipt;
-use alloy_primitives::{address, keccak256, Address, Bytes, TxKind};
-use revm::primitives::U256;
+use alloy_primitives::{address, keccak256, Address, Bytes, TxKind, U256};
 use secp256k1::{Keypair, XOnlyPublicKey, SECP256K1};
 use sha2::Digest;
 use sov_modules_api::default_context::DefaultContext;
@@ -1010,7 +1009,7 @@ fn test_offchain_contract_storage_evm() {
         .get(&code_hash, &mut working_set.offchain_state())
         .unwrap();
 
-    assert!(!cont_code.is_empty());
+    assert!(!cont_code.committed_bytes().unwrap().is_empty());
 
     // compare rpc
 
@@ -1025,7 +1024,7 @@ fn test_offchain_contract_storage_evm() {
         )
         .unwrap();
 
-    assert_eq!(code, *cont_code.original_byte_slice());
+    assert_eq!(code, cont_code.committed_bytes().unwrap());
 
     // Deploy contract in latest fork
     evm.begin_l2_block_hook(&l2_block_info, &mut working_set);

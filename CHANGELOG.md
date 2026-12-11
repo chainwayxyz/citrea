@@ -1,11 +1,14 @@
 # Changelog
 ## [Unreleased]
-
+### Changed
+- Upgrade the EVM stack to evm2 1.0.0, reth 2.12.1, and alloy 2.7. Citrea keeps its Cancun and Prague rules.
+- Batch provers and verifiers use the guest active at the last L2 block in the proof. This lets them follow security council updates to the batch proof method ID.
+- JavaScript tracers now receive only a `fault` callback for `REVERT`, which previously also triggered a `step` callback. `log.getCost()` now returns the gas cost of the opcode being traced.
 
 ## [v3.0.1](2026-12-1)
 ### Changed
-- fix(rpc): validate all `eth_feeHistory` reward percentiles before reading block history. ((#3356)[https://github.com/chainwayxyz/citrea/pull/3356])
-- fix(succinct): resubmit on request timeout error ((#3373)[https://github.com/chainwayxyz/citrea/pull/3373])
+- fix(rpc): validate all `eth_feeHistory` reward percentiles before reading block history. ([#3356](https://github.com/chainwayxyz/citrea/pull/3356))
+- fix(succinct): resubmit on request timeout error ([#3373](https://github.com/chainwayxyz/citrea/pull/3373))
 
 ## [v3.0.0](2026-11-23)
 v3.0.0 introduces the Pomelo upgrade and migrates proving from RISC Zero to SP1.

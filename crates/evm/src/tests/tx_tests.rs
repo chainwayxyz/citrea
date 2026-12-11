@@ -8,13 +8,14 @@ use alloy_primitives::{Address, Bytes, TxKind, U256};
 use alloy_rlp::{Decodable, Encodable};
 use alloy_rpc_types::{TransactionInput, TransactionRequest};
 use bytes::BytesMut;
-use reth_primitives::{Recovered, TransactionSigned};
-use reth_primitives_traits::SignedTransaction;
-use revm::context::{BlockEnv, TransactTo, TxEnv};
+use reth_ethereum_primitives::TransactionSigned;
+use reth_primitives_traits::{Recovered, SignedTransaction};
 
 use crate::conversions::sealed_block_to_block_env;
 use crate::evm::call::create_txn_env;
+use crate::evm::env::BlockEnv;
 use crate::evm::primitive_types::TransactionSignedAndRecovered;
+use crate::evm::rpc_exec::TxEnv;
 use crate::primitive_types::Block;
 use crate::tests::DEFAULT_CHAIN_ID;
 
@@ -68,10 +69,28 @@ fn tx_rlp_encoding_test() {
 
 #[test]
 fn tx_conversion() {
-    let signer = Address::random();
+    let wallet = "dcf2cbdd171a21c480aa7f53d77f31bb102282b3ff099c78e3118b37348c72f7"
+        .parse::<PrivateKeySigner>()
+        .unwrap();
+    let signer = wallet.address();
+    let mut request = TransactionRequest::default()
+        .from(signer)
+        .nonce(0u64)
+        .max_priority_fee_per_gas(1)
+        .max_fee_per_gas(2)
+        .gas_limit(21_000)
+        .to(Address::ZERO)
+        .value(U256::ZERO)
+        .input(Bytes::new().into());
+    request.chain_id = Some(DEFAULT_CHAIN_ID);
+
+    let typed_tx = request.build_typed_tx().unwrap();
+    let mut tx = typed_tx.eip1559().unwrap().clone();
+    let sig = wallet.sign_transaction_sync(&mut tx).unwrap();
+
     let tx = TransactionSignedAndRecovered {
         signer,
-        signed_transaction: Default::default(),
+        signed_transaction: tx.into_signed(sig).into(),
         block_number: 5u64,
     };
 
@@ -115,14 +134,12 @@ fn prepare_call_env_conversion() {
         gas_price: 100u128,
         gas_limit: 200u64,
         gas_priority_fee: None,
-        kind: TransactTo::Call(to),
+        kind: TxKind::Call(to),
         value: U256::from(300u64),
         data: Default::default(),
         chain_id: Some(1u64),
         nonce,
         access_list: Default::default(),
-        blob_hashes: vec![],
-        max_fee_per_blob_gas: 0,
         authorization_list: vec![],
     };
 

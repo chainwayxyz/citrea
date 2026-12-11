@@ -1,7 +1,8 @@
 use alloy_primitives::{Address, B256, U256};
 #[cfg(feature = "native")]
-use reth_primitives::SealedHeader;
-use revm::primitives::BLOCK_HASH_HISTORY;
+use reth_primitives_traits::SealedHeader;
+/// Number of block hashes the `BLOCKHASH` opcode can read.
+const BLOCK_HASH_HISTORY: u64 = 256;
 use sha2::Digest;
 #[cfg(feature = "native")]
 use sov_modules_api::StateVecAccessor;

@@ -2,9 +2,8 @@ use alloy::network::TransactionBuilder;
 use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_rpc_types::{TransactionInput, TransactionRequest};
 use citrea_common::SequencerConfig;
-use citrea_evm::precompiles::schnorr::SCHNORRVERIFY;
+use citrea_evm::precompiles::schnorr::SCHNORRVERIFY_ADDRESS;
 use citrea_stf::genesis_config::GenesisPaths;
-use revm::precompile::secp256r1::P256VERIFY;
 
 use super::init_test_rollup;
 use crate::common::helpers::{
@@ -50,10 +49,11 @@ async fn test_custom_precompiles() -> Result<(), anyhow::Error> {
     // p256 verify
     {
         // show eth_call uses the custom precompile
-        let addr = P256VERIFY.address();
+        // RIP-7212 P256VERIFY
+        let addr = alloy_primitives::address!("0000000000000000000000000000000000000100");
 
         // correct input
-        let mut tx_req = TransactionRequest::default().to(*addr).input(
+        let mut tx_req = TransactionRequest::default().to(addr).input(
             TransactionInput::from(
                 hex::decode("4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4da73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac36dbcd03009df8c59286b162af3bd7fcc0450c9aa81be5d10d312af6c66b1d604aebd3099c618202fcfe16ae7770b0c49ab5eadf74b754204a3bb6060e44eff37618b065f9832de4ca6ca971a7a1adc826d0f7c00181a5fb2ddf79ae00b4e10e").unwrap()
             ));
@@ -105,7 +105,7 @@ async fn test_custom_precompiles() -> Result<(), anyhow::Error> {
     }
 
     {
-        let addr = SCHNORRVERIFY.address();
+        let addr = &SCHNORRVERIFY_ADDRESS;
 
         // correct input
         let mut tx_req = TransactionRequest::default().to(*addr).input(TransactionInput::from(

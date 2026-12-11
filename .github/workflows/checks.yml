@@ -159,9 +159,9 @@ jobs:
       - name: Install nightly toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-05-20
+          toolchain: nightly-2026-11-25
       - name: Select nightly toolchain
-        run: rustup override set nightly-2026-05-20
+        run: rustup override set nightly-2026-11-25
       - uses: taiki-e/install-action@cargo-udeps
       - name: Install native build tools
         run: sudo apt-get install -y clang protobuf-compiler
@@ -170,7 +170,7 @@ jobs:
           RUSTFLAGS: -A warnings
           SKIP_GUEST_BUILD: 1
           CARGO_INCREMENTAL: 0
-        run: cargo +nightly-2026-05-20 udeps --workspace --all-features --all-targets
+        run: cargo udeps --locked --workspace --all-features --all-targets
 
   deny:
     runs-on: ubuntu-latest
@@ -212,7 +212,7 @@ jobs:
     runs-on: ubicloud-standard-30
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: llvm-tools-preview
       - name: Rust Cache
@@ -393,7 +393,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: rui314/setup-mold@9c9c13bf4c3f1adef0cc596abc155580bcb04444 # v1
       - name: Toolchain
-        uses: dtolnay/rust-toolchain@1.97.0
+        uses: dtolnay/rust-toolchain@1.100.1
       - name: Rust Cache
         uses: ubicloud/rust-cache@65b3ff06b9bcc69d88c25e212f1ae3d14a0953c3 # v2.7.5
         with:

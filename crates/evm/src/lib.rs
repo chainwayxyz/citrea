@@ -20,12 +20,12 @@ pub use hooks::{
 };
 #[cfg(feature = "native")]
 pub use metrics::EVM_METRICS;
-use revm::context::BlockEnv;
-use revm::primitives::hardfork::SpecId as EvmSpecId;
 #[cfg(feature = "native")]
 use sov_db::ledger_db::LedgerDB;
 use sov_state::codec::BorshCodec;
 pub use system_events::SYSTEM_SIGNER;
+
+use crate::evm::env::{BlockEnv, SpecId as EvmSpecId};
 
 #[cfg(feature = "native")]
 mod rpc_helpers;
@@ -108,7 +108,11 @@ pub struct Evm<C: sov_modules_api::Context> {
 
     /// Mapping from code hash to code. Used for lazy-loading code into a contract account.
     #[state(rename = "c")]
-    pub offchain_code: sov_modules_api::OffchainStateMap<B256, revm::state::Bytecode, BcsCodec>,
+    pub offchain_code: sov_modules_api::OffchainStateMap<
+        B256,
+        crate::evm::stored_bytecode::StoredBytecode,
+        BcsCodec,
+    >,
 
     /// Chain configuration. This field is set in genesis.
     #[state(rename = "S")]

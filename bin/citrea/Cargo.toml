@@ -57,7 +57,7 @@ log-panics = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true, default-features = true }
 metrics-util = { workspace = true }
-reth-primitives = { workspace = true }
+reth-ethereum-primitives = { workspace = true }
 reth-tasks = { workspace = true }
 reth-transaction-pool = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -74,7 +74,7 @@ sov-prover-storage-manager = { path = "../../crates/sovereign-sdk/full-node/sov-
 sov-rollup-interface = { path = "../../crates/sovereign-sdk/rollup-interface", features = ["testing"] }
 sov-schema-db = { path = "../../crates/sovereign-sdk/full-node/db/sov-schema-db" }
 
-alloy = { workspace = true, features = ["hyper", "consensus", "rpc-types-eth", "provider-http", "signers", "signer-local"] }
+alloy = { workspace = true, features = ["reqwest", "consensus", "rpc-types-eth", "provider-http", "signers", "signer-local"] }
 alloy-rlp = { workspace = true }
 alloy-rpc-types = { workspace = true }
 alloy-rpc-types-trace = { workspace = true }
@@ -97,7 +97,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 
-revm = { workspace = true }
+evm2 = { workspace = true }
 
 log = "0.4.34"
 rustc_version_runtime = { workspace = true }
