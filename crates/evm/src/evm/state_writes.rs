@@ -125,7 +125,13 @@ impl AccountWrite {
     /// A touched account that ends the transaction empty: one that does not exist, or one that
     /// existed and was emptied.
     pub(crate) fn empty(address: Address) -> Self {
-        Self::touched(address, U256::ZERO, 0, alloy_primitives::KECCAK256_EMPTY)
+        let empty_nonce = 0;
+        Self::touched(
+            address,
+            U256::ZERO,
+            empty_nonce,
+            alloy_primitives::KECCAK256_EMPTY,
+        )
     }
 
     /// A touched account with the given info and no storage.

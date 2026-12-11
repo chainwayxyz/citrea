@@ -252,8 +252,13 @@ fn access_list_slots_are_committed_before_pomelo_only() {
                 address: contract,
                 storage_keys: vec![slot.into()],
             }]);
+            let signer_nonce = 0;
             let tx = signer
-                .sign_transaction_with_access_list(TxKind::Call(contract), 0, access_list)
+                .sign_transaction_with_access_list(
+                    TxKind::Call(contract),
+                    signer_nonce,
+                    access_list,
+                )
                 .unwrap()
                 .try_into()
                 .unwrap();
@@ -716,8 +721,9 @@ mod bytecode_canonicalization {
 
     /// The writes of a deployment of `code` at `address`.
     fn deployment(address: Address, code_hash: B256, code: &Bytecode) -> StateWrites {
-        let write =
-            AccountWrite::touched(address, U256::ZERO, 1, code_hash).with_new_code(code.clone());
+        let deployment_nonce = 1;
+        let write = AccountWrite::touched(address, U256::ZERO, deployment_nonce, code_hash)
+            .with_new_code(code.clone());
         assert_eq!(write.code_hash, code_hash);
         [write].into_iter().collect()
     }
