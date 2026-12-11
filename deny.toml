@@ -106,6 +106,5 @@ ignore = [
   # rolling-file and citrea-sequencer; humantime via reth v1.3.7 (humantime-serde). Unmaintained only, no known vulnerability.
   "RUSTSEC-2026-0543", # Ignore unmaintained chrono.
   "RUSTSEC-2026-0542", # Ignore unmaintained humantime (wraps chrono).
-  "RUSTSEC-2026-0441", # Ignore unmaintained pin-utils. No fixed version exists; pulled in by the AWS SDK crates under sp1-sdk (aws-smithy-*).
 ]
 unsound = "all"

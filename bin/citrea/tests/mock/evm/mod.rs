@@ -1694,7 +1694,9 @@ async fn test_safe_finalized_tags() {
     wait_for_prover_l1_height(&prover_client, 3, None)
         .await
         .unwrap();
-    wait_for_prover_l1_height(&full_node_client, 3, None)
+    // Let the full node retry the commitment if it saw L1 block 3 before syncing L2 block 4.
+    da_service.publish_test_block().await.unwrap();
+    wait_for_prover_l1_height(&full_node_client, 4, None)
         .await
         .unwrap();
 
@@ -1704,6 +1706,7 @@ async fn test_safe_finalized_tags() {
     compare_with_numbered_params(&full_node_client, 4, 0, tx_sender).await;
 
     // Trigger proving via the RPC endpoint
+    wait_for_l2_block(&prover_client, 4, None).await;
     let job_ids = prover_client.batch_prover_prove(None).await;
     assert_eq!(job_ids.len(), 1);
     let job_id = job_ids[0];
@@ -1712,10 +1715,10 @@ async fn test_safe_finalized_tags() {
     wait_for_prover_job(&prover_client, job_id, None)
         .await
         .unwrap();
-    wait_for_proof(&full_node_client, 4, None).await;
+    wait_for_proof(&full_node_client, 5, None).await;
 
     let proofs = full_node_client
-        .ledger_get_verified_batch_proofs_by_slot_height(4)
+        .ledger_get_verified_batch_proofs_by_slot_height(5)
         .await
         .unwrap();
     assert_eq!(proofs.len(), 1);
@@ -1735,11 +1738,13 @@ async fn test_safe_finalized_tags() {
         // publish a batch, this will create a new commitment
         test_client.send_publish_batch_request().await;
     }
-    let commitments = wait_for_commitment(&da_service, 5, None).await;
+    let commitments = wait_for_commitment(&da_service, 6, None).await;
     assert_eq!(commitments.len(), 1);
     assert_eq!(commitments[0].l2_end_block_number, 8);
 
-    wait_for_prover_l1_height(&full_node_client, 5, None)
+    wait_for_l2_block(&full_node_client, 8, None).await;
+    da_service.publish_test_block().await.unwrap();
+    wait_for_prover_l1_height(&full_node_client, 7, None)
         .await
         .unwrap();
     // As we have a new commitment with l2 end block 8, the safe block should be 8,

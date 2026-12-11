@@ -159,9 +159,9 @@ jobs:
       - name: Install nightly toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-05-20
+          toolchain: nightly-2026-11-25
       - name: Select nightly toolchain
-        run: rustup override set nightly-2026-05-20
+        run: rustup override set nightly-2026-11-25
       - uses: taiki-e/install-action@cargo-udeps
       - name: Install native build tools
         run: sudo apt-get install -y clang protobuf-compiler
@@ -170,7 +170,7 @@ jobs:
           RUSTFLAGS: -A warnings
           SKIP_GUEST_BUILD: 1
           CARGO_INCREMENTAL: 0
-        run: cargo +nightly-2026-05-20 udeps --workspace --all-features --all-targets
+        run: cargo udeps --locked --workspace --all-features --all-targets
 
   deny:
     runs-on: ubuntu-latest

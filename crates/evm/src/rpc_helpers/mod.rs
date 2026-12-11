@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use alloy_consensus::constants::KECCAK_EMPTY;
 use alloy_primitives::{keccak256, Address, Bytes, U256};
+use alloy_rpc_types::eth::error::EthRpcErrorCode;
 use alloy_rpc_types::state::AccountOverride;
 use alloy_rpc_types::{BlockOverrides, EIP1186AccountProofResponse, EIP1186StorageProof};
 use alloy_serde::JsonStorageKey;
@@ -31,12 +32,17 @@ use crate::Evm;
 /// Citrea's RPC server returns.
 ///
 /// reth builds these errors on its own fork of jsonrpsee, which is a different crate from the
-/// jsonrpsee Citrea serves with. The code, message and data are copied unchanged.
+/// jsonrpsee Citrea serves with. Preserve Citrea's existing response for an empty revert.
 pub fn into_rpc_error(
     err: impl Into<reth_jsonrpsee_types::ErrorObject<'static>>,
 ) -> ErrorObjectOwned {
     let err = err.into();
-    ErrorObject::owned(err.code(), err.message(), err.data())
+    let data = err.data().filter(|data| {
+        !(err.code() == EthRpcErrorCode::ExecutionError.code()
+            && err.message() == "execution reverted"
+            && data.get() == r#""0x""#)
+    });
+    ErrorObject::owned(err.code(), err.message(), data)
 }
 
 /// Applies all instances [`AccountOverride`] to the [`EvmDb`].

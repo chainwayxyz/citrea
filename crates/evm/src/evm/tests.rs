@@ -252,7 +252,7 @@ fn access_list_slots_are_committed_before_pomelo_only() {
                 address: contract,
                 storage_keys: vec![slot.into()],
             }]);
-            let signer_nonce = 0;
+            let signer_nonce = db.basic(&signer.address()).unwrap().nonce;
             let tx = signer
                 .sign_transaction_with_access_list(
                     TxKind::Call(contract),
@@ -516,7 +516,7 @@ pub(crate) fn execute_tx<C: sov_modules_api::Context>(
 mod bytecode_canonicalization {
     use std::str::FromStr;
 
-    use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
+    use alloy_primitives::{keccak256, Address, Bytes, B256};
     use evm2::bytecode::Bytecode;
     use evm2::interpreter::op::{JUMPDEST, POP, PUSH1, STOP};
     use sov_modules_api::default_context::ZkDefaultContext;
@@ -721,9 +721,9 @@ mod bytecode_canonicalization {
 
     /// The writes of a deployment of `code` at `address`.
     fn deployment(address: Address, code_hash: B256, code: &Bytecode) -> StateWrites {
-        let deployment_nonce = 1;
-        let write = AccountWrite::touched(address, U256::ZERO, deployment_nonce, code_hash)
-            .with_new_code(code.clone());
+        let mut write = AccountWrite::empty(address).with_new_code(code.clone());
+        // EIP-161 increments the contract's nonce on creation.
+        write.nonce += 1;
         assert_eq!(write.code_hash, code_hash);
         [write].into_iter().collect()
     }

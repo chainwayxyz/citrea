@@ -125,23 +125,13 @@ impl AccountWrite {
     /// A touched account that ends the transaction empty: one that does not exist, or one that
     /// existed and was emptied.
     pub(crate) fn empty(address: Address) -> Self {
-        let empty_nonce = 0;
-        Self::touched(
-            address,
-            U256::ZERO,
-            empty_nonce,
-            alloy_primitives::KECCAK256_EMPTY,
-        )
-    }
-
-    /// A touched account with the given info and no storage.
-    pub(crate) fn touched(address: Address, balance: U256, nonce: u64, code_hash: B256) -> Self {
+        let account = evm2::evm::AccountInfo::empty();
         Self {
             address,
             destroyed: false,
-            balance,
-            nonce,
-            code_hash,
+            balance: account.balance,
+            nonce: account.nonce,
+            code_hash: account.code_hash,
             new_code: None,
             storage: Vec::new(),
         }
