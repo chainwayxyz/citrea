@@ -163,12 +163,18 @@ impl L1DiffEvents {
 ///
 /// # Self-transfers
 ///
-/// A call with a non-zero value from an account to itself (a `CALL` to the caller's own address,
-/// or any `CALLCODE` with value) is recorded as a transfer, so the account is charged. revm 21,
-/// which executed Citrea's early blocks, journaled such a call as a `BalanceTransfer`, and
-/// `calc_diff_size` charged its account. revm 43 stopped journaling it (revm PR #2963), which
-/// changed the L1 fee of mainnet L2 block 8113798. `DELEGATECALL` moves no value and `STATICCALL`
-/// carries none, so neither is recorded.
+/// A `CALL` with non-zero value to the caller's own address or a `CALLCODE` with non-zero value
+/// counts as an account change even though the balance stays the same. revm 21 journaled that call
+/// as a `BalanceTransfer`, which [`calc_diff_size`] counted. [revm PR #2963] introduced a shortcut
+/// for self-transfers that changed the L1 fee of mainnet L2 block 8113798. `DELEGATECALL` moves no
+/// value and `STATICCALL` carries none, so neither produces a transfer event.
+///
+/// A successful call passes its event to the parent frame. The tracker discards the event if the
+/// call or any enclosing frame reverts, preserving the original journal's checkpoint behavior.
+/// The `self_transfer_l1_diff_size` regression test covers successful `CALL` and `CALLCODE`,
+/// a reverted self-call, and a baseline without a transfer.
+///
+/// [revm PR #2963]: https://github.com/bluealloy/revm/pull/2963
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct L1FeeTracker;
 
