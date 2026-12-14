@@ -1,5 +1,7 @@
 # Changelog
 ## [Unreleased]
+### Changed
+- fix(rpc): return `null` from `citrea_getL2StatusHeightsByL1Height` for L1 heights the full node has not processed yet ([#3376](https://github.com/chainwayxyz/citrea/pull/3376))
 - fix(rpc): improve `eth_getLogs` performance: run RPC storage reads concurrently, serve `/metrics` from its own thread, and limit concurrent log scans ([#3351](https://github.com/chainwayxyz/citrea/pull/3351))\
   **New env vars:**\
   `RPC_MAX_LOG_REQUESTS`: Max concurrent block-range log scans (`eth_getLogs`, `eth_getFilterLogs`, `eth_getFilterChanges`); the rest queue (default: 4)

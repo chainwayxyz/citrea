@@ -21,7 +21,7 @@ use jsonrpsee::core::RpcResult;
 use jsonrpsee::proc_macros::rpc;
 use jsonrpsee::types::error::{ErrorObjectOwned, INVALID_PARAMS_CODE, INVALID_PARAMS_MSG};
 use sov_db::ledger_db::NodeLedgerOps;
-use sov_db::schema::types::{L2BlockNumber, L2HeightAndIndex, L2HeightStatus};
+use sov_db::schema::types::{L2BlockNumber, L2HeightAndIndex, L2HeightStatus, SlotNumber};
 use sov_keys::default_signature::K256PublicKey;
 use sov_modules_api::default_context::DefaultContext;
 use sov_modules_api::L2Block;
@@ -145,11 +145,13 @@ pub trait FullNodeRpc {
     ///
     /// # Arguments
     /// * `l1_height` - The L1 block height to query status for
+    ///
+    /// Returns `None` if the node has not processed `l1_height` yet.
     #[method(name = "getL2StatusHeightsByL1Height")]
     async fn get_l2_status_heights_by_l1_height(
         &self,
         l1_height: U64,
-    ) -> RpcResult<L2StatusHeightsByL1Height>;
+    ) -> RpcResult<Option<L2StatusHeightsByL1Height>>;
 
     /// Re-execute the L2 block at the given height against historical state and return
     /// the resulting state diff. Nothing is persisted.
@@ -212,19 +214,32 @@ where
     async fn get_l2_status_heights_by_l1_height(
         &self,
         l1_height: U64,
-    ) -> RpcResult<L2StatusHeightsByL1Height> {
+    ) -> RpcResult<Option<L2StatusHeightsByL1Height>> {
+        let l1_height: u64 = l1_height.to();
+
+        let last_scanned_l1_height =
+            self.context
+                .ledger
+                .get_last_scanned_l1_height()
+                .map_err(|e| {
+                    internal_rpc_error(format!("Failed to get last scanned L1 height: {e}"))
+                })?;
+        if last_scanned_l1_height.is_none_or(|SlotNumber(last)| l1_height > last) {
+            return Ok(None);
+        }
+
         let (committed, proven) = self
             .context
             .ledger
-            .get_l2_status_heights_by_l1_height(l1_height.to())
+            .get_l2_status_heights_by_l1_height(l1_height)
             .map_err(|e| {
                 internal_rpc_error(format!("Failed to get L2 status heights by L1 height: {e}"))
             })?;
 
-        Ok(L2StatusHeightsByL1Height {
+        Ok(Some(L2StatusHeightsByL1Height {
             committed: committed.unwrap_or_default(),
             proven: proven.unwrap_or_default(),
-        })
+        }))
     }
 
     async fn get_state_diff_by_block_number(
