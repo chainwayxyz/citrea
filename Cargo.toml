@@ -96,7 +96,7 @@ rlimit = "0.11.0"
 rustc_version_runtime = { version = "0.3.0", default-features = false }
 rs_merkle = "1.4.2"
 reqwest = { version = "0.12.28", features = ["rustls-tls", "json", "http2"], default-features = false }
-rocksdb = { version = "0.24.0", features = ["lz4", "jemalloc", "bindgen-runtime"], default-features = false }
+rocksdb = { version = "0.25.0", features = ["lz4", "jemalloc", "bindgen-runtime"], default-features = false }
 serde = { version = "=1.0.218", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10.9", default-features = false, features = ["asm"] }
