@@ -1,6 +1,8 @@
 # Changelog
 ## [Unreleased]
-
+- fix(rpc): improve `eth_getLogs` performance: run RPC storage reads concurrently, serve `/metrics` from its own thread, and limit concurrent log scans ([#3351](https://github.com/chainwayxyz/citrea/pull/3351))\
+  **New env vars:**\
+  `RPC_MAX_LOG_REQUESTS`: Max concurrent block-range log scans (`eth_getLogs`, `eth_getFilterLogs`, `eth_getFilterChanges`); the rest queue (default: 4)
 
 ## [v3.0.1](2026-12-1)
 ### Changed
