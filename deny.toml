@@ -79,7 +79,6 @@ ignore = [
   "RUSTSEC-2026-0173", # Ignore unmaintained proc-macro-error2
   "RUSTSEC-2026-0183", # git2: Remote::list() unsoundness. Build-time only (vergen-git2 embedding git info). Fix requires git2 >=0.21, bounded by reth v1.3.7 → vergen-git2. Remove when reth tag is bumped.
   "RUSTSEC-2026-0184", # git2: BlameHunk Signature unsoundness. Build-time only (vergen-git2 embedding git info). Fix requires git2 >=0.21, bounded by reth v1.3.7 → vergen-git2. Remove when reth tag is bumped.
-  "RUSTSEC-2026-0220", # ruint: wrong overflow flag on Uint shifts. Fix needs ruint >=1.20.0, which requires unpinning serde =1.0.218 (alloy-consensus 0.13 uses serde::__private, removed in serde 1.0.220). We never call the affected APIs (checked/overflowing/saturating/strict shifts, to_base_be); revm guards SHL/SHR/SAR with `shift < 256` before using the plain operators.
   "RUSTSEC-2026-0253", # lru: unsound LruCache::pop() on a panicking key Drop. Our own lru is on 0.19.0 (sp1-prover on 0.18.5); the flagged copies are lru 0.12.5 (discv5 via reth v1.3.7) and lru 0.13.0 (alloy-provider 0.13.0). Needs catch_unwind around a pop with a panicking key Drop, which none of them do. Remove when reth and alloy are bumped.
   # TODO: Remove these rustls ignores when the TLS dependency chain can be upgraded.
   # rustls >=0.23.46 needs aws-lc-sys requiring cc >=1.2.26, blocked by reth v1.3.7's cc =1.2.15 pin;
@@ -107,5 +106,8 @@ ignore = [
   # curve25519-dalek 4.1.3 (via reth v1.3.7 → enr → ed25519-dalek, and sp1-curves). The fix is in 5.1.0, which ed25519-dalek 2.x and sp1-curves cannot use.
   # On 4.1.x the AVX-512 backend is only compiled on a nightly rustc; we build with stable (rust-toolchain.toml), so the buggy code is never built.
   "RUSTSEC-2026-0620", # curve25519-dalek: scalar-mul arithmetic bug in AVX-512 backend. Remove when reth and SP1 move to curve25519-dalek >=5.1.0.
+  # aws-smithy-json 0.61.x via sp1-sdk → aws-config / aws-sdk-kms. The advisory targets smithy-rs generated *servers*; we only run the
+  # client, which parses responses from AWS endpoints over TLS. Fix (>=0.62.7) is out of reach for aws-config 1.8.5. Remove when SP1 is upgraded.
+  "RUSTSEC-2026-0661", # aws-smithy-json: unbounded recursion in unknown-key skip path.
 ]
 unsound = "all"

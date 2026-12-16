@@ -31,6 +31,8 @@ codegen-units = 1
 
 # Guest-only SP1 crypto acceleration; see docs/sp1-precompiles.md.
 [patch.crates-io]
+# alloy-consensus 0.13.0 (forced by reth v1.3.7) uses serde::__private, removed in serde 1.0.220. Fork drops it.
+alloy-consensus = { git = "https://github.com/chainwayxyz/alloy", rev = "cfc17292d6f8314d594510c855de9b260c5a5513" }
 crypto-bigint = { package = "crypto-bigint", git = "https://github.com/sp1-patches/RustCrypto-bigint", tag = "patch-0.5.5-sp1-6.10.0" }
 p256 = { package = "p256", git = "https://github.com/sp1-patches/elliptic-curves", tag = "patch-p256-13.2-sp1-6.10.0" }
 sha3 = { package = "sha3", git = "https://github.com/sp1-patches/RustCrypto-hashes", tag = "patch-sha3-0.10.8-sp1-6.10.0" }
