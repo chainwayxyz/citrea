@@ -3534,11 +3534,11 @@ dependencies = [
 
 [[package]]
 name = "citrea-sp1-batch-proof"
-version = "3.0.1"
+version = "3.1.0-rc.1"
 
 [[package]]
 name = "citrea-sp1-light-client"
-version = "3.0.1"
+version = "3.1.0-rc.1"
 dependencies = [
  "citrea-sp1-batch-proof",
 ]
