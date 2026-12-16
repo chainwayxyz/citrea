@@ -1,9 +1,9 @@
-use alloy_network::{AnyTransactionReceipt, TransactionResponse};
+use alloy_network::AnyTransactionReceipt;
 use alloy_primitives::B256;
-use alloy_rpc_types::{BlockNumberOrTag, BlockTransactions};
+use alloy_rpc_types::{BlockId, BlockNumberOrTag};
 use alloy_rpc_types_eth::Block as AlloyRpcBlock;
 use alloy_serde::WithOtherFields;
-use reth_rpc_eth_types::EthResult;
+use reth_rpc_eth_types::{EthApiError, EthResult};
 use schnellru::{ByLength, LruMap};
 use sov_db::ledger_db::LedgerDB;
 use sov_modules_api::WorkingSet;
@@ -45,7 +45,7 @@ impl<C: sov_modules_api::Context> BlockCache<C> {
         let block = self
             .provider
             .get_block_by_hash(block_hash, Some(true), working_set, &self.ledger_db)
-            .unwrap_or(None);
+            .map_err(EthApiError::other)?;
 
         // Add block to cache if it exists
         if let Some(block) = &block {
@@ -65,8 +65,12 @@ impl<C: sov_modules_api::Context> BlockCache<C> {
         working_set: &mut WorkingSet<C::Storage>,
     ) -> EthResult<Option<WithOtherFields<AlloyRpcBlock>>> {
         // Check if block is in cache
-        if let Some(block_hash) = self.number_to_hash.get(&block_number) {
-            return Ok(Some(self.cache.get(block_hash).unwrap().clone()));
+        if let Some(block) = self
+            .number_to_hash
+            .get(&block_number)
+            .and_then(|hash| self.cache.get(hash))
+        {
+            return Ok(Some(block.clone()));
         }
 
         // Get block from provider
@@ -78,7 +82,7 @@ impl<C: sov_modules_api::Context> BlockCache<C> {
                 working_set,
                 &self.ledger_db,
             )
-            .unwrap_or(None);
+            .map_err(EthApiError::other)?;
 
         // Add block to cache if it exists
         if let Some(block) = &block {
@@ -97,28 +101,14 @@ impl<C: sov_modules_api::Context> BlockCache<C> {
         block_number: u64,
         working_set: &mut WorkingSet<C::Storage>,
     ) -> EthResult<Option<(WithOtherFields<AlloyRpcBlock>, Vec<AnyTransactionReceipt>)>> {
-        // if height not in cache, get hash from provider and call get_block
-        let block = self.get_block_by_number(block_number, working_set)?;
-        if let Some(block) = block {
-            // Receipts are not added to cache but their fee history will be kept in cache in fee_history.rs
-            let receipts: Vec<_> = match &block.transactions {
-                BlockTransactions::Full(transactions) => {
-                    transactions
-                        .iter()
-                        .map(|tx| {
-                            self.provider
-                                .get_transaction_receipt(tx.tx_hash(), working_set)
-                                .unwrap()
-                                .unwrap() // There is no way to get None here
-                        })
-                        .collect()
-                }
-                _ => unreachable!(),
-            };
-
-            return Ok(Some((block, receipts)));
-        }
-
-        Ok(None)
+        let Some(block) = self.get_block_by_number(block_number, working_set)? else {
+            return Ok(None);
+        };
+        let receipts = self
+            .provider
+            .get_block_receipts(BlockId::number(block_number), working_set, &self.ledger_db)
+            .map_err(EthApiError::other)?
+            .ok_or_else(|| EthApiError::ReceiptsNotFound(BlockId::number(block_number)))?;
+        Ok(Some((block, receipts)))
     }
 }

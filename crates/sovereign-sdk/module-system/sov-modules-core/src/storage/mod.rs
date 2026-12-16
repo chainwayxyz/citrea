@@ -326,7 +326,7 @@ pub trait NativeStorage: Storage {
 
     /// Returns the value corresponding to the key or None if key is absent and a proof to
     /// get the value.
-    fn get_with_proof(&self, key: StorageKey, version: Version) -> StorageProof;
+    fn get_with_proof(&self, key: StorageKey, version: Version) -> anyhow::Result<StorageProof>;
 
     /// Get the root hash of the tree at the requested version
     fn get_root_hash(&self, version: Version) -> Result<StorageRootHash, anyhow::Error>;

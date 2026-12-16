@@ -320,16 +320,15 @@ impl NativeStorage for ProverStorage {
         self.init_version
     }
 
-    fn get_with_proof(&self, key: StorageKey, version: Version) -> StorageProof {
+    fn get_with_proof(&self, key: StorageKey, version: Version) -> anyhow::Result<StorageProof> {
         let merkle = JellyfishMerkleTree::<StateDB, DefaultHasher>::new(&self.db);
-        let (val_opt, proof) = merkle
-            .get_with_proof(KeyHash::with::<DefaultHasher>(key.as_ref()), version)
-            .unwrap();
-        StorageProof {
+        let (val_opt, proof) =
+            merkle.get_with_proof(KeyHash::with::<DefaultHasher>(key.as_ref()), version)?;
+        Ok(StorageProof {
             key,
             value: val_opt.map(StorageValue::from),
             proof,
-        }
+        })
     }
 
     fn get_root_hash(&self, version: Version) -> anyhow::Result<StorageRootHash> {

@@ -32,6 +32,8 @@ The 2× multiplier prevents pruning too aggressively - it ensures you always hav
 
 ## Configuration
 
+The distance must be at least 1. A node configured with a distance of 0 does not start, and `citrea-cli prune` rejects it.
+
 ### In Config File
 
 Add this section to your `rollup_config.toml`:
@@ -90,15 +92,23 @@ You can manually prune an existing database using the CLI:
 # Stop your node first
 
 ./citrea-cli prune \
-  --node-type fullnode \
+  --node-type full-node \
   --db-path resources/dbs \
   --distance 259200
 ```
+
+The CLI prunes every block older than the last `distance` blocks in one run. It writes its deletions in batches as it goes, so pruning a large backlog does not need much memory.
+
+The CLI prunes full node and sequencer databases only. It rejects `--node-type batch-prover` and `--node-type light-client-prover`.
 
 This is useful for:
 - One-time cleanup of old data
 - Testing pruning behavior
 - Migrating from archive to pruned mode
+
+## Rolling Back a Pruned Node
+
+`citrea-cli rollback` accepts only an L2 target above the last pruned block. If a pruning run was interrupted, the target must also be above the block that the run was pruning up to. The CLI rejects other targets and leaves the databases unchanged.
 
 ## Examples
 

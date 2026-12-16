@@ -6,7 +6,7 @@ use alloy_network::AnyTransactionReceipt;
 use alloy_primitives::B256;
 use alloy_rpc_types::{Block, BlockTransactions, Transaction as RpcTransaction, TxGasAndReward};
 use alloy_serde::WithOtherFields;
-use reth_rpc_eth_types::EthApiError;
+use reth_rpc_eth_types::{EthApiError, EthResult};
 use schnellru::{ByLength, LruMap};
 use serde::{Deserialize, Serialize};
 use sov_modules_api::WorkingSet;
@@ -72,82 +72,41 @@ impl<C: sov_modules_api::Context> FeeHistoryCache<C> {
         self.config().resolution
     }
 
-    /// Processing of the arriving blocks
-    pub fn insert_blocks(
-        &mut self,
-        blocks: Vec<(WithOtherFields<Block>, Vec<AnyTransactionReceipt>)>,
-    ) {
-        let percentiles = self.predefined_percentiles();
-        // Insert all new blocks and calculate approximated rewards
-        for (block, receipts) in blocks {
-            let mut fee_history_entry = FeeHistoryEntry::new(&block);
-            let transactions = match &block.transactions {
-                BlockTransactions::Full(transactions) => transactions,
-                _ => unreachable!(),
-            };
-            fee_history_entry.rewards = calculate_reward_percentiles_for_block(
-                &percentiles,
-                fee_history_entry.gas_used,
-                fee_history_entry.base_fee_per_gas,
-                transactions,
-                &receipts,
-            )
-            .unwrap_or_default();
-            let block_number = block.header.number;
-            self.entries.insert(block_number, fee_history_entry);
-        }
-    }
-
-    /// Collect fee history for given range.
-    ///
-    /// This function retrieves fee history entries from the cache for the specified range.
-    /// If the requested range (start_block to end_block) is within the cache bounds,
-    /// it returns the corresponding entries.
-    /// Otherwise it returns None.
+    /// Collect fee history for a range, fetching missing entries from storage.
     pub fn get_history(
         &mut self,
         start_block: u64,
         end_block: u64,
         working_set: &mut WorkingSet<C::Storage>,
-    ) -> Vec<FeeHistoryEntry> {
+    ) -> EthResult<Vec<FeeHistoryEntry>> {
         let mut result = Vec::new();
-        let mut empty_blocks = Vec::new();
+        let mut percentiles = None;
         for block_number in start_block..=end_block {
-            let entry = self.entries.get(&block_number);
-
-            // if entry, push to result
-            if let Some(entry) = entry {
+            if let Some(entry) = self.entries.get(&block_number) {
                 result.push(entry.clone());
                 continue;
-            } else {
-                result.push(FeeHistoryEntry::default());
-                empty_blocks.push(block_number);
             }
+
+            let (block, receipts) = self
+                .block_cache
+                .get_block_with_receipts(block_number, working_set)?
+                .ok_or_else(|| EthApiError::HeaderNotFound(block_number.into()))?;
+            let BlockTransactions::Full(transactions) = &block.transactions else {
+                return Err(EthApiError::InvalidBlockRange);
+            };
+
+            let mut entry = FeeHistoryEntry::new(&block);
+            entry.rewards = calculate_reward_percentiles_for_block(
+                percentiles.get_or_insert_with(|| self.predefined_percentiles()),
+                entry.gas_used,
+                entry.base_fee_per_gas,
+                transactions,
+                &receipts,
+            )?;
+            self.entries.insert(block_number, entry.clone());
+            result.push(entry);
         }
-
-        // Get blocks from cache (fallback rpc) and receipts from rpc
-        let blocks_with_receipts = empty_blocks
-            .clone()
-            .into_iter()
-            .filter_map(|block_number| {
-                self.block_cache
-                    .get_block_with_receipts(block_number, working_set)
-                    .unwrap_or(None)
-            })
-            .collect();
-
-        // Insert blocks with receipts into cache
-        self.insert_blocks(blocks_with_receipts);
-
-        // Get entries from cache for empty blocks
-        for block_number in empty_blocks {
-            let entry = self.entries.get(&block_number);
-            if let Some(entry) = entry {
-                result[block_number as usize - start_block as usize] = entry.clone();
-            }
-        }
-
-        result
+        Ok(result)
     }
 
     /// Generates predefined set of percentiles
@@ -228,7 +187,7 @@ pub(crate) fn calculate_reward_percentiles_for_block(
 }
 
 /// A cached entry for a block's fee history.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct FeeHistoryEntry {
     /// The base fee per gas for this block.

@@ -20,12 +20,13 @@ struct Cli {
 enum Commands {
     /// Prune old DB entries
     Prune {
+        /// The type of the node that owns the database: full-node or sequencer
         #[arg(long)]
         node_type: NodeTypeArg,
         /// The path of the database to prune
         #[arg(long)]
         db_path: PathBuf,
-        /// The distance of the last pruned block to prune up to
+        /// The number of L2 blocks to keep before the head
         #[arg(long)]
         distance: u64,
     },

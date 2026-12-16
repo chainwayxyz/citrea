@@ -16,7 +16,10 @@ pub(crate) struct DistanceCriteria {
 
 impl Criteria for DistanceCriteria {
     fn should_prune(&self, last_pruned_block: u64, current_block_number: u64) -> Option<u64> {
-        let trigger_block = last_pruned_block + (2 * self.distance);
+        if self.distance == 0 {
+            return None;
+        }
+        let trigger_block = last_pruned_block.checked_add(self.distance.checked_mul(2)?)?;
         if current_block_number >= trigger_block {
             return Some(last_pruned_block + self.distance);
         }

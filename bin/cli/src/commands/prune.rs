@@ -1,13 +1,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use citrea_common::PruningConfig;
+use citrea_common::{NodeType, PruningConfig};
 use citrea_storage_ops::pruning::Pruner;
 use sov_db::ledger_db::{LedgerDB, SharedLedgerOps};
 use sov_db::native_db::NativeDB;
 use sov_db::rocks_db_config::RocksdbConfig;
 use sov_db::state_db::StateDB;
-use tracing::{debug, info};
+use tracing::info;
 
 use super::NodeTypeArg;
 use crate::commands::cfs_from_node_type;
@@ -17,10 +17,17 @@ pub(crate) async fn prune(
     db_path: PathBuf,
     distance: u64,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(distance > 0, "Pruning distance must be greater than zero");
+
     info!(
         "Pruning DB at {} with pruning distance of {}",
         db_path.display(),
         distance
+    );
+    let node: NodeType = node_type.into();
+    anyhow::ensure!(
+        matches!(node, NodeType::FullNode | NodeType::Sequencer),
+        "L2 pruning is supported for full nodes and sequencers"
     );
     let config = PruningConfig { distance };
 
@@ -34,12 +41,6 @@ pub(crate) async fn prune(
     let Some(l2_block_number) = ledger_db.get_head_l2_block_height()? else {
         return Ok(());
     };
-    let last_pruned_block_number = ledger_db.get_last_pruned_l2_height()?.unwrap_or(0);
-
-    debug!(
-        "Pruning up to latest l2 block number: {}, taking into consideration the configured distance of {}",
-        l2_block_number, distance
-    );
 
     let pruner = Pruner::new(
         config,
@@ -47,8 +48,7 @@ pub(crate) async fn prune(
         Arc::new(state_db),
         Arc::new(native_db),
     );
-    if let Some(up_to_block) = pruner.should_prune(last_pruned_block_number, l2_block_number) {
-        pruner.prune(node_type.into(), up_to_block, None).await?;
-    }
+    let cutoff = pruner.prune_below_head(node, l2_block_number).await?;
+    info!("Pruned L2 blocks up to {}", cutoff);
     Ok(())
 }
