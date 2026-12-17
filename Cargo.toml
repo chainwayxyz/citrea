@@ -87,7 +87,6 @@ metrics = "0.24.6"
 metrics-derive = "0.1.2"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 metrics-util = "0.20.4"
-# SP1 v6 executor requires UUID >= 1.17. Newer uuid releases need serde_core, blocked by the serde pin below.
 uuid = { version = "1.18.1", default-features = false, features = ["serde", "borsh", "v7"] }
 parking_lot = "0.12.5"
 proptest = { version = "1.6.0", default-features = false, features = ["alloc"] }
@@ -98,7 +97,7 @@ rustc_version_runtime = { version = "0.3.0", default-features = false }
 rs_merkle = "1.4.2"
 reqwest = { version = "0.12.28", features = ["rustls-tls", "json", "http2"], default-features = false }
 rocksdb = { version = "0.25.0", features = ["lz4", "jemalloc", "bindgen-runtime"], default-features = false }
-serde = { version = ">=1.0.218, <=1.0.229", default-features = false, features = ["alloc", "derive"] }
+serde = { version = "1.0.218", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10.9", default-features = false, features = ["asm"] }
 schemars = { version = "1.2", features = ["derive"] }
@@ -162,7 +161,7 @@ alloy-network = { version = "=2.8.0", default-features = false }
 alloy-signer = { version = "=2.8.0", default-features = false }
 alloy-signer-local = { version = "=2.8.0", default-features = false }
 
-citrea-e2e = { git = "https://github.com/chainwayxyz/citrea-e2e", rev = "12711db" }
+citrea-e2e = { git = "https://github.com/chainwayxyz/citrea-e2e", rev = "aa3c6e7" }
 
 [patch.crates-io]
 bitcoincore-rpc = { version = "0.18.0", git = "https://github.com/chainwayxyz/rust-bitcoincore-rpc.git", rev = "a6e011a" }

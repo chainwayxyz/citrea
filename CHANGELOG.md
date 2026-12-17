@@ -1,9 +1,13 @@
 # Changelog
 ## [Unreleased]
 ### Changed
-- Upgrade the EVM stack to evm2 1.0.0, reth 2.12.1, and alloy 2.7. Citrea keeps its Cancun and Prague rules.
+- Upgrade the EVM stack to evm2 1.0.0, reth 2.12.1, and alloy 2.8. Citrea keeps its Cancun and Prague rules.
 - Batch provers and verifiers use the guest active at the last L2 block in the proof. This lets them follow security council updates to the batch proof method ID.
 - JavaScript tracers now receive only a `fault` callback for `REVERT`, which previously also triggered a `step` callback. `log.getCost()` now returns the gas cost of the opcode being traced.
+- fix(rpc): return `null` from `citrea_getL2StatusHeightsByL1Height` for L1 heights the full node has not processed yet ([#3376](https://github.com/chainwayxyz/citrea/pull/3376))
+- fix(rpc): improve `eth_getLogs` performance: run RPC storage reads concurrently, serve `/metrics` from its own thread, and limit concurrent log scans ([#3351](https://github.com/chainwayxyz/citrea/pull/3351))\
+  **New env vars:**\
+  `RPC_MAX_LOG_REQUESTS`: Max concurrent block-range log scans (`eth_getLogs`, `eth_getFilterLogs`, `eth_getFilterChanges`); the rest queue (default: 4)
 
 ## [v3.0.1](2026-12-1)
 ### Changed

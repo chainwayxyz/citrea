@@ -79,7 +79,6 @@ ignore = [
   "RUSTSEC-2026-0173", # Ignore unmaintained proc-macro-error2
   "RUSTSEC-2026-0183", # git2: Remote::list() unsoundness. Build-time only (vergen-git2 embedding git info). Fix requires git2 >=0.21, bounded by reth v1.3.7 → vergen-git2. Remove when reth tag is bumped.
   "RUSTSEC-2026-0184", # git2: BlameHunk Signature unsoundness. Build-time only (vergen-git2 embedding git info). Fix requires git2 >=0.21, bounded by reth v1.3.7 → vergen-git2. Remove when reth tag is bumped.
-  "RUSTSEC-2026-0220", # ruint: wrong overflow flag on Uint shifts. Fix needs ruint >=1.20.0, which requires unpinning serde =1.0.218 (alloy-consensus 0.13 uses serde::__private, removed in serde 1.0.220). We never call the affected APIs (checked/overflowing/saturating/strict shifts, to_base_be); revm guards SHL/SHR/SAR with `shift < 256` before using the plain operators.
   "RUSTSEC-2026-0253", # lru: unsound LruCache::pop() on a panicking key Drop. Our own lru is on 0.19.0 (sp1-prover on 0.18.5); the flagged copies are lru 0.12.5 (discv5 via reth v1.3.7) and lru 0.13.0 (alloy-provider 0.13.0). Needs catch_unwind around a pop with a panicking key Drop, which none of them do. Remove when reth and alloy are bumped.
   # TODO: Remove these rustls ignores when the TLS dependency chain can be upgraded.
   # rustls >=0.23.46 needs aws-lc-sys requiring cc >=1.2.26, blocked by reth v1.3.7's cc =1.2.15 pin;
