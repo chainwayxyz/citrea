@@ -1,5 +1,7 @@
 # Changelog
 ## [Unreleased]
+
+## [v3.1.0](2026-12-17)
 ### Changed
 - fix(rpc): return `null` from `citrea_getL2StatusHeightsByL1Height` for L1 heights the full node has not processed yet ([#3376](https://github.com/chainwayxyz/citrea/pull/3376))
 - fix(rpc): improve `eth_getLogs` performance: run RPC storage reads concurrently, serve `/metrics` from its own thread, and limit concurrent log scans ([#3351](https://github.com/chainwayxyz/citrea/pull/3351))\
@@ -323,7 +325,8 @@ For a detailed list of changes, see auto generated changelog at [v0.6.0 release 
 - Fix bug where full nodes try verifying sequencer commitments which they have not synced up to. ([#1220](https://github.com/chainwayxyz/citrea/pull/1220))
 - Set default priority fee to 0. ([#1226](https://github.com/chainwayxyz/citrea/pull/1226))
 
-[unreleased]: https://github.com/chainwayxyz/citrea/compare/v3.0.1...HEAD
+[unreleased]: https://github.com/chainwayxyz/citrea/compare/v3.1.0...HEAD
+[v3.1.0]: https://github.com/chainwayxyz/citrea/compare/v3.0.1...v3.1.0
 [v3.0.1]: https://github.com/chainwayxyz/citrea/compare/v3.0.0...v3.0.1
 [v3.0.0]: https://github.com/chainwayxyz/citrea/compare/v2.10.0...v3.0.0
 [v2.10.0]: https://github.com/chainwayxyz/citrea/compare/v2.9.0...v2.10.0
