@@ -42,7 +42,7 @@ alloy-rpc-types-eth = { workspace = true, optional = true }
 alloy-rpc-types-trace = { workspace = true, optional = true }
 alloy-serde = { workspace = true, optional = true }
 alloy-sol-types = { workspace = true }
-evm2 = { workspace = true, features = ["std", "map-foldhash", "bn"] }
+evm2 = { workspace = true, features = ["map-foldhash", "bn"] }
 evm2-inspectors = { workspace = true, optional = true, features = ["std", "serde", "js-tracer"] }
 k256 = { workspace = true, features = ["schnorr"] }
 # Crypto backend for evm2's ECRECOVER and P256VERIFY. Same crates and versions revm used, so the
@@ -93,6 +93,7 @@ native = [
   "dep:reth-rpc-eth-types",
   "dep:reth-rpc-types-compat",
   "evm2/serde",
+  "evm2/std",
   "dep:reth-tasks",
   "dep:reth-transaction-pool",
   "alloy-consensus/secp256k1",
