@@ -2,8 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use reth_db::DatabaseError;
-use reth_errors::RethError;
+use reth_errors::{DatabaseError, RethError};
 use thiserror::Error;
 
 use super::Case;

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use citrea_sp1::ProgramVKeyHash;
@@ -26,20 +26,17 @@ macro_rules! guest {
     };
 }
 
-/// The following 2 are used as latest guest builds for tests that use mock DA.
+/// Latest batch guest build for tests that use mock DA.
 pub(crate) static BATCH_PROOF_LATEST_MOCK_GUESTS: LazyLock<
-    HashMap<SpecId, (ProgramVKeyHash, Vec<u8>)>,
+    BTreeMap<u64, (ProgramVKeyHash, Vec<u8>)>,
 > = LazyLock::new(|| {
-    let mut m = HashMap::new();
-
-    m.insert(
-        SpecId::latest(),
+    BTreeMap::from([(
+        0,
         (
             citrea_sp1_batch_proof::BATCH_PROOF_MOCK_ID,
             citrea_sp1_batch_proof::BATCH_PROOF_MOCK_ELF.to_vec(),
         ),
-    );
-    m
+    )])
 });
 
 pub(crate) static LIGHT_CLIENT_LATEST_MOCK_GUESTS: LazyLock<
@@ -57,12 +54,12 @@ pub(crate) static LIGHT_CLIENT_LATEST_MOCK_GUESTS: LazyLock<
     m
 });
 
-/// The following 2 are used as latest guest builds for tests that use Bitcoin DA.
+/// Latest batch guest build for tests that use Bitcoin DA.
 pub(crate) static BATCH_PROOF_LATEST_BITCOIN_GUESTS: LazyLock<
-    HashMap<SpecId, (ProgramVKeyHash, Vec<u8>)>,
+    BTreeMap<u64, (ProgramVKeyHash, Vec<u8>)>,
 > = LazyLock::new(|| {
-    HashMap::from([(
-        SpecId::latest(),
+    BTreeMap::from([(
+        0,
         (
             citrea_sp1_batch_proof::BATCH_PROOF_BITCOIN_ID,
             citrea_sp1_batch_proof::BATCH_PROOF_BITCOIN_ELF.to_vec(),
@@ -85,20 +82,16 @@ pub(crate) static LIGHT_CLIENT_LATEST_BITCOIN_GUESTS: LazyLock<
     m
 });
 
-/// Production guests, one entry per fork. A fork that leaves a guest unchanged reuses the
-/// previous fork's pin; a fork that changes it gets the next index.
-/// SP1 proves everything after the RISC0 cutoff with V3's guests,
-/// see `citrea_primitives::risc0_cutoff`
-pub(crate) static BATCH_PROOF_MAINNET_GUESTS: LazyLock<
-    HashMap<SpecId, (ProgramVKeyHash, Vec<u8>)>,
-> = LazyLock::new(|| HashMap::from([(SpecId::Pomelo, guest!(mainnet_batch_proof_0))]));
+// Select the guest active at the last L2 block in the proof. The first entry covers SP1
+// proofs after the RISC Zero cutoff. Later entries must match security council method ID updates.
+pub(crate) static BATCH_PROOF_MAINNET_GUESTS: LazyLock<BTreeMap<u64, (ProgramVKeyHash, Vec<u8>)>> =
+    LazyLock::new(|| BTreeMap::from([(0, guest!(mainnet_batch_proof_0))]));
 
-pub(crate) static BATCH_PROOF_TESTNET_GUESTS: LazyLock<
-    HashMap<SpecId, (ProgramVKeyHash, Vec<u8>)>,
-> = LazyLock::new(|| HashMap::from([(SpecId::Pomelo, guest!(testnet_batch_proof_0))]));
+pub(crate) static BATCH_PROOF_TESTNET_GUESTS: LazyLock<BTreeMap<u64, (ProgramVKeyHash, Vec<u8>)>> =
+    LazyLock::new(|| BTreeMap::from([(0, guest!(testnet_batch_proof_0))]));
 
-pub(crate) static BATCH_PROOF_DEVNET_GUESTS: LazyLock<HashMap<SpecId, (ProgramVKeyHash, Vec<u8>)>> =
-    LazyLock::new(|| HashMap::from([(SpecId::Pomelo, guest!(devnet_batch_proof_0))]));
+pub(crate) static BATCH_PROOF_DEVNET_GUESTS: LazyLock<BTreeMap<u64, (ProgramVKeyHash, Vec<u8>)>> =
+    LazyLock::new(|| BTreeMap::from([(0, guest!(devnet_batch_proof_0))]));
 
 pub(crate) static LIGHT_CLIENT_MAINNET_GUESTS: LazyLock<
     HashMap<SpecId, (ProgramVKeyHash, Vec<u8>)>,

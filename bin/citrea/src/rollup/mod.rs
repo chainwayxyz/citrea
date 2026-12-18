@@ -20,7 +20,7 @@ use citrea_stf::runtime::{CitreaRuntime, DefaultContext};
 use citrea_storage_ops::pruning::PrunerService;
 use citrea_storage_ops::rollback::Rollback;
 use jsonrpsee::RpcModule;
-use reth_tasks::{TaskExecutor, TaskManager};
+use reth_tasks::{RuntimeBuilder, RuntimeConfig, TaskExecutor, TokioConfig};
 use sov_db::ledger_db::migrations::{LedgerDBMigrator, Migrations};
 use sov_db::ledger_db::{LedgerDB, SharedLedgerOps};
 use sov_db::native_db::NativeDB;
@@ -61,8 +61,8 @@ pub struct Storage {
 
 /// Group for initialization dependencies
 pub struct Dependencies<T: RollupBlueprint> {
-    /// The task manager
-    pub task_manager: TaskManager,
+    /// The task executor
+    pub task_executor: TaskExecutor,
     /// The DA service
     pub da_service: Arc<<T as RollupBlueprint>::DaService>,
     /// The channel on which L2 block number is broadcasted.
@@ -79,12 +79,15 @@ pub trait CitreaRollupBlueprint: RollupBlueprint {
         require_da_wallet: bool,
         network: Network,
     ) -> Result<Dependencies<Self>> {
-        let task_manager = TaskManager::current();
+        let task_executor = RuntimeBuilder::new(RuntimeConfig::default().with_tokio(
+            TokioConfig::existing_handle(tokio::runtime::Handle::current()),
+        ))
+        .build()?;
         let da_service = self
             .create_da_service(
                 rollup_config,
                 require_da_wallet,
-                task_manager.executor(),
+                task_executor.clone(),
                 network,
             )
             .await?;
@@ -97,7 +100,7 @@ pub trait CitreaRollupBlueprint: RollupBlueprint {
         };
 
         Ok(Dependencies {
-            task_manager,
+            task_executor,
             da_service,
             l2_block_channel: (l2_block_tx, l2_block_rx),
         })

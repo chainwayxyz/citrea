@@ -3,11 +3,10 @@ use std::str::FromStr;
 use alloy_eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M;
 use alloy_eips::BlockNumberOrTag;
 use alloy_network::BlockResponse;
+use alloy_primitives::{B256, U256};
 use alloy_rpc_types::{Filter, FilterBlockOption, FilterSet};
 use jsonrpsee::types::error::INVALID_PARAMS_CODE;
-use reth_rpc::eth::filter::EthFilterError;
 use reth_rpc_eth_types::EthApiError;
-use revm::primitives::{B256, U256};
 use sov_modules_api::default_context::DefaultContext;
 use sov_modules_api::hooks::HookL2BlockInfo;
 use sov_modules_api::utils::generate_address;
@@ -21,6 +20,7 @@ use crate::tests::queries::init_evm;
 use crate::tests::utils::{
     create_contract_message, get_evm, get_evm_config, publish_event_message,
 };
+use crate::{into_rpc_error, EthFilterError};
 
 type C = DefaultContext;
 
@@ -43,7 +43,9 @@ fn logs_for_filter_test() {
     );
     assert_eq!(
         result,
-        Err(EthApiError::HeaderNotFound(B256::from([1u8; 32]).into()).into())
+        Err(into_rpc_error(EthApiError::HeaderNotFound(
+            B256::from([1u8; 32]).into()
+        )))
     );
 
     let block_hash = evm.latest_block_hashes.get(&2, &mut working_set).unwrap();

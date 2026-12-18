@@ -24,14 +24,28 @@ fn build_guest(prefix: &str, da: &str) -> String {
     let elf_name = format!("{prefix}-{da}.elf");
     // `cargo prove build --locked` does not protect the lockfile: sp1-build first runs
     // `cargo metadata` without --locked, which silently rewrites a stale Cargo.lock.
-    assert!(
-        Command::new("cargo")
+    // libgit2 also reports a present git tag as "revision not found" after an SSL
+    // error (sp1-patches/rust-secp256k1). Cargo's documented workaround is the git
+    // CLI, and one refused handshake should not fail the build.
+    let mut metadata_ok = false;
+    for attempt in 1..=3 {
+        metadata_ok = Command::new("cargo")
             .current_dir(da)
             .args(["+1.96.0", "metadata", "--locked", "--format-version", "1"])
+            .env("CARGO_NET_GIT_FETCH_WITH_CLI", "true")
             .stdout(std::process::Stdio::null())
             .status()
             .expect("Install SP1 6.10.0 with make install-sp1")
-            .success(),
+            .success();
+        if metadata_ok {
+            break;
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+    assert!(
+        metadata_ok,
         "Stale guest Cargo.lock, see the error above. Update it by running \
          `cargo +1.96.0 metadata --format-version 1 > /dev/null` in its directory, then commit it."
     );
@@ -54,6 +68,16 @@ fn build_guest(prefix: &str, da: &str) -> String {
         .arg("--rustflags=-Zmir-enable-passes=-SimplifyComparisonIntegral")
         // One cache for all guests, inside the directory that Docker builds mount.
         .env("CARGO_TARGET_DIR", &target);
+    if prefix == "BATCH_PROOF" {
+        // reth v2.12.1 and evm2 1.0.0 declare rust-version 1.100, newer than SP1's 1.96 toolchain.
+        // The one 1.100 API they use in the guest is evm2's core::mem::DropGuard, which Rust 1.100
+        // stabilized and 1.96 has behind the drop_guard feature. Drop both flags once SP1 ships
+        // Rust 1.100.
+        build.args([
+            "--ignore-rust-version",
+            "--rustflags=-Zcrate-attr=feature(drop_guard)",
+        ]);
+    }
     if env::var_os("CARGO_FEATURE_TESTING").is_some() {
         build.args(["--features", "testing"]);
     }

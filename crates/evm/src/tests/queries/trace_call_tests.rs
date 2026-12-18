@@ -16,6 +16,45 @@ use crate::tests::queries::{
 };
 use crate::tests::utils::get_fork_fn_latest;
 
+#[test]
+fn debug_trace_call_prestate_includes_empty_accounts() {
+    let (evm, mut working_set, signer, ledger_db) =
+        init_evm_single_block(sov_modules_api::SpecId::latest());
+    let recipient = Address::repeat_byte(0x77);
+    let request = TransactionRequest {
+        from: Some(signer.address()),
+        to: Some(TxKind::Call(recipient)),
+        value: Some(U256::from(1)),
+        ..Default::default()
+    };
+    for options in [
+        serde_json::json!({"tracer": "prestateTracer"}),
+        serde_json::json!({"tracer": "muxTracer", "tracerConfig": {"prestateTracer": {}}}),
+    ] {
+        let mux = options["tracer"] == "muxTracer";
+        let trace = evm
+            .debug_trace_call(
+                request.clone(),
+                Some(BlockNumberOrTag::Latest.into()),
+                Some(serde_json::from_value(options).unwrap()),
+                &mut working_set,
+                &ledger_db,
+                1,
+            )
+            .unwrap();
+        let trace = serde_json::to_value(trace).unwrap();
+        let prestate = if mux {
+            &trace["prestateTracer"]
+        } else {
+            &trace
+        };
+        assert_eq!(
+            prestate[recipient.to_string().to_lowercase()],
+            serde_json::json!({"balance": "0x0"})
+        );
+    }
+}
+
 /// Regression test for issue #3135
 /// debug_traceCall with balance state override and no explicit gas limit
 /// should succeed (state overrides must be applied before gas allowance calculation)
@@ -452,7 +491,7 @@ fn test_debug_trace_call_mux_memory_limit_logs() {
             GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::MuxTracer),
         );
         tracing_options.tracer_config = MuxConfig(HashMap::from_iter([(
-            GethDebugBuiltInTracerType::CallTracer,
+            GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer),
             Some(call_config.into()),
         )]))
         .into();
@@ -1051,7 +1090,7 @@ fn test_debug_trace_transaction_mux_memory_limit_logs() {
             GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::MuxTracer),
         );
         opts.tracer_config = MuxConfig(HashMap::from_iter([(
-            GethDebugBuiltInTracerType::CallTracer,
+            GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer),
             Some(call_config.into()),
         )]))
         .into();

@@ -1,6 +1,6 @@
 use alloy_eips::BlockNumberOrTag;
 use alloy_rpc_types::{Filter, FilterChanges};
-use reth_tasks::TaskManager;
+use reth_tasks::TaskExecutor;
 use rstest::rstest;
 use sov_modules_api::default_context::DefaultContext;
 use sov_modules_api::hooks::HookL2BlockInfo;
@@ -30,8 +30,8 @@ async fn filter_changes_returns_all_unpolled_logs(
         init_evm(SpecId::latest());
     assert_eq!(first_height, 4);
     let contract_addr = signer.address().create(0);
-    let task_manager = TaskManager::current();
-    let filters = CitreaFilter::new(task_manager.executor(), None);
+    let task_manager = TaskExecutor::test();
+    let filters = CitreaFilter::new(task_manager.clone(), None);
     let mut filter = Filter::default().address(contract_addr);
     if let Some(from) = from_block {
         filter = filter.from_block(from);

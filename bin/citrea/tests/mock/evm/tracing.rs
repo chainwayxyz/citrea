@@ -27,7 +27,7 @@ use citrea_stf::genesis_config::GenesisPaths;
 use jsonrpsee::core::client::ClientT;
 use jsonrpsee::http_client::HttpClientBuilder;
 use jsonrpsee::rpc_params;
-use reth_tasks::TaskManager;
+use reth_tasks::TaskExecutor as TaskManager;
 use serde_json::{self, json};
 
 use crate::common::client::{TestClient, MAX_FEE_PER_GAS};
@@ -259,9 +259,11 @@ async fn test_call_tracer() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await;
 
+    // Since reth v2.11.0 (evm2-inspectors) the top-level frame reports the transaction gas limit,
+    // like geth, rather than the gas left after intrinsic gas.
     let json_value = serde_json::from_value::<CallFrame>(json! [{
       "from": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
-      "gas": "0x5f58cbc",
+      "gas": "0x5f5e100",
       "gasUsed": "0xba65",
       "to": "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512",
       "input": "0xb7d5b6580000000000000000000000005fbdb2315678afecb367f032d93f642f64180aa30000000000000000000000000000000000000000000000000000000000000003",
@@ -318,7 +320,7 @@ async fn test_call_tracer() -> Result<(), Box<dyn std::error::Error>> {
     // It was replaced with the gas limit in our trace.
     let reth_json = serde_json::from_value::<CallFrame>(json![{
         "from": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
-        "gas": "0x679c",
+        "gas": "0xbbe0",
         "gasUsed": "0xba65",
         "to": "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512",
         "input": "0xb7d5b6580000000000000000000000005fbdb2315678afecb367f032d93f642f64180aa30000000000000000000000000000000000000000000000000000000000000003",
@@ -434,7 +436,7 @@ async fn test_call_tracer() -> Result<(), Box<dyn std::error::Error>> {
 
     let expected_send_eth_trace = serde_json::from_value::<CallFrame>(json![{
         "from":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
-        "gas":"0x1",
+        "gas":"0x5209",
         "gasUsed":"0x5208",
         "to":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92255",
         "input":"0x",
@@ -454,7 +456,7 @@ async fn test_call_tracer() -> Result<(), Box<dyn std::error::Error>> {
         .await;
 
     let expected_call_get_trace = serde_json::from_value::<CallFrame>(json![{
-        "from":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","gas":"0x1886","gasUsed":"0x6b64","to":"0xe7f1725e7734ce288f8367e1bb143e90bb3f0512",
+        "from":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","gas":"0x6c3e","gasUsed":"0x6b64","to":"0xe7f1725e7734ce288f8367e1bb143e90bb3f0512",
         "input":"0x35c152bd0000000000000000000000005fbdb2315678afecb367f032d93f642f64180aa3",
         "output":"0x0000000000000000000000000000000000000000000000000000000000000000",
         "calls":[{
@@ -534,7 +536,7 @@ async fn test_call_tracer() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Result<Vec<_>, _>>()?;
 
     let expected_top_call_only_call_get_trace = serde_json::from_value::<CallFrame>(
-        json![{"from":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","gas":"0x1886","gasUsed":"0x6b64","to":"0xe7f1725e7734ce288f8367e1bb143e90bb3f0512",
+        json![{"from":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","gas":"0x6c3e","gasUsed":"0x6b64","to":"0xe7f1725e7734ce288f8367e1bb143e90bb3f0512",
                 "input":"0x35c152bd0000000000000000000000005fbdb2315678afecb367f032d93f642f64180aa3",
                 "output":"0x0000000000000000000000000000000000000000000000000000000000000000",
                 "calls":[],
@@ -828,12 +830,15 @@ async fn test_flat_call_tracer() -> Result<(), Box<dyn std::error::Error>> {
             "value": "0x0"
         },
         "result": {
-            "gasUsed": "0x6621",
+            // Since reth v2.11.0 (evm2-inspectors, revm-inspectors #567) the top-level
+            // flat-call gas used includes intrinsic gas, as in parity traces.
+            "gasUsed": "0xba65",
             "output": "0x"
         },
         "subtraces": 1,
         "traceAddress": [],
-        "type": "call"
+        "type": "call",
+        "blockNumber": 1
     }, {
         "action": {
             "from": "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512",
@@ -849,7 +854,8 @@ async fn test_flat_call_tracer() -> Result<(), Box<dyn std::error::Error>> {
         },
         "subtraces": 0,
         "traceAddress": [0],
-        "type": "call"
+        "type": "call",
+        "blockNumber": 1
     }]]).unwrap();
 
     // now let's check if the traces are correct
@@ -902,12 +908,13 @@ async fn test_flat_call_tracer() -> Result<(), Box<dyn std::error::Error>> {
             "value": "0x4563918244f40000"
         },
         "result": {
-            "gasUsed": "0x0",
+            "gasUsed": "0x5208",
             "output": "0x"
         },
         "subtraces":0,
         "traceAddress":[],
-        "type": "call"
+        "type": "call",
+        "blockNumber": 1
     }]])
     .unwrap();
 
@@ -935,7 +942,7 @@ async fn test_flat_call_tracer() -> Result<(), Box<dyn std::error::Error>> {
         "action": {
             "from": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             "callType": "call",
-            "gas": "0x1",
+            "gas": "0x5209",
             "input": "0x",
             "to": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92255",
             "value": "0x4563918244f40000"
@@ -963,7 +970,7 @@ async fn test_flat_call_tracer() -> Result<(), Box<dyn std::error::Error>> {
         "action": {
             "from": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             "callType": "call",
-            "gas": "0x1",
+            "gas": "0x5209",
             "input": "0x",
             "to": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92255",
             "value": "0x4563918244f40000"
@@ -1065,7 +1072,7 @@ async fn test_flat_call_tracer() -> Result<(), Box<dyn std::error::Error>> {
     let expected_deploy_contract_trace = serde_json::from_value::<FlatCallFrame>(json![[{
         "action": {
             "from": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
-            "gas": "0x124e0",
+            "gas": "0x20b6e",
             "init": "0x608060405234801561000f575f80fd5b506101718061001d5f395ff3fe608060405234801561000f575f80fd5b506004361061003f575f3560e01c80634e70b1dc1461004357806360fe47b1146100615780636d4ce63c1461007d575b5f80fd5b61004b61009b565b60405161005891906100c9565b60405180910390f35b61007b60048036038101906100769190610110565b6100a0565b005b6100856100a9565b60405161009291906100c9565b60405180910390f35b5f5481565b805f8190555050565b5f8054905090565b5f819050919050565b6100c3816100b1565b82525050565b5f6020820190506100dc5f8301846100ba565b92915050565b5f80fd5b6100ef816100b1565b81146100f9575f80fd5b50565b5f8135905061010a816100e6565b92915050565b5f60208284031215610125576101246100e2565b5b5f610132848285016100fc565b9150509291505056fea264697066735822122011ac1b48890fc5332d67a2b84f4a617f861d0d0d10b928535aa5655c9ab1c66664736f6c63430008180033",
             "value": "0x0",
             "creationMethod": "create"
@@ -1534,9 +1541,12 @@ async fn test_mux_tracer() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     opts.tracing_options.tracer_config = MuxConfig(HashMap::from_iter([
-        (GethDebugBuiltInTracerType::FourByteTracer, None),
         (
-            GethDebugBuiltInTracerType::CallTracer,
+            GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::FourByteTracer),
+            None,
+        ),
+        (
+            GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer),
             Some(call_config.into()),
         ),
     ]))
@@ -1553,7 +1563,7 @@ async fn test_mux_tracer() -> Result<(), Box<dyn std::error::Error>> {
         },
         "callTracer": {
             "from": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
-            "gas": "0x5f58cbc",
+            "gas": "0x5f5e100",
             "gasUsed": "0xba65",
             "to": "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512",
             "input": "0xb7d5b6580000000000000000000000005fbdb2315678afecb367f032d93f642f64180aa30000000000000000000000000000000000000000000000000000000000000003",
@@ -1585,9 +1595,12 @@ async fn test_mux_tracer() -> Result<(), Box<dyn std::error::Error>> {
         with_log: Some(true),
     };
     opts.tracer_config = MuxConfig(HashMap::from_iter([
-        (GethDebugBuiltInTracerType::FourByteTracer, None),
         (
-            GethDebugBuiltInTracerType::CallTracer,
+            GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::FourByteTracer),
+            None,
+        ),
+        (
+            GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer),
             Some(call_config.into()),
         ),
     ]))
@@ -1607,7 +1620,7 @@ async fn test_mux_tracer() -> Result<(), Box<dyn std::error::Error>> {
         "4byteTracer": {},
         "callTracer": {
             "from": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
-            "gas": "0x1",
+            "gas": "0x5209",
             "gasUsed": "0x5208",
             "to": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92255",
             "input": "0x",
@@ -1920,7 +1933,7 @@ async fn test_debug_trace_call_prestate_memory_limit() -> Result<(), Box<dyn std
         GethDebugBuiltInTracerType::MuxTracer,
     ));
     mux_opts.tracing_options.tracer_config = MuxConfig(HashMap::from_iter([(
-        GethDebugBuiltInTracerType::PreStateTracer,
+        GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::PreStateTracer),
         Some(PreStateConfig::default().into()),
     )]))
     .into();

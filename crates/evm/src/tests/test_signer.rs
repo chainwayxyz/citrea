@@ -2,12 +2,11 @@ use alloy_consensus::{
     TxEip1559 as RethTxEip1559, TxEip4844 as RethTxEip4844, TxEip7702 as RethTxEip7702,
 };
 use alloy_eips::eip2718::Encodable2718;
-use alloy_eips::eip7702::SignedAuthorization;
-use alloy_primitives::{Address, Bytes as RethBytes, TxKind, B256, U256};
-use alloy_rpc_types::Authorization;
+use alloy_eips::eip7702::{Authorization, SignedAuthorization};
+use alloy_primitives::{keccak256, Address, Bytes as RethBytes, TxKind, B256, U256};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
-use reth_primitives::Transaction as RethTransaction;
+use reth_ethereum_primitives::Transaction as RethTransaction;
 use reth_rpc_eth_types::SignError;
 use secp256k1::{PublicKey, SecretKey};
 
@@ -25,7 +24,9 @@ impl TestSigner {
     /// Creates a new signer.
     pub(crate) fn new(secret_key: SecretKey) -> Self {
         let public_key = PublicKey::from_secret_key(secp256k1::SECP256K1, &secret_key);
-        let address = reth_primitives::public_key_to_address(public_key);
+        let pubkey = public_key.serialize_uncompressed();
+        let hash = keccak256(&pubkey[1..]);
+        let address = Address::from_slice(&hash[12..]);
         Self {
             signer: DevSigner::new(vec![secret_key]),
             address,
@@ -72,6 +73,30 @@ impl TestSigner {
             chain_id: DEFAULT_CHAIN_ID,
             gas_limit: 1_000_000u64,
             max_fee_per_gas,
+            ..Default::default()
+        };
+
+        let reth_tx = RethTransaction::Eip1559(reth_tx);
+        let signed = self.signer.sign_transaction(reth_tx, self.address)?;
+        let mut buf = vec![];
+        signed.encode_2718(&mut buf);
+        Ok(RlpEvmTransaction { rlp: buf })
+    }
+
+    /// Signs a default Eip1559 transaction that calls `to` with `access_list`.
+    pub(crate) fn sign_transaction_with_access_list(
+        &self,
+        to: TxKind,
+        nonce: u64,
+        access_list: alloy_eips::eip2930::AccessList,
+    ) -> Result<RlpEvmTransaction, SignError> {
+        let reth_tx = RethTxEip1559 {
+            to,
+            nonce,
+            chain_id: DEFAULT_CHAIN_ID,
+            gas_limit: 1_000_000u64,
+            max_fee_per_gas: 100000000000u128,
+            access_list,
             ..Default::default()
         };
 

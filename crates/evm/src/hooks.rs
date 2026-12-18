@@ -3,9 +3,6 @@ use alloy_consensus::{proofs, Header as AlloyHeader, TxReceipt};
 use alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
 use alloy_primitives::{Bloom, Bytes, B256, B64, U256};
 use citrea_primitives::basefee::calculate_next_block_base_fee;
-use revm::context::BlockEnv;
-use revm::context_interface::block::BlobExcessGasAndPrice;
-use revm::primitives::hardfork::SpecId;
 use sov_modules_api::hooks::HookL2BlockInfo;
 use sov_modules_api::prelude::*;
 use sov_modules_api::{AccessoryWorkingSet, WorkingSet};
@@ -13,6 +10,7 @@ use sov_rollup_interface::zk::StorageRootHash;
 #[cfg(feature = "native")]
 use tracing::instrument;
 
+use crate::evm::env::{BlobExcessGasAndPrice, BlockEnv, SpecId};
 use crate::evm::primitive_types::Block;
 #[cfg(feature = "native")]
 use crate::evm::system_events::SystemEvent;
@@ -76,15 +74,13 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let evm_spec = citrea_spec_id_to_evm_spec_id(l2_block_info.current_spec);
 
-        let blob_excess_gas_and_price = Some(BlobExcessGasAndPrice::new(
-            0,
-            evm_spec.is_enabled_in(SpecId::PRAGUE),
-        ));
+        let blob_excess_gas_and_price = Some(BlobExcessGasAndPrice::new_with_spec(0, evm_spec));
 
         let new_pending_env = BlockEnv {
-            number: parent_block_number + 1,
+            slot_num: 0,
+            number: U256::from(parent_block_number + 1),
             beneficiary: cfg.coinbase,
-            timestamp: l2_block_info.timestamp(),
+            timestamp: U256::from(l2_block_info.timestamp()),
             prevrandao: Some(B256::ZERO),
             basefee,
             gas_limit: cfg.block_gas_limit,
@@ -118,9 +114,11 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let expected_block_number = parent_block.header.number + 1;
         assert_eq!(
-            self.block_env.number, expected_block_number,
+            self.block_env.number,
+            U256::from(expected_block_number),
             "Pending head must be set to block {}, but found block {}",
-            expected_block_number, self.block_env.number
+            expected_block_number,
+            self.block_env.number
         );
 
         let pending_transactions = &mut self.pending_transactions;
@@ -140,8 +138,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
 
         let header = AlloyHeader {
             parent_hash: parent_block_hash,
-            timestamp: self.block_env.timestamp,
-            number: self.block_env.number,
+            timestamp: self.block_env.timestamp.to::<u64>(),
+            number: self.block_env.number.to::<u64>(),
             ommers_hash: EMPTY_OMMER_ROOT_HASH,
             beneficiary: parent_block.header.beneficiary,
             // This will be set in finalize_hook or in the next begin_slot_hook
@@ -166,6 +164,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
             // EIP-4788 related field
             // unrelated for rollups
             parent_beacon_block_root: Some(B256::ZERO),
+            block_access_list_hash: None,
+            slot_number: None,
             requests_hash: if let SpecId::PRAGUE = evm_spec {
                 Some(EMPTY_REQUESTS_HASH)
             } else {

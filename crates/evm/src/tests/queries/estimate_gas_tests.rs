@@ -18,7 +18,7 @@ use crate::smart_contracts::{CallerContract, SimpleStorageContract};
 use crate::tests::queries::{init_evm, init_evm_single_block, init_evm_with_caller_contract};
 use crate::tests::test_signer::TestSigner;
 use crate::tests::utils::get_fork_fn_latest;
-use crate::{EstimatedDiffSize, Evm};
+use crate::{into_rpc_error, EstimatedDiffSize, Evm};
 
 type C = DefaultContext;
 
@@ -237,7 +237,7 @@ fn test_tx_request_fields_gas_fork1() {
     );
     assert_eq!(
         result_invalid_chain_id,
-        Err(RpcInvalidTransactionError::InvalidChainId.into())
+        Err(into_rpc_error(RpcInvalidTransactionError::InvalidChainId))
     );
     working_set.unset_archival_version();
 
@@ -666,11 +666,12 @@ fn test_estimate_gas_no_balance() {
     );
     assert_eq!(
         result,
-        Err(RpcInvalidTransactionError::InsufficientFunds {
-            cost: U256::from(1000),
-            balance: U256::from(0)
-        }
-        .into())
+        Err(into_rpc_error(
+            RpcInvalidTransactionError::InsufficientFunds {
+                cost: U256::from(1000),
+                balance: U256::from(0)
+            }
+        ))
     );
 
     // Test 5: Estimate gas with no from address should succeed

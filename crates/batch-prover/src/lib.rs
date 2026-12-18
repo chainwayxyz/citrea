@@ -23,7 +23,7 @@
 //!     - Spec change
 //! - Starts proving job for each partition
 //! - Spawns a task to watch the proving jobs to finish in the background
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -40,7 +40,7 @@ use prover_services::ParallelProverService;
 use sov_db::ledger_db::BatchProverLedgerOps;
 use sov_modules_api::default_context::DefaultContext;
 use sov_modules_api::fork::ForkManager;
-use sov_modules_api::{SpecId, Zkvm};
+use sov_modules_api::Zkvm;
 use sov_modules_stf_blueprint::StfBlueprint;
 use sov_prover_storage_manager::ProverStorageManager;
 use sov_rollup_interface::services::da::DaService;
@@ -80,8 +80,8 @@ pub mod rpc;
 /// * `storage_manager` - Manager for prover storage.
 /// * `l2_block_tx` - Channel for L2 block notifications.
 /// * `fork_manager` - Manager for handling chain forks.
-/// * `code_commitments` - Map of ZKVM code commitments by spec ID.
-/// * `elfs` - Map of ZKVM ELF binaries by spec ID.
+/// * `code_commitments` - zkVM code commitments keyed by L2 activation height.
+/// * `elfs` - zkVM ELF binaries keyed by L2 activation height.
 /// * `rpc_module` - RPC module for external communication.
 /// * `backup_manager` - Manager for backup operations.
 ///
@@ -115,8 +115,8 @@ pub async fn build_services<DA, DB, Vm>(
     storage_manager: ProverStorageManager,
     l2_block_tx: broadcast::Sender<u64>,
     fork_manager: ForkManager<'static>,
-    code_commitments: HashMap<SpecId, <Vm as Zkvm>::CodeCommitment>,
-    elfs: HashMap<SpecId, Vec<u8>>,
+    code_commitments: BTreeMap<u64, <Vm as Zkvm>::CodeCommitment>,
+    elfs: BTreeMap<u64, Vec<u8>>,
     rpc_module: RpcModule<()>,
     backup_manager: Arc<BackupManager>,
 ) -> Result<(

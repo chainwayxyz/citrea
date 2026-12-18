@@ -1,11 +1,9 @@
-use alloy_primitives::map::HashMap;
 use alloy_primitives::{Address, U256};
-use revm::state::Account;
-use revm::DatabaseCommit;
 use sov_rollup_interface::spec::SpecId;
 
 use super::utils::get_evm;
 use crate::evm::db::EvmDb;
+use crate::evm::state_writes::{AccountWrite, StateWrites};
 use crate::evm::AccountInfo as DbAccountInfo;
 use crate::tests::utils::get_evm_test_config;
 
@@ -29,14 +27,9 @@ fn touched_empty_accounts_are_not_persisted() {
         Address::from([0x1a; 20]),
     ];
 
-    let mut changes: HashMap<Address, Account> = HashMap::default();
-    for address in addresses {
-        let mut account = Account::new_not_existing();
-        account.mark_touch();
-        changes.insert(address, account);
-    }
+    let changes: StateWrites = addresses.into_iter().map(AccountWrite::empty).collect();
 
-    evm_db.commit(changes);
+    evm_db.commit(&changes);
 
     for address in addresses {
         // EIP-161: touched-but-empty accounts must not be persisted.
@@ -56,12 +49,8 @@ fn pre_pomelo_touched_empty_accounts_are_persisted() {
     let mut evm_db = EvmDb::new(&evm, &mut working_set, SpecId::TangeloSelfdestructFix);
 
     let address = Address::from([0x21; 20]);
-    let mut account = Account::new_not_existing();
-    account.mark_touch();
-
-    let mut changes: HashMap<Address, Account> = HashMap::default();
-    changes.insert(address, account);
-    evm_db.commit(changes);
+    let changes: StateWrites = [AccountWrite::empty(address)].into_iter().collect();
+    evm_db.commit(&changes);
 
     assert!(
         evm.account_exists(&address, &mut working_set),
@@ -86,12 +75,8 @@ fn pre_pomelo_existing_account_emptied_is_still_written() {
     );
 
     // An existing account that ends the transaction empty.
-    let mut account = Account::default();
-    account.mark_touch();
-
-    let mut changes: HashMap<Address, Account> = HashMap::default();
-    changes.insert(address, account);
-    EvmDb::new(&evm, &mut working_set, SpecId::TangeloSelfdestructFix).commit(changes);
+    let changes: StateWrites = [AccountWrite::empty(address)].into_iter().collect();
+    EvmDb::new(&evm, &mut working_set, SpecId::TangeloSelfdestructFix).commit(&changes);
 
     assert_eq!(
         evm.account_info(&address, &mut working_set)
@@ -123,12 +108,8 @@ fn pomelo_existing_account_emptied_does_not_keep_stale_info() {
         &mut working_set,
     );
 
-    let mut account = Account::default();
-    account.mark_touch();
-
-    let mut changes: HashMap<Address, Account> = HashMap::default();
-    changes.insert(address, account);
-    EvmDb::new(&evm, &mut working_set, SpecId::Pomelo).commit(changes);
+    let changes: StateWrites = [AccountWrite::empty(address)].into_iter().collect();
+    EvmDb::new(&evm, &mut working_set, SpecId::Pomelo).commit(&changes);
 
     assert_eq!(
         evm.account_info(&address, &mut working_set),

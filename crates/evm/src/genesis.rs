@@ -8,13 +8,13 @@ use alloy_eips::eip1559::BaseFeeParams;
 use alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
 use alloy_primitives::{keccak256, Address, Bloom, Bytes, B256, U256};
 use citrea_primitives::forks::fork_from_block_number;
-use revm::primitives::hardfork::SpecId;
-use revm::state::Bytecode;
+use evm2::bytecode::Bytecode;
 use serde::{Deserialize, Deserializer};
 use sov_modules_api::prelude::*;
 use sov_modules_api::WorkingSet;
 
 use crate::evm::db_init::InitEvmDb;
+use crate::evm::env::SpecId;
 use crate::evm::primitive_types::Block;
 use crate::evm::{AccountInfo, EvmChainConfig};
 #[cfg(all(test, feature = "native"))]
@@ -234,6 +234,8 @@ impl<C: sov_modules_api::Context> Evm<C> {
             // EIP-4788 related field
             // unrelated for rollups
             parent_beacon_block_root: Some(B256::ZERO),
+            block_access_list_hash: None,
+            slot_number: None,
             requests_hash: if let SpecId::PRAGUE = evm_spec {
                 Some(EMPTY_REQUESTS_HASH)
             } else {

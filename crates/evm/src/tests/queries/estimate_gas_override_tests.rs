@@ -1,11 +1,11 @@
 use std::str::FromStr;
 
+use alloy_consensus::constants::KECCAK_EMPTY;
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::map::{AddressMap, B256HashMap};
 use alloy_primitives::{Address, TxKind, B256, U256};
 use alloy_rpc_types::state::AccountOverride;
 use alloy_rpc_types::{TransactionInput, TransactionRequest};
-use revm::primitives::KECCAK_EMPTY;
 use sov_modules_api::default_context::DefaultContext;
 use sov_modules_api::hooks::HookL2BlockInfo;
 use sov_modules_api::utils::generate_address;

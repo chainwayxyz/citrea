@@ -10,7 +10,7 @@ use citrea_common::SequencerConfig;
 use citrea_sequencer::SequencerRpcClient;
 use citrea_stf::genesis_config::GenesisPaths;
 use jsonrpsee::http_client::HttpClientBuilder;
-use reth_tasks::TaskManager;
+use reth_tasks::TaskExecutor as TaskManager;
 use sov_db::ledger_db::migrations::copy_db_dir_recursive;
 
 use crate::common::client::{TestClient, MAX_FEE_PER_GAS, SEND_ETH_GAS};
@@ -637,7 +637,7 @@ async fn test_mempool_corrupt_snapshot() {
     assert_eq!(client.get_mempool_transaction_count().await.unwrap(), 1);
     seq_task.graceful_shutdown();
     let bytes = std::fs::read(corrupt_dir.join("mempool.rlp")).unwrap();
-    let transactions: Vec<reth_primitives::TransactionSigned> =
+    let transactions: Vec<reth_ethereum_primitives::TransactionSigned> =
         alloy_rlp::decode_exact(bytes).unwrap();
     assert_eq!(
         transactions.len(),

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -195,7 +195,7 @@ impl RollupBlueprint for BitcoinRollup {
         Ok(service)
     }
 
-    fn get_batch_proof_elfs(&self) -> HashMap<SpecId, Vec<u8>> {
+    fn get_batch_proof_elfs(&self) -> BTreeMap<u64, Vec<u8>> {
         match self.network {
             Network::Mainnet => BATCH_PROOF_MAINNET_GUESTS
                 .iter()
@@ -239,7 +239,7 @@ impl RollupBlueprint for BitcoinRollup {
 
     fn get_batch_proof_code_commitments(
         &self,
-    ) -> HashMap<SpecId, <Self::Vm as Zkvm>::CodeCommitment> {
+    ) -> BTreeMap<u64, <Self::Vm as Zkvm>::CodeCommitment> {
         match self.network {
             Network::Mainnet => BATCH_PROOF_MAINNET_GUESTS
                 .iter()

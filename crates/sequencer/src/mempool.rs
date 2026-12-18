@@ -6,6 +6,8 @@ use alloy_primitives::{Address, TxHash};
 use citrea_common::SequencerMempoolConfig;
 use citrea_evm::SYSTEM_SIGNER;
 use citrea_primitives::min_base_fee_per_gas;
+use reth_chainspec::ChainSpecProvider;
+use reth_evm_ethereum::EthEvmConfig;
 use reth_tasks::TaskExecutor;
 use reth_transaction_pool::blobstore::NoopBlobStore;
 use reth_transaction_pool::error::{PoolError, PoolErrorKind};
@@ -50,7 +52,8 @@ impl CitreaMempool {
     ) -> anyhow::Result<Self> {
         let blob_store = NoopBlobStore::default();
 
-        let evm_config = client.cfg();
+        let chain_config = client.cfg();
+        let evm_config = EthEvmConfig::new(client.chain_spec());
 
         // Default 10x'ed from standard limits
         let pool_config = PoolConfig {
@@ -78,18 +81,18 @@ impl CitreaMempool {
         // Keep a provider handle for the custom validator before `client` is moved into the builder.
         let provider = client.clone();
 
-        let validator = TransactionValidationTaskExecutor::eth_builder(client)
+        let validator = TransactionValidationTaskExecutor::eth_builder(client, evm_config)
             .no_eip4844()
             .set_shanghai(true)
             .set_cancun(true)
             .set_prague(true)
             // TODO: if we ever increase block gas limits, we need to pull this from
             // somewhere else
-            .set_block_gas_limit(evm_config.block_gas_limit)
+            .set_block_gas_limit(chain_config.block_gas_limit)
             // Admission runs a per-tx EVM simulation to reserve the L1 fee, so run validation
             // across several tasks in parallel instead of the single default task.
             .with_additional_tasks(mempool_conf.additional_validation_tasks as usize)
-            .build_with_tasks::<EthPooledTransaction, _, _>(task_executor, blob_store)
+            .build_with_tasks::<EthPooledTransaction, _>(task_executor, blob_store)
             // Wrap the stock validator so it also reserves the Citrea L1 fee. `.map` preserves
             // the already-spawned validation-task channel.
             .map(move |inner| CitreaTransactionValidator::new(inner, provider.clone()));
@@ -124,13 +127,16 @@ impl CitreaMempool {
                 *transaction.hash(),
                 PoolErrorKind::InvalidTransaction(
                     reth_transaction_pool::error::InvalidPoolTransactionError::Consensus(
-                        reth_primitives::InvalidTransactionError::Eip4844Disabled,
+                        reth_primitives_traits::transaction::error::InvalidTransactionError::Eip4844Disabled,
                     ),
                 ),
             ));
         }
 
-        self.pool.add_external_transaction(transaction).await
+        self.pool
+            .add_external_transaction(transaction)
+            .await
+            .map(|outcome| outcome.hash)
     }
 
     /// Find and return a transaction by hash

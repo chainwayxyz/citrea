@@ -4,8 +4,8 @@ use std::fs;
 use std::io::ErrorKind;
 
 use anyhow::Context;
-use reth_primitives::transaction::SignedTransaction;
-use reth_primitives::TransactionSigned;
+use reth_ethereum_primitives::TransactionSigned;
+use reth_primitives_traits::SignedTransaction;
 use reth_transaction_pool::{EthPooledTransaction, PoolTransaction};
 use tracing::{info, warn};
 

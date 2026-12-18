@@ -117,7 +117,7 @@
 //! the security and consistency of the rollup chain while providing efficient
 //! synchronization and state management.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -134,7 +134,7 @@ use sov_db::ledger_db::NodeLedgerOps;
 use sov_keys::default_signature::K256PublicKey;
 use sov_modules_api::default_context::DefaultContext;
 use sov_modules_api::fork::ForkManager;
-use sov_modules_api::{SpecId, Zkvm};
+use sov_modules_api::Zkvm;
 use sov_modules_stf_blueprint::StfBlueprint;
 use sov_prover_storage_manager::ProverStorageManager;
 use sov_rollup_interface::services::da::DaService;
@@ -183,7 +183,7 @@ pub mod rpc;
 /// * `storage_manager` - Manager for prover storage
 /// * `l2_block_tx` - Channel for L2 block notifications
 /// * `fork_manager` - Manager for handling chain forks
-/// * `code_commitments` - Map of ZKVM code commitments by spec ID
+/// * `code_commitments` - zkVM code commitments keyed by L2 activation height.
 /// * `rpc_module` - RPC module for external communication
 /// * `backup_manager` - Manager for backup operations
 /// * `stop_conditions` - Optional stop conditions for height-based shutdown (debug/testing)
@@ -215,7 +215,7 @@ pub fn build_services<DA, DB, Vm>(
     storage_manager: ProverStorageManager,
     l2_block_tx: broadcast::Sender<u64>,
     fork_manager: ForkManager<'static>,
-    code_commitments: HashMap<SpecId, <Vm as Zkvm>::CodeCommitment>,
+    code_commitments: BTreeMap<u64, <Vm as Zkvm>::CodeCommitment>,
     rpc_module: RpcModule<()>,
     backup_manager: Arc<BackupManager>,
     stop_conditions: StopConditions,

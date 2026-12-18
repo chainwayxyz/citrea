@@ -6,9 +6,10 @@ use alloy_consensus::TxType;
 use alloy_primitives::U256;
 use alloy_rpc_types::TransactionRequest;
 use reth_rpc_eth_types::error::{EthResult, RpcInvalidTransactionError};
-use reth_rpc_eth_types::revm_utils::CallFees;
-use revm::context::{BlockEnv, CfgEnv, TxEnv};
+use reth_rpc_types_compat::{CallFees, EthTxEnvError};
 
+use super::env::{BlockEnv, CfgEnv};
+use super::rpc_exec::TxEnv;
 use crate::caller_gas_allowance;
 
 pub(crate) fn create_txn_env(
@@ -67,7 +68,8 @@ pub(crate) fn create_txn_env(
         None,
         None,
         None,
-    )?;
+    )
+    .map_err(EthTxEnvError::from)?;
 
     // The gas ceiling for this call. `eth_call`/`debug_traceCall` pass a non-zero RPC gas cap so a
     // read-only call may run above the real block gas limit up to that cap; `eth_estimateGas` and
@@ -129,13 +131,7 @@ pub(crate) fn create_txn_env(
         value: value.unwrap_or_default(),
         data: input.try_into_unique_input()?.unwrap_or_default(),
         access_list: access_list.unwrap_or_default(),
-        authorization_list: authorization_list.unwrap_or_default().to_vec(),
-
-        // EIP-4844 related fields
-        // as the `TxEnv` returned from this function is given to plain revm::Evm
-        // and as CitreaEvm ignores type3 txs, we can safely ignore these fields
-        blob_hashes: vec![],
-        max_fee_per_blob_gas: 0,
+        authorization_list: authorization_list.unwrap_or_default(),
     };
 
     Ok(env)

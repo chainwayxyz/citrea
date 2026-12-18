@@ -1,16 +1,15 @@
 use alloy_consensus::constants::{EMPTY_WITHDRAWALS, KECCAK_EMPTY};
-use alloy_consensus::EMPTY_OMMER_ROOT_HASH;
+use alloy_consensus::{Header, EMPTY_OMMER_ROOT_HASH};
 use alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
 use alloy_primitives::hex_literal::hex;
 use alloy_primitives::{Address, Bloom, Bytes, B256, B64, U256};
 use rand::Rng;
-use reth_primitives::{Header, TransactionSigned};
-use revm::context::BlockEnv;
-use revm::context_interface::block::BlobExcessGasAndPrice;
+use reth_ethereum_primitives::TransactionSigned;
 use sov_modules_api::hooks::HookL2BlockInfo;
 use sov_modules_api::{StateMapAccessor, StateValueAccessor, StateVecAccessor};
 use sov_rollup_interface::spec::SpecId;
 
+use crate::evm::env::{BlobExcessGasAndPrice, BlockEnv};
 use crate::evm::primitive_types::{
     Block, CitreaReceiptWithBloom, SealedBlock, TransactionSignedAndRecovered,
 };
@@ -40,14 +39,18 @@ fn begin_l2_block_hook_creates_pending_block() {
     assert_eq!(
         pending_block,
         BlockEnv {
-            number: 2,
+            slot_num: 0,
+            number: U256::from(2),
             beneficiary: *BENEFICIARY,
-            timestamp: 54,
+            timestamp: U256::from(54),
             prevrandao: Some(B256::ZERO),
             basefee: 765625000,
             gas_limit: config.block_gas_limit,
             difficulty: U256::ZERO,
-            blob_excess_gas_and_price: Some(BlobExcessGasAndPrice::new(0, true))
+            blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
+                excess_blob_gas: 0,
+                blob_gasprice: 1,
+            })
         }
     );
 }
@@ -118,6 +121,8 @@ fn end_l2_block_hook_sets_head() {
                 blob_gas_used: Some(0),
                 excess_blob_gas: Some(0),
                 parent_beacon_block_root: Some(B256::ZERO),
+                block_access_list_hash: None,
+                slot_number: None,
                 requests_hash: Some(EMPTY_REQUESTS_HASH),
             },
             l1_fee_rate: 0,
@@ -197,7 +202,7 @@ fn end_l2_block_hook_moves_transactions_and_receipts() {
 
 fn create_pending_transaction(index: u64, nonce: u64) -> PendingTransaction {
     let signed_transaction = TransactionSigned::new_unhashed(
-        reth_primitives::Transaction::Eip1559(alloy_consensus::TxEip1559 {
+        reth_ethereum_primitives::Transaction::Eip1559(alloy_consensus::TxEip1559 {
             chain_id: DEFAULT_CHAIN_ID,
             nonce,
             gas_limit: 1000u64,
@@ -218,8 +223,8 @@ fn create_pending_transaction(index: u64, nonce: u64) -> PendingTransaction {
             block_number: 1,
         },
         receipt: CitreaReceiptWithBloom {
-            receipt: reth_primitives::Receipt {
-                tx_type: reth_primitives::TxType::Eip1559,
+            receipt: reth_ethereum_primitives::Receipt {
+                tx_type: reth_ethereum_primitives::TxType::Eip1559,
                 success: true,
                 cumulative_gas_used: 100u64 * index,
                 logs: vec![],
@@ -314,6 +319,8 @@ fn finalize_hook_creates_final_block() {
         blob_gas_used: Some(0),
         excess_blob_gas: Some(0),
         parent_beacon_block_root: Some(B256::ZERO),
+        block_access_list_hash: None,
+        slot_number: None,
         requests_hash: Some(EMPTY_REQUESTS_HASH),
     };
 
@@ -323,7 +330,7 @@ fn finalize_hook_creates_final_block() {
     assert_eq!(
         block,
         SealedBlock {
-            header: reth_primitives::SealedHeader::new(header, hash),
+            header: reth_primitives_traits::SealedHeader::new(header, hash),
             l1_fee_rate: 0,
             transactions: 0..2
         }

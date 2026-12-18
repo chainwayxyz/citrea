@@ -4,7 +4,7 @@
 //! sequencer commitments and ZK proofs, and tracking L2 finality.
 
 use core::panic;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,6 @@ use citrea_common::utils::{
     exceeded_stop_height, get_tangerine_activation_height_non_zero, shutdown_requested,
 };
 use citrea_common::StartVariant;
-use citrea_primitives::forks::proof_guest_spec_id;
 use citrea_primitives::network_to_dev_mode;
 use citrea_primitives::risc0_cutoff::risc0_cutoff;
 use reth_tasks::shutdown::GracefulShutdown;
@@ -28,7 +27,6 @@ use sov_db::schema::types::{L2BlockNumber, L2HeightAndIndex, L2HeightStatus, Slo
 use sov_modules_api::{DaSpec, Zkvm};
 use sov_rollup_interface::da::{BlockHeaderTrait, SequencerCommitment};
 use sov_rollup_interface::services::da::{DaService, SlotData};
-use sov_rollup_interface::spec::SpecId;
 use sov_rollup_interface::zk::batch_proof::output::BatchProofCircuitOutput;
 use sov_rollup_interface::zk::{Proof, ZkvmHost};
 use sov_rollup_interface::Network;
@@ -80,8 +78,8 @@ where
     sequencer_da_pub_key: Vec<u8>,
     /// Prover's DA public key for verifying proofs
     prover_da_pub_key: Vec<u8>,
-    /// Map of ZKVM code commitments by spec ID
-    code_commitments_by_spec: HashMap<SpecId, Vm::CodeCommitment>,
+    /// zkVM code commitments keyed by L2 activation height.
+    code_commitments_by_height: BTreeMap<u64, Vm::CodeCommitment>,
     /// Cache for L1 block data
     l1_block_cache: Arc<Mutex<L1BlockCache<Da>>>,
     /// Queue of L1 blocks waiting to be processed
@@ -109,7 +107,7 @@ where
     /// * `da_service` - Data availability service
     /// * `sequencer_da_pub_key` - Sequencer's DA public key
     /// * `prover_da_pub_key` - Prover's DA public key
-    /// * `code_commitments_by_spec` - Map of ZKVM code commitments
+    /// * `code_commitments_by_height` - zkVM code commitments keyed by L2 activation height.
     /// * `l1_block_cache` - Cache for L1 block data
     /// * `backup_manager` - Manager for backup operations
     /// * `stop_at_l1_height` - Optional L1 height at which to stop syncing (debug/testing)
@@ -120,7 +118,7 @@ where
         da_service: Arc<Da>,
         sequencer_da_pub_key: Vec<u8>,
         prover_da_pub_key: Vec<u8>,
-        code_commitments_by_spec: HashMap<SpecId, Vm::CodeCommitment>,
+        code_commitments_by_height: BTreeMap<u64, Vm::CodeCommitment>,
         l1_block_cache: Arc<Mutex<L1BlockCache<Da>>>,
         backup_manager: Arc<BackupManager>,
         stop_at_l1_height: Option<u64>,
@@ -130,7 +128,7 @@ where
             da_service,
             sequencer_da_pub_key,
             prover_da_pub_key,
-            code_commitments_by_spec,
+            code_commitments_by_height,
             l1_block_cache,
             queued_l1_blocks: Arc::new(Mutex::new(VecDeque::new())),
             backup_manager,
@@ -656,19 +654,7 @@ where
                     return Ok(ProcessingResult::Discarded);
                 };
 
-                let code_commitment = self
-                    .code_commitments_by_spec
-                    .get(&proof_guest_spec_id())
-                    .expect("Proof guest spec must have a code commitment");
-
-                // Verify the proof against the code commitment
-                if Vm::verify(
-                    proof.as_slice(),
-                    code_commitment,
-                    network_to_dev_mode(self.network),
-                )
-                .is_err()
-                {
+                if !self.verify_sp1_batch_proof(&proof, batch_proof_output.last_l2_height()) {
                     return Ok(ProcessingResult::Discarded);
                 }
                 batch_proof_output
@@ -692,6 +678,16 @@ where
             proof_source,
         )
         .await
+    }
+
+    /// Uses the method ID active at the proof's last L2 height, as the light-client guest does.
+    fn verify_sp1_batch_proof(&self, proof: &[u8], last_l2_height: u64) -> bool {
+        self.code_commitments_by_height
+            .range(..=last_l2_height)
+            .next_back()
+            .is_some_and(|(_, code_commitment)| {
+                Vm::verify(proof, code_commitment, network_to_dev_mode(self.network)).is_ok()
+            })
     }
 
     /// Processes a Tangerine-specific ZK proof
@@ -1117,9 +1113,9 @@ mod tests {
     use sov_db::rocks_db_config::RocksdbConfig;
     use sov_db::schema::tables::FULL_NODE_LEDGER_TABLES;
     use sov_mock_da::{MockAddress, MockDaService};
-    use sov_mock_zkvm::MockZkvm;
+    use sov_mock_zkvm::{MockCodeCommitment, MockProof, MockZkvm};
     use sov_modules_api::fork::Fork;
-    use sov_modules_api::L2Block;
+    use sov_modules_api::{L2Block, SpecId};
     use sov_rollup_interface::block::{L2Header, SignedL2Header};
     use sov_rollup_interface::zk::batch_proof::output::v3::BatchProofCircuitOutputV3;
     use tempfile::TempDir;
@@ -1172,7 +1168,7 @@ mod tests {
             da_service,
             vec![1; 33],
             vec![2; 33],
-            HashMap::new(),
+            BTreeMap::new(),
             Arc::new(Mutex::new(L1BlockCache::new())),
             Arc::new(BackupManager::new(NodeType::FullNode, None, None)),
             None,
@@ -1246,8 +1242,8 @@ mod tests {
             ..
         } = setup();
         handler
-            .code_commitments_by_spec
-            .insert(SpecId::Pomelo, sov_mock_zkvm::MockCodeCommitment([0; 32]));
+            .code_commitments_by_height
+            .insert(0, MockCodeCommitment([0; 32]));
         let output =
             crate::risc0_proof::extract_batch_proof_output(&historical_risc0_proof(), false)
                 .unwrap();
@@ -1263,6 +1259,37 @@ mod tests {
                 .unwrap();
             assert!(matches!(result, ProcessingResult::Discarded));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sp1_batch_proof_verification_uses_inclusive_activation_height() {
+        let TestNode {
+            mut handler,
+            _tmpdir,
+            ..
+        } = setup();
+        let old_guest = MockCodeCommitment([0; 32]);
+        let new_guest = MockCodeCommitment([1; 32]);
+        let activation_height = 10;
+        handler.code_commitments_by_height = BTreeMap::from([
+            (0, old_guest.clone()),
+            (activation_height, new_guest.clone()),
+        ]);
+        let proof = |program_id| {
+            MockProof {
+                program_id,
+                is_valid: true,
+                log: vec![],
+            }
+            .encode_to_vec()
+        };
+        let old_proof = proof(old_guest);
+        let new_proof = proof(new_guest);
+        assert!(handler.verify_sp1_batch_proof(&old_proof, activation_height - 1));
+        assert!(!handler.verify_sp1_batch_proof(&new_proof, activation_height - 1));
+        assert!(!handler.verify_sp1_batch_proof(&old_proof, activation_height));
+        assert!(handler.verify_sp1_batch_proof(&new_proof, activation_height));
+        assert!(handler.verify_sp1_batch_proof(&new_proof, activation_height + 1));
     }
 
     #[tokio::test(flavor = "multi_thread")]

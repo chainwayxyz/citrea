@@ -1,13 +1,9 @@
-use alloy_consensus::constants::KECCAK_EMPTY;
-use alloy_consensus::Transaction;
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::Bytes as RethBytes;
 #[cfg(feature = "native")]
 use alloy_primitives::U256;
-use reth_primitives::{Recovered, TransactionSigned};
-use reth_primitives_traits::SignedTransaction;
-use revm::context::{TransactTo, TxEnv};
-use revm::state::AccountInfo as ReVmAccountInfo;
+use reth_ethereum_primitives::TransactionSigned;
+use reth_primitives_traits::{Recovered, SignedTransaction};
 
 use super::primitive_types::{
     CitreaReceiptWithBloom, RlpEvmTransaction, TransactionSignedAndRecovered,
@@ -16,33 +12,7 @@ use super::system_events::SYSTEM_SIGNATURE;
 use super::AccountInfo;
 use crate::SYSTEM_SIGNER;
 
-impl From<AccountInfo> for ReVmAccountInfo {
-    fn from(info: AccountInfo) -> Self {
-        Self {
-            nonce: info.nonce,
-            balance: info.balance,
-            code: None,
-            code_hash: info.code_hash.unwrap_or(KECCAK_EMPTY),
-        }
-    }
-}
-
-impl From<ReVmAccountInfo> for AccountInfo {
-    fn from(info: ReVmAccountInfo) -> Self {
-        let code_hash = if info.code_hash != KECCAK_EMPTY {
-            Some(info.code_hash)
-        } else {
-            None
-        };
-        Self {
-            balance: info.balance,
-            code_hash,
-            nonce: info.nonce,
-        }
-    }
-}
-
-impl From<AccountInfo> for reth_primitives::Account {
+impl From<AccountInfo> for reth_primitives_traits::Account {
     fn from(acc: AccountInfo) -> Self {
         Self {
             balance: acc.balance,
@@ -52,31 +22,11 @@ impl From<AccountInfo> for reth_primitives::Account {
     }
 }
 
-pub(crate) fn create_tx_env(tx: &Recovered<TransactionSigned>) -> TxEnv {
-    let to = match tx.to() {
-        Some(addr) => TransactTo::Call(addr),
-        None => TransactTo::Create,
-    };
-
-    let tx_env = TxEnv {
-        tx_type: tx.tx_type() as u8,
-        caller: tx.signer(),
-        gas_limit: tx.gas_limit(),
-        gas_price: tx.effective_gas_price(None),
-        gas_priority_fee: tx.max_priority_fee_per_gas(),
-        kind: to,
-        value: tx.value(),
-        data: RethBytes::from(tx.input().to_vec()),
-        chain_id: tx.chain_id(),
-        nonce: tx.nonce(),
-        access_list: tx.access_list().cloned().unwrap_or_default(),
-        // EIP-4844 related fields
-        blob_hashes: tx.blob_versioned_hashes().unwrap_or_default().to_vec(),
-        max_fee_per_blob_gas: tx.max_fee_per_blob_gas().unwrap_or_default(),
-        authorization_list: tx.authorization_list().unwrap_or_default().to_vec(),
-    };
-
-    tx_env
+/// Returns the transaction in the form the EVM executes it.
+pub(crate) fn to_evm_tx(
+    tx: &Recovered<TransactionSigned>,
+) -> alloy_consensus::transaction::Recovered<evm2::ethereum::TxEnvelope> {
+    alloy_consensus::transaction::Recovered::new_unchecked(tx.inner().clone().into(), tx.signer())
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -123,19 +73,19 @@ impl From<TransactionSignedAndRecovered> for Recovered<TransactionSigned> {
 
 #[cfg(feature = "native")]
 pub(crate) fn sealed_block_to_block_env(
-    sealed_header: &reth_primitives::SealedHeader,
-) -> revm::context::BlockEnv {
+    sealed_header: &reth_primitives_traits::SealedHeader,
+) -> super::env::BlockEnv {
     use citrea_primitives::forks::fork_from_block_number;
-    use revm::context_interface::block::BlobExcessGasAndPrice;
-    use revm::primitives::hardfork::SpecId::PRAGUE;
 
+    use super::env::BlobExcessGasAndPrice;
     use crate::citrea_spec_id_to_evm_spec_id;
     let evm_spec_id =
         citrea_spec_id_to_evm_spec_id(fork_from_block_number(sealed_header.number).spec_id);
-    revm::context::BlockEnv {
-        number: sealed_header.number,
+    super::env::BlockEnv {
+        slot_num: 0,
+        number: U256::from(sealed_header.number),
         beneficiary: sealed_header.beneficiary,
-        timestamp: sealed_header.timestamp,
+        timestamp: U256::from(sealed_header.timestamp),
         prevrandao: Some(sealed_header.mix_hash),
         basefee: sealed_header.base_fee_per_gas.unwrap_or_default(),
         gas_limit: sealed_header.gas_limit,
@@ -143,12 +93,12 @@ pub(crate) fn sealed_block_to_block_env(
         blob_excess_gas_and_price: sealed_header
             .excess_blob_gas
             .or(Some(0))
-            .map(|gas| BlobExcessGasAndPrice::new(gas, evm_spec_id.is_enabled_in(PRAGUE))),
+            .map(|gas| BlobExcessGasAndPrice::new_with_spec(gas, evm_spec_id)),
     }
 }
 
 /// Converts CitreaReceiptWithBloom to Reth Receipt
-impl From<&CitreaReceiptWithBloom> for reth_primitives::Receipt {
+impl From<&CitreaReceiptWithBloom> for reth_ethereum_primitives::Receipt {
     fn from(receipt: &CitreaReceiptWithBloom) -> Self {
         receipt.receipt.receipt.clone()
     }
